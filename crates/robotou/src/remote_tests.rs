@@ -15379,6 +15379,39 @@ fn a_server_built_from_the_latest_release_or_locally_is_left_alone() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn connected_workspace_draws_server_disk_and_does_not_reuse_it_after_a_root_change() {
+    let (_daemon, link) = crate::agent_remote::server_for_tests();
+    link.client().unwrap();
+    let (host, mut app) = test_workspace("live-remote-metrics");
+    *host.link.lock().unwrap() = Some(link);
+    let poll = |app: &mut App, path: &std::path::Path| {
+        app.remote.workspace.as_mut().unwrap().root = path.to_string_lossy().into_owned();
+        app.poll_host_metrics();
+        let start = Instant::now();
+        while app.metrics.snapshot.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no server sample");
+            std::thread::sleep(Duration::from_millis(10));
+            app.poll_host_metrics();
+        }
+        let snapshot = app.metrics.snapshot.as_ref().unwrap();
+        assert!(snapshot.remote);
+        snapshot.metrics.workspace_disk
+    };
+    assert!(poll(&mut app, &host.root).is_some_and(|d| d.total > 0 && d.used <= d.total));
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
+    let row = (0..80)
+        .map(|x| terminal.backend().buffer()[(x, 23)].symbol())
+        .collect::<String>();
+    assert!(
+        row.contains("♨") && row.contains("▤") && !row.contains("▤ —"),
+        "{row}"
+    );
+    assert!(poll(&mut app, &host.root.join("missing")).is_none());
+}
+
 #[test]
 fn remote_status_bar_shows_rtt_quality_degraded_place_menu_and_older_server_fallback() {
     use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

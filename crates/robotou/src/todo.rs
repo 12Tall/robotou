@@ -241,15 +241,15 @@ impl Board for Tasks {
         "7 Reminders",
     ];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
-        (KeyCode::Char('f'), "Ctrl+F Filter"),
-        (KeyCode::Char('s'), "s Sort"),
-        (KeyCode::Char('g'), "g Group"),
-        (KeyCode::Char('d'), "d Details"),
-        (KeyCode::Char('t'), "t Timing"),
-        (KeyCode::Char('z'), "z Snooze"),
-        (KeyCode::Char('+'), "+ Subtask"),
-        (KeyCode::Char(' '), "Space Mark"),
-        (KeyCode::Char('a'), "Ctrl+A All"),
+        (KeyCode::Char('f'), "Filter"),
+        (KeyCode::Char('s'), "Sort"),
+        (KeyCode::Char('g'), "Group"),
+        (KeyCode::Char('d'), "Details"),
+        (KeyCode::Char('t'), "Timing"),
+        (KeyCode::Char('z'), "Snooze"),
+        (KeyCode::Char('+'), "Subtask"),
+        (KeyCode::Char(' '), "Mark"),
+        (KeyCode::Char('a'), "All"),
     ];
     const FIELDS: &'static [Field] = &[Field::Title, Field::Due, Field::Priority, Field::Tags];
     fn view(&self) -> usize {

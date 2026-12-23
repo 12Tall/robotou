@@ -6192,7 +6192,7 @@ const MESSAGE_ACTIONS: &[(&str, &str, &str, KeyCode)] = &[
     ("mail.read", "Enter", "open", KeyCode::Enter),
     (
         "mail.categories",
-        "C",
+        "",
         "Bayesian categories",
         KeyCode::Char('C'),
     ),
@@ -6208,17 +6208,72 @@ const MESSAGE_ACTIONS: &[(&str, &str, &str, KeyCode)] = &[
         "select all",
         KeyCode::Char('a'),
     ),
-    ("mail.reply", "r", "Reply", KeyCode::Char('r')),
-    ("mail.reply_all", "R", "Reply All", KeyCode::Char('R')),
-    ("mail.forward", "f", "Forward message", KeyCode::Char('f')),
-    ("mail.toggle_seen", "u", "read/unread", KeyCode::Char('u')),
-    ("mail.toggle_star", "s", "star", KeyCode::Char('s')),
-    ("mail.move", "m", "Move", KeyCode::Char('m')),
-    ("mail.spam", "J", "Spam", KeyCode::Char('J')),
-    ("mail.not_spam", "H", "Not spam", KeyCode::Char('H')),
+    ("mail.reply", "", "Reply", KeyCode::Char('r')),
+    ("mail.reply_all", "", "Reply All", KeyCode::Char('R')),
+    ("mail.forward", "", "Forward message", KeyCode::Char('f')),
+    ("mail.toggle_seen", "", "read/unread", KeyCode::Char('u')),
+    ("mail.toggle_star", "", "star", KeyCode::Char('s')),
+    ("mail.move", "", "Move", KeyCode::Char('m')),
+    ("mail.spam", "", "Spam", KeyCode::Char('J')),
+    ("mail.not_spam", "", "Not spam", KeyCode::Char('H')),
     ("mail.delete", "Delete", "Delete", KeyCode::Delete),
 ];
 
+impl MailPane {
+    fn dispatch_input(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if key.code == KeyCode::Delete
+            && key.kind != KeyEventKind::Press
+            && matches!(&self.state, State::Open(o) if matches!(o.view, View::List | View::Read(_)) && !self.takes_text())
+        {
+            return Handled::Yes;
+        }
+        self.content.changed();
+        if matches!(self.state, State::Open(_)) {
+            // Admission is deliberately short: Agent transitions may re-check the generation or
+            // acquire an activity lease from the same non-reentrant keyring.
+            if !self.keyring.touch_generation(self.seen) {
+                self.follow_keyring();
+                return Handled::Yes;
+            }
+            if self.outgoing.is_some() {
+                if key.kind == KeyEventKind::Press {
+                    self.tools_key(key);
+                }
+                return Handled::Yes;
+            }
+            if self.quiet.is_some() {
+                if key.kind != KeyEventKind::Release {
+                    if matches!(key.code, KeyCode::Char('v' | 'V'))
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        if let Some(text) = self.clipboard.get() {
+                            self.paste(&text);
+                        }
+                    } else {
+                        self.quiet_key(key);
+                    }
+                }
+                return Handled::Yes;
+            }
+            if self.contact_view.is_some() {
+                self.contact_key(key);
+                return Handled::Yes;
+            }
+            if self.offline.view.is_some() {
+                self.offline_key(key);
+                return Handled::Yes;
+            }
+            if self.part == Part::Whole && self.agent_key(key, ctx) {
+                return Handled::Yes;
+            }
+        }
+        let handled = self.take_key(key);
+        for (command, args) in self.asks.drain(..) {
+            ctx.run(command, args);
+        }
+        handled
+    }
+}
 impl Pane for MailPane {
     fn rich_mail(&self) -> Option<(String, u64)> {
         let read = self.current_reading()?;
@@ -6341,8 +6396,8 @@ impl Pane for MailPane {
         if matches!(open.view, View::List) {
             let dest = if list { &mut more } else { &mut main };
             dest.push(item("U", "mail.local_drafts", "Local drafts"));
-            dest.push(item("K", "mail.contacts", "Contacts"));
-            dest.push(item("O", "mail.offline", "Offline mail"));
+            dest.push(item("", "mail.contacts", "Contacts"));
+            dest.push(item("", "mail.offline", "Offline mail"));
         }
         (main, more)
     }
@@ -6690,57 +6745,21 @@ impl Pane for MailPane {
     }
 
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if key.code == KeyCode::Delete
-            && key.kind != KeyEventKind::Press
-            && matches!(&self.state, State::Open(o) if matches!(o.view, View::List | View::Read(_)) && !self.takes_text())
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && matches!(
+                key.code,
+                KeyCode::Char('C' | 'r' | 'R' | 'f' | 'u' | 's' | 'm' | 'J' | 'H' | 'K' | 'O')
+            )
+            && self.part != Part::Panel
+            && self.contact_view.is_none()
+            && self.offline.view.is_none()
+            && self.pane_actions_available()
         {
-            return Handled::Yes;
+            return Handled::No;
         }
-        self.content.changed();
-        if matches!(self.state, State::Open(_)) {
-            // Admission is deliberately short: Agent transitions may re-check the generation or
-            // acquire an activity lease from the same non-reentrant keyring.
-            if !self.keyring.touch_generation(self.seen) {
-                self.follow_keyring();
-                return Handled::Yes;
-            }
-            if self.outgoing.is_some() {
-                if key.kind == KeyEventKind::Press {
-                    self.tools_key(key);
-                }
-                return Handled::Yes;
-            }
-            if self.quiet.is_some() {
-                if key.kind != KeyEventKind::Release {
-                    if matches!(key.code, KeyCode::Char('v' | 'V'))
-                        && key.modifiers.contains(KeyModifiers::CONTROL)
-                    {
-                        if let Some(text) = self.clipboard.get() {
-                            self.paste(&text);
-                        }
-                    } else {
-                        self.quiet_key(key);
-                    }
-                }
-                return Handled::Yes;
-            }
-            if self.contact_view.is_some() {
-                self.contact_key(key);
-                return Handled::Yes;
-            }
-            if self.offline.view.is_some() {
-                self.offline_key(key);
-                return Handled::Yes;
-            }
-            if self.part == Part::Whole && self.agent_key(key, ctx) {
-                return Handled::Yes;
-            }
-        }
-        let handled = self.take_key(key);
-        for (command, args) in self.asks.drain(..) {
-            ctx.run(command, args);
-        }
-        handled
+        self.dispatch_input(key, ctx)
     }
 
     /// An open field list takes clicks first. Otherwise folder and message lists take clicks and
@@ -7218,7 +7237,7 @@ impl Pane for MailPane {
             } else {
                 KeyModifiers::NONE
             };
-            self.handle_key(KeyEvent::new(code, modifiers), ctx);
+            self.dispatch_input(KeyEvent::new(code, modifiers), ctx);
             return true;
         }
         if id == "mail.local_drafts" && self.keyring.touch_generation(self.seen) {
@@ -7892,28 +7911,17 @@ impl MailPane {
     fn mail_hints(&self) -> Vec<(String, String)> {
         const LIST_HINTS: &[(&str, &str)] = &[
             ("Space", "Select / deselect message"),
-            ("C", "Bayesian categories"),
             ("Ctrl+A", "select all"),
             ("Shift+↑/↓", "Extend selection"),
             ("Enter", "read"),
             ("Ctrl+F", "search"),
             ("U", "Local drafts"),
-            ("K", "Contacts"),
-            ("O", "Offline mail"),
             ("N", "Desktop quiet hours"),
             ("B", "Outbox"),
             ("!/*/@", "filters"),
             ("T", "threads"),
             ("n", "write"),
-            ("r", "reply"),
-            ("R", "reply all"),
-            ("f", "forward"),
             ("Delete", "delete"),
-            ("m", "move"),
-            ("J", "Spam"),
-            ("H", "Not spam"),
-            ("u", "read/unread"),
-            ("s", "star"),
             ("F5", "refresh"),
             ("F", "folders"),
             ("Tab", "next account"),
@@ -8005,14 +8013,8 @@ impl MailPane {
                     ("Esc", "cancel"),
                 ],
                 View::Read(_) => &[
-                    ("C", "Bayesian categories"),
-                    ("r", "reply"),
-                    ("R", "reply all"),
-                    ("f", "forward"),
                     ("Delete", "delete"),
                     ("P", "Keep offline"),
-                    ("J", "Spam"),
-                    ("H", "Not spam"),
                     ("U", "Unsubscribe options"),
                     ("I", "Calendar invitation"),
                     ("v", "export message"),

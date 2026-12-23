@@ -134,7 +134,7 @@ impl PlannerReport {
     fn label(self) -> String {
         let mut parts = Vec::new();
         if self.download_only {
-            parts.push(tr("Download only. Shift+S then A to enable uploads.").to_owned());
+            parts.push(tr("Download only. Choose Sync options to enable uploads.").to_owned());
         } else {
             parts.push(format!(
                 "{}: {}",
@@ -144,13 +144,14 @@ impl PlannerReport {
         }
         if self.local > 0 {
             parts.push(format!(
-                "{}: {} (Shift+S → Y)",
+                "{}: {} ({} → Y)",
                 tr("Local only"),
-                self.local
+                self.local,
+                tr("Sync options")
             ));
         }
         if self.pending {
-            parts.push(tr("Some changes need review. Press Shift+S.").to_owned());
+            parts.push(tr("Review pending changes in Sync options.").to_owned());
         }
         if self.skipped {
             parts.push(tr("Some Outlook events are unsupported and were skipped.").to_owned());
@@ -166,7 +167,7 @@ impl Outcome {
             Self::Planner(report) => return report.label(),
             Self::Failed => "Sync failed",
             Self::Locked => "Unlock Mail or 2FA first",
-            Self::Authorize => "Press Shift+S then A to authorize",
+            Self::Authorize => "Authorize in Sync options",
             Self::Busy => "Unavailable or busy",
         })
         .to_owned()

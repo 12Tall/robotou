@@ -79,6 +79,7 @@ impl WorkArea {
             _ => anyhow::bail!("expected X11 window"),
         };
         let area = super::super::grid_input(size);
+        let settings = super::super::settings_input(size);
         self.c
             .shape_rectangles(
                 shape::SO::SET,
@@ -87,15 +88,84 @@ impl WorkArea {
                 id,
                 0,
                 0,
-                &[Rectangle {
-                    x: area.x as i16,
-                    y: area.y as i16,
-                    width: area.width,
-                    height: area.height,
-                }],
+                &[
+                    Rectangle {
+                        x: area.x as i16,
+                        y: area.y as i16,
+                        width: area.width,
+                        height: area.height,
+                    },
+                    Rectangle {
+                        x: settings.x as i16,
+                        y: settings.y as i16,
+                        width: settings.width,
+                        height: settings.height,
+                    },
+                ],
             )?
             .check()?;
         Ok(())
+    }
+    // Let an EWMH window manager order the BELOW normal window above desktop
+    // icons. Without a WM, restack only against a desktop sibling, never raise
+    // the calendar over other application windows.
+    pub(super) fn keep_above_desktop(&self, window: &Native) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let id = match handle.as_raw() {
+            RawWindowHandle::Xlib(x) => x.window as u32,
+            RawWindowHandle::Xcb(x) => x.window.get(),
+            _ => return,
+        };
+        let c = &self.c;
+        let atom = |name: &[u8]| {
+            c.intern_atom(true, name)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|r| r.atom)
+                .filter(|a| *a != 0)
+        };
+        if let Some(wm) = atom(b"_NET_SUPPORTING_WM_CHECK") {
+            if c.get_property(false, self.root, wm, AtomEnum::WINDOW, 0, 1)
+                .ok()
+                .and_then(|r| r.reply().ok())
+                .is_some_and(|r| !r.value.is_empty())
+            {
+                return;
+            }
+        }
+        let (Some(kind), Some(desktop)) = (
+            atom(b"_NET_WM_WINDOW_TYPE"),
+            atom(b"_NET_WM_WINDOW_TYPE_DESKTOP"),
+        ) else {
+            return;
+        };
+        let Some(tree) = c.query_tree(self.root).ok().and_then(|r| r.reply().ok()) else {
+            return;
+        };
+        let Some(pos) = tree.children.iter().position(|w| *w == id) else {
+            return;
+        };
+        for &other in &tree.children[pos + 1..] {
+            let Some(prop) = c
+                .get_property(false, other, kind, AtomEnum::ATOM, 0, 1)
+                .ok()
+                .and_then(|p| p.reply().ok())
+            else {
+                continue;
+            };
+            if prop.value32().and_then(|mut it| it.next()) == Some(desktop) {
+                let _ = c.configure_window(
+                    id,
+                    &ConfigureWindowAux::new()
+                        .sibling(other)
+                        .stack_mode(StackMode::ABOVE),
+                );
+                let _ = c.flush();
+            }
+        }
     }
     pub(super) fn show(&self, window: &Native) -> Result<()> {
         let id = match window.window_handle()?.as_raw() {
@@ -136,9 +206,21 @@ impl WorkArea {
         hints.input = Some(false);
         hints.set(c, id)?.check()?;
         window.set_visible(true);
-        // Winit raises on map. Keep it below normal clients even without a WM.
-        c.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW))?
-            .check()?;
+        let wm = c
+            .get_property(
+                false,
+                self.root,
+                atom("_NET_SUPPORTING_WM_CHECK")?,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )?
+            .reply()?;
+        if wm.value.is_empty() {
+            c.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW))?
+                .check()?;
+            self.keep_above_desktop(window);
+        }
         Ok(())
     }
 }

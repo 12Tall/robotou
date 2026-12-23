@@ -257,7 +257,6 @@ impl Pane for Book {
             Mode::Browse => &[
                 ("n", "New contact"),
                 ("F2", "Edit"),
-                ("q", "Contact QR"),
                 ("Ctrl+F", "Find"),
                 ("Delete", "Delete"),
                 ("F5", "refresh"),
@@ -268,9 +267,6 @@ impl Pane for Book {
             Mode::Edit(_) => &[
                 ("Ctrl+S", "Save"),
                 ("Ctrl+Space", "Suggestions"),
-                ("F3", "Add field"),
-                ("F4", "Add relationship"),
-                ("Ctrl+Delete", "Remove pair"),
                 ("Esc", "cancel"),
             ],
             Mode::Delete => &[("y", "Delete"), ("Esc", "cancel")],
@@ -282,7 +278,37 @@ impl Pane for Book {
             .map(|(k, v)| (k.to_string(), tr(v).into()))
             .collect()
     }
+    fn menu(&self) -> Vec<robotou_core::MenuItem> {
+        let items: &[(&str, &str)] = match &self.mode {
+            Mode::Browse if self.current().is_some() => &[("Contact QR", "contacts.qr")],
+            Mode::Edit(_) => &[
+                ("Add field", "contacts.field"),
+                ("Add relationship", "contacts.relationship"),
+                ("Remove pair", "contacts.remove"),
+            ],
+            _ => &[],
+        };
+        items
+            .iter()
+            .map(|&(label, id)| robotou_core::MenuItem {
+                key: String::new(),
+                label: tr(label).into(),
+                command: id.into(),
+            })
+            .collect()
+    }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+        let action = match (&self.mode, id) {
+            (Mode::Browse, "contacts.qr") => Some(K::Char('q').into()),
+            (Mode::Edit(_), "contacts.field") => Some(K::F(3).into()),
+            (Mode::Edit(_), "contacts.relationship") => Some(K::F(4).into()),
+            (Mode::Edit(_), "contacts.remove") => Some(KeyEvent::new(K::Delete, M::CONTROL)),
+            _ => None,
+        };
+        if let Some(key) = action {
+            self.press(key);
+            return true;
+        }
         if !matches!(id, "contacts.new" | "planner.refresh") {
             return false;
         }
@@ -295,11 +321,17 @@ impl Pane for Book {
         true
     }
     fn handle_key(&mut self, k: KeyEvent, _: &mut Ctx) -> Handled {
+        if matches!(k.code, K::F(3 | 4))
+            || (k.code == K::Delete && k.modifiers == M::CONTROL)
+            || (matches!(self.mode, Mode::Browse | Mode::Card(_)) && k.code == K::Char('q'))
+        {
+            return Handled::No;
+        }
         self.press(k)
     }
-    fn popup_key(&mut self, k: KeyEvent, _: &mut Ctx) -> Handled {
+    fn popup_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.wants_esc() || k == KeyEvent::new(K::Char('f'), M::CONTROL) {
-            self.press(k)
+            self.handle_key(k, ctx)
         } else {
             Handled::No
         }

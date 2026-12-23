@@ -42,7 +42,11 @@ fn contact_form_persistence_and_scannable_card() -> Result<()> {
     let card = p.vcard();
     assert!(card.contains("FN:张三\r\n") && card.contains("ORG:A\\;B"));
     assert!(!card.contains("secret") && !card.contains("private") && !card.contains("png"));
-    b.press(K::Char('q').into());
+    assert_eq!(
+        b.handle_key(K::Char('q').into(), &mut Ctx::new()),
+        Handled::No
+    );
+    assert!(b.run_command("contacts.qr", &[], &mut Ctx::new()));
     let a = Rect::new(0, 0, 88, 47);
     let mut buf = Buffer::empty(a);
     b.draw(a, &mut buf);

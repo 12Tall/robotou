@@ -87,7 +87,7 @@ impl OtpPane {
                 .iter()
                 .find(|(rect, _)| rect.contains((ev.column, ev.row).into()))
             {
-                self.handle_key(KeyEvent::new(key, KeyModifiers::NONE), ctx);
+                self.dispatch_input(KeyEvent::new(key, KeyModifiers::NONE), ctx);
             }
         }
         true
@@ -173,10 +173,7 @@ impl OtpPane {
             .enumerate()
             {
                 let row = line(start + i as u16 * step);
-                let label = format!(
-                    " {key}   {}",
-                    cells::cut(title, width.saturating_sub(5) as usize)
-                );
+                let label = format!(" {}", cells::cut(title, width.saturating_sub(1) as usize));
                 self.card.button(
                     area,
                     row,

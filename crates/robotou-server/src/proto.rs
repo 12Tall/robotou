@@ -49,6 +49,8 @@ pub fn valid_session_label(label: &str) -> bool {
 pub const CAN_METRICS: &str = "metrics";
 /// Can sample the filesystem containing a workspace directory.
 pub const CAN_WORKSPACE_METRICS: &str = "workspace_metrics";
+/// Includes extended Linux CPU sensor discovery and the statvfs block-size fallback.
+pub const CAN_WORKSPACE_METRICS_V2: &str = "workspace-metrics-v2";
 
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
@@ -81,6 +83,7 @@ pub const CAN: &[&str] = &[
     CAN_LSP_INSTALL,
     CAN_METRICS,
     CAN_WORKSPACE_METRICS,
+    CAN_WORKSPACE_METRICS_V2,
     CAN_SESSION_LABELS,
     CAN_SCOPED_FILES,
     crate::pixels::CAP,

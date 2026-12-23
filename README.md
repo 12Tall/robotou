@@ -6,7 +6,7 @@
 
 > **Windows and macOS preview 0.10.0-preview.1** · [Downloads and setup](https://github.com/12Tall/robotou/releases/tag/v0.10.0-preview.1)
 >
-> **Linux preview 0.10.0-linux.6** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.6). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
+> **Linux preview 0.10.0-linux.7** · [Download and try with a separate profile](https://github.com/12Tall/robotou/releases/tag/v0.10.0-linux.7). This desktop branch diverged at v0.4.1. The online installer below follows the stable release channel.
 
 English | [简体中文](README.zh-CN.md)
 

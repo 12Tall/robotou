@@ -11,14 +11,14 @@ fn planner_report_preserves_simultaneous_reasons_for_no_cloud_changes() {
     };
     let message = Outcome::Planner(report).label();
     for key in [
-        "Download only. Shift+S then A to enable uploads.",
+        "Download only. Choose Sync options to enable uploads.",
         "Local only",
-        "Some changes need review. Press Shift+S.",
+        "Review pending changes in Sync options.",
         "Some Outlook events are unsupported and were skipped.",
     ] {
         assert!(message.contains(tr(key)));
     }
-    assert!(message.contains("3 (Shift+S → Y)"));
+    assert!(message.contains(&format!("3 ({} → Y)", tr("Sync options"))));
     let message = PlannerReport::default().label();
     assert_eq!(message, format!("{}: 0", tr("Successful cloud writes")));
 }

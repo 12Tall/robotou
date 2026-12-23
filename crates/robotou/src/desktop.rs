@@ -549,12 +549,18 @@ impl ApplicationHandler for Desktop<'_> {
             }
             if let Some(calendar) = &mut self.calendar {
                 calendar.tick(events, self.window.as_mut().map(|v| &mut v.painter));
-                if calendar.take_calendar_request() {
+                let settings = std::mem::take(&mut calendar.request_settings);
+                if calendar.take_calendar_request() || settings {
                     self.show(events);
                     if matches!(self.app.mode, crate::modes::Mode::Normal)
-                        && self.app.modal.is_none()
+                        && self.app.allow_leave_focused()
                     {
-                        self.app.run_command("calendar.open", vec![]);
+                        if settings {
+                            self.app
+                                .run_command("settings.show", vec!["desktop.world_clocks".into()]);
+                        } else {
+                            self.app.run_command("calendar.open", vec![]);
+                        }
                     } else {
                         self.app.notify(robotou_core::t!(
                             "Finish the open dialog before opening Calendar."

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::proto::HostMetrics;
 mod workspace;
 pub use workspace::disk_space;
+pub(crate) use workspace::legacy_readings;
 
 /// Minimum elapsed time between two counter snapshots for computing delta rates.
 const MIN_SAMPLE_DT: Duration = Duration::from_millis(50);

@@ -98,7 +98,8 @@ fn list_suggestions_take_a_mouse_click_and_leave_spaces_editable() -> Result<()>
     p.board.save(db, None, "new")?;
     p.refresh();
     p.select(1);
-    p.input(KeyCode::Char('d').into());
+    assert_eq!(p.input(KeyCode::Char('d').into()), Handled::No);
+    p.dispatch_action(KeyCode::Char('d'));
     p.popup_paste("Tea", &mut Ctx::new());
     assert!(p.suggestions.is_open());
     let buf = paint(&mut p, 50, 12);
@@ -128,7 +129,8 @@ fn jump_previews_a_date_in_each_view_without_editing_or_saving() -> Result<()> {
         p.board.focus_date(original);
         p.refresh();
         let selected = p.selected;
-        assert_eq!(p.input(KeyCode::Char('g').into()), Handled::Yes);
+        assert_eq!(p.input(KeyCode::Char('g').into()), Handled::No);
+        assert_eq!(p.dispatch_action(KeyCode::Char('g')), Handled::Yes);
         assert!(p.wants_esc());
         for code in [KeyCode::Char(']'), KeyCode::PageDown, KeyCode::Delete] {
             assert_eq!(p.popup_key(code.into(), &mut ctx), Handled::Yes);
@@ -187,6 +189,7 @@ fn mouse_jump_handles_short_panes_and_month_boundaries() -> Result<()> {
     with_lang(Lang::ZhCn, || -> Result<()> {
         p.board.focus_date("2027-01-31".parse()?);
         p.refresh();
+        tap(&mut p, KeyCode::Char('o'), 35, 12);
         tap(&mut p, KeyCode::Char('g'), 35, 12);
         for key in [
             KeyCode::Char(']'),
@@ -197,6 +200,7 @@ fn mouse_jump_handles_short_panes_and_month_boundaries() -> Result<()> {
             tap(&mut p, key, 24, 6);
         }
         assert_eq!(p.rows[p.selected].date, Some("2028-03-01".parse()?));
+        tap(&mut p, KeyCode::Char('o'), 35, 12);
         tap(&mut p, KeyCode::Char('g'), 35, 12);
         tap(&mut p, KeyCode::Char('['), 35, 12);
         tap(&mut p, KeyCode::Esc, 35, 12);
@@ -214,7 +218,7 @@ fn today_is_clickable_in_both_languages_and_does_not_close_the_picker() -> Resul
             for width in [24, 28, 35] {
                 p.board.focus_date("2001-03-02".parse().unwrap());
                 p.refresh();
-                p.input(KeyCode::Char('g').into());
+                p.dispatch_action(KeyCode::Char('g'));
                 tap(&mut p, KeyCode::Char('t'), width, 12);
                 assert!(p.wants_esc());
                 tap(&mut p, KeyCode::Enter, width, 12);

@@ -6,10 +6,8 @@
 //! in the system credential store. L locks only OTP, leaving mail and sync running.
 //! Deriving the key takes about a second, so it runs on a thread.
 //!
-//! Keys: ↑↓ choose, Ctrl+C or double-click copies the code, v note (asks passphrase), e edit note, y copy
-//! revealed note, t edit groups, Tab/Shift+Tab or [/] switch group filter, / filter (name & groups),
-//! a add (an otpauth:// URI), i import a file, d delete (asks), n next code of a counter (HOTP)
-//! entry, L lock.
+//! Use arrows to select, Ctrl+C or double-click to copy, Tab to change groups,
+//! Ctrl+F to filter, n to add and L to lock. Entry actions live in the menu.
 
 mod desktop;
 mod export;
@@ -2265,16 +2263,13 @@ impl OtpPane {
                         ));
                         let row = header.len();
                         let buttons = [
-                            (
-                                format!("[t] {}", tr("Edit groups")),
-                                GroupAction::OpenEditor,
-                            ),
+                            (String::from(tr("Edit groups")), GroupAction::OpenEditor),
                             (
                                 format!("[Ctrl+C] {}", tr("Copy code")),
                                 GroupAction::CopyCode,
                             ),
-                            (format!("[v] {}", tr("View note")), GroupAction::ViewNote),
-                            (format!("[e] {}", tr("Edit note")), GroupAction::EditNote),
+                            (String::from(tr("View note")), GroupAction::ViewNote),
+                            (String::from(tr("Edit note")), GroupAction::EditNote),
                         ];
                         let mut spans = vec![Span::raw("  ")];
                         let mut col = 2u16;
@@ -2297,11 +2292,7 @@ impl OtpPane {
                         header.push(Line::from(spans));
                     } else {
                         header.push(Line::styled(
-                            format!(
-                                "[t] {} — {}",
-                                tr("Edit groups"),
-                                tr("Select an entry first")
-                            ),
+                            format!("{} — {}", tr("Edit groups"), tr("Select an entry first")),
                             dim,
                         ));
                     }
@@ -2311,7 +2302,7 @@ impl OtpPane {
                     let visible = Self::visible(open);
                     if open.vault.entries.is_empty() {
                         body.push(Line::styled(
-                            tr("No codes yet: s scans a QR code, n adds a URI, i imports a file."),
+                            tr("No codes yet. Press n to add a URI or choose Scan or Import from Actions."),
                             dim,
                         ));
                     } else if visible.is_empty() {
@@ -2367,7 +2358,10 @@ impl OtpPane {
                                 body.push(Line::from(vec![
                                     Span::raw("    "),
                                     Span::styled("│ ", accent),
-                                    Span::styled(tr("(no note — press e to add)"), dim),
+                                    Span::styled(
+                                        tr("(no note · choose Edit note to add one)"),
+                                        dim,
+                                    ),
                                 ]));
                             } else {
                                 for note_line in rev.text.lines() {
@@ -2384,8 +2378,8 @@ impl OtpPane {
                             }
                             let action_row = body.len();
                             let prefix = "    └─ ";
-                            let copy_btn = format!("[y] {}", tr("Copy note"));
-                            let edit_btn = format!("[e] {}", tr("Edit note"));
+                            let copy_btn = String::from(tr("Copy note"));
+                            let edit_btn = String::from(tr("Edit note"));
                             let hide_btn = format!("[Esc] {}", tr("Hide"));
                             let mut col = robotou_core::cells::width(prefix) as u16;
                             let copy_w = robotou_core::cells::width(&copy_btn) as u16;
@@ -2830,6 +2824,96 @@ fn render_group_editor_rows(
     Paragraph::new(visible).render(area, buf);
 }
 
+// The menu and desktop buttons share the same action dispatcher. Ordinary
+// text entry and the confirmation prompts keep their own key handling.
+const MENU_ACTIONS: &[(char, &str, &str)] = &[
+    ('v', "otp.note", "note"),
+    ('e', "otp.edit_note", "edit note"),
+    ('y', "otp.copy_note", "copy note"),
+    ('t', "otp.groups", "edit groups"),
+    ('s', "otp.scan", "scan QR"),
+    ('i', "otp.import", "import"),
+    ('N', "otp.next_counter", "next (HOTP)"),
+];
+impl OtpPane {
+    fn dispatch_input(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
+        self.content.changed();
+        self.last_key = Instant::now();
+        if matches!(self.state, State::Open(_))
+            && (self.keyring.otp_reauthentication_required()
+                || !self.keyring.touch_generation(self.seen))
+        {
+            self.follow_keyring();
+            return Handled::Yes;
+        }
+        self.keyring.touch();
+        // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
+        if matches!(key.code, KeyCode::Char('v' | 'V'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && self.takes_text()
+        {
+            match self.clipboard.get() {
+                Some(text) => self.paste(&text),
+                None => self.warn(t!("the clipboard is empty")),
+            }
+            return Handled::Yes;
+        }
+        if let Some(handled) = self.card_key(&key) {
+            return handled;
+        }
+        let enter = key.code == KeyCode::Enter;
+        match &mut self.state {
+            State::NoPlace => Handled::No,
+            // Typing ahead while the key is derived must not reach the app's shortcuts.
+            State::Unlocking(..) => Handled::Yes,
+            State::Open(_) => self.open_key(&key),
+            State::Locked(input) => {
+                if enter && !input.text.is_empty() {
+                    let pass = input.text.clone();
+                    self.unlock(pass, false);
+                } else if !input.key(&key) {
+                    return Handled::No;
+                }
+                Handled::Yes
+            }
+            State::Create { first, again } => {
+                if !enter {
+                    let target = again.as_mut().unwrap_or(first);
+                    return if target.key(&key) {
+                        Handled::Yes
+                    } else if key.code == KeyCode::Esc && again.is_some() {
+                        *again = None;
+                        first.text.clear();
+                        self.message = None;
+                        Handled::Yes
+                    } else {
+                        Handled::No
+                    };
+                }
+                match again {
+                    None if first.text.chars().count() < MIN_PASSPHRASE => {
+                        self.warn(t!("use at least {n} characters", n = MIN_PASSPHRASE));
+                    }
+                    None => {
+                        self.message = None;
+                        *again = Some(Input::secret());
+                    }
+                    Some(a) if a.text.is_empty() => {}
+                    Some(a) if a.text != first.text => {
+                        *again = None;
+                        first.text.clear();
+                        self.warn(t!("they differ; choose it again"));
+                    }
+                    Some(_) => {
+                        let pass = first.text.clone();
+                        self.unlock(pass, true);
+                    }
+                }
+                Handled::Yes
+            }
+        }
+    }
+}
 impl Pane for OtpPane {
     fn kind(&self) -> PaneKind {
         PaneKind::Otp
@@ -3023,84 +3107,19 @@ impl Pane for OtpPane {
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, _ctx: &mut Ctx) -> Handled {
-        self.content.changed();
-        self.last_key = Instant::now();
-        if matches!(self.state, State::Open(_))
-            && (self.keyring.otp_reauthentication_required()
-                || !self.keyring.touch_generation(self.seen))
-        {
-            self.follow_keyring();
-            return Handled::Yes;
-        }
-        self.keyring.touch();
-        // Ctrl+V or Ctrl+Shift+V that the terminal sends as a key, not as pasted text.
-        if matches!(key.code, KeyCode::Char('v' | 'V'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && self.takes_text()
-        {
-            match self.clipboard.get() {
-                Some(text) => self.paste(&text),
-                None => self.warn(t!("the clipboard is empty")),
-            }
-            return Handled::Yes;
-        }
-        if let Some(handled) = self.card_key(&key) {
-            return handled;
-        }
-        let enter = key.code == KeyCode::Enter;
-        match &mut self.state {
-            State::NoPlace => Handled::No,
-            // Typing ahead while the key is derived must not reach the app's shortcuts.
-            State::Unlocking(..) => Handled::Yes,
-            State::Open(_) => self.open_key(&key),
-            State::Locked(input) => {
-                if enter && !input.text.is_empty() {
-                    let pass = input.text.clone();
-                    self.unlock(pass, false);
-                } else if !input.key(&key) {
-                    return Handled::No;
-                }
-                Handled::Yes
-            }
-            State::Create { first, again } => {
-                if !enter {
-                    let target = again.as_mut().unwrap_or(first);
-                    return if target.key(&key) {
-                        Handled::Yes
-                    } else if key.code == KeyCode::Esc && again.is_some() {
-                        *again = None;
-                        first.text.clear();
-                        self.message = None;
-                        Handled::Yes
-                    } else {
-                        Handled::No
-                    };
-                }
-                match again {
-                    None if first.text.chars().count() < MIN_PASSPHRASE => {
-                        self.warn(t!("use at least {n} characters", n = MIN_PASSPHRASE));
-                    }
-                    None => {
-                        self.message = None;
-                        *again = Some(Input::secret());
-                    }
-                    Some(a) if a.text.is_empty() => {}
-                    Some(a) if a.text != first.text => {
-                        *again = None;
-                        first.text.clear();
-                        self.warn(t!("they differ; choose it again"));
-                    }
-                    Some(_) => {
-                        let pass = first.text.clone();
-                        self.unlock(pass, true);
-                    }
-                }
-                Handled::Yes
+    fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if let KeyCode::Char(c) = key.code {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && MENU_ACTIONS.iter().any(|a| a.0 == c)
+                && matches!(&self.state,State::Open(o) if o.prompt.is_none() && o.verifying.is_none() && o.importing.is_none())
+            {
+                return Handled::No;
             }
         }
+        self.dispatch_input(key, ctx)
     }
-
     /// The codes, tag chips, and note controls take clicks while no prompt is open; a double
     /// click on an entry copies its code.
     fn handle_mouse(&mut self, mut ev: MouseEvent, ctx: &mut Ctx) -> Handled {
@@ -3551,8 +3570,6 @@ impl Pane for OtpPane {
                                 ("↑↓", "choose"),
                                 ("Enter", "use focused action"),
                                 ("n", "add"),
-                                ("s", "scan QR"),
-                                ("i", "import"),
                                 ("L", "lock"),
                             ]
                         }
@@ -3560,19 +3577,11 @@ impl Pane for OtpPane {
                             && open.importing.is_none()
                             && open.filter.is_empty() =>
                         {
-                            &[
-                                ("n", "add"),
-                                ("s", "scan QR"),
-                                ("i", "import"),
-                                ("L", "lock"),
-                            ]
+                            &[("n", "add"), ("L", "lock")]
                         }
                         None if open.revealed.is_some() => &[
-                            ("y", "copy note"),
-                            ("e", "edit note"),
                             ("Esc", "hide note"),
                             ("Ctrl+C", "Copy code or double-click a row"),
-                            ("t", "edit groups"),
                             ("F2", "group icon or text"),
                             ("Tab", "group filter"),
                             ("L", "lock"),
@@ -3582,17 +3591,11 @@ impl Pane for OtpPane {
                             ("Ctrl+A", "select all"),
                             ("Shift+F10", "Export selected codes"),
                             ("Ctrl+C", "Copy code or double-click a row"),
-                            ("v", "note"),
-                            ("e", "edit note"),
-                            ("t", "edit groups"),
                             ("F2", "group icon or text"),
                             ("Tab", "group filter"),
                             ("Ctrl+F", "filter"),
                             ("n", "add"),
-                            ("s", "scan QR"),
-                            ("i", "import"),
                             ("Delete", "delete"),
-                            ("N", "next (HOTP)"),
                             ("L", "lock"),
                         ],
                     }
@@ -3639,19 +3642,48 @@ impl Pane for OtpPane {
     }
 
     fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
-        if !self.keyring.otp_reauthentication_required()
-            && self.keyring.is_generation_unlocked(self.seen)
-            && matches!(&self.state,State::Open(open) if open.prompt.is_none() && open.verifying.is_none() && open.importing.is_none() && Self::selected(open).is_some())
+        let State::Open(o) = &self.state else {
+            return Vec::new();
+        };
+        if self.keyring.otp_reauthentication_required()
+            || !self.keyring.is_generation_unlocked(self.seen)
+            || o.prompt.is_some()
+            || o.verifying.is_some()
+            || o.importing.is_some()
         {
-            return vec![robotou_core::MenuItem {
-                command: "otp.export".into(),
-                key: String::new(),
-                label: "Export selected codes".into(),
-            }];
+            return Vec::new();
         }
-        Vec::new()
+        let item = |id: &str, label: &str| robotou_core::MenuItem {
+            command: id.into(),
+            key: String::new(),
+            label: robotou_core::i18n::tr(label).into(),
+        };
+        let selected = Self::selected(o).is_some();
+        let mut items = Vec::new();
+        if selected {
+            items.push(item("otp.export", "Export selected codes"));
+        }
+        for &(code, id, label) in MENU_ACTIONS {
+            if (code == 'N'
+                && !Self::selected(o).is_some_and(|i| o.vault.entries[i].params.kind == Kind::Hotp))
+                || (!selected && !matches!(code, 's' | 'i'))
+                || (code == 'y' && o.revealed.is_none())
+            {
+                continue;
+            }
+            items.push(item(id, label));
+        }
+        items
     }
-    fn run_command(&mut self, id: &str, args: &[String], _ctx: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if let Some(&(code, _, _)) = MENU_ACTIONS.iter().find(|a| a.1 == id) {
+            if !args.is_empty() || !self.context_menu().iter().any(|i| i.command.as_str() == id) {
+                return false;
+            }
+            return self
+                .dispatch_input(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE), ctx)
+                == Handled::Yes;
+        }
         match id {
             "otp.export" if args.is_empty() => self.begin_export(),
             "otp.paste" => {
@@ -3794,7 +3826,7 @@ mod tests {
         p.settle();
         let file = dir.join("plain.txt");
         std::fs::write(&file, PLAIN).unwrap();
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
         enter(&mut p);
         p.settle();
@@ -3854,6 +3886,10 @@ mod tests {
         assert!(!p.hints().iter().any(|(k, _)| k == "Delete"));
         for action in ["n", "i"] {
             typed(&mut p, action);
+            if action == "i" {
+                assert!(matches!(p.desktop_screen(), Some(desktop::Screen::Empty)));
+                assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
+            }
             assert!(p.desktop_screen().is_none());
             p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
             assert!(matches!(p.desktop_screen(), Some(desktop::Screen::Empty)));
@@ -3909,7 +3945,7 @@ mod tests {
 
         // n moves a counter code on and saves it.
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "N");
+        assert!(p.run_command("otp.next_counter", &[], &mut Ctx::new()));
         assert!(text(&p).contains("#6"));
 
         // Locking forgets the codes; the passphrase brings them back, counter included.
@@ -3931,7 +3967,7 @@ mod tests {
     fn importing_the_same_file_again_adds_nothing_and_filter_and_delete_work() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked(dir.path());
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         p.run_command(
             "otp.paste",
             &[dir.path().join("plain.txt").display().to_string()],
@@ -3980,7 +4016,7 @@ mod tests {
         let mut p = unlocked(dir.path());
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../robotou-otp/tests/fixtures/ente-encrypted.json");
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         p.run_command(
             "otp.paste",
             &[fixture.display().to_string()],
@@ -4261,7 +4297,7 @@ mod tests {
             panic!("no path suggestions: {}", text(p));
         };
 
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         typed(&mut p, &format!("{}/exp", dir.path().display()));
         wait_list(&mut p);
         p.handle_key(tab(), &mut Ctx::new());
@@ -4295,7 +4331,7 @@ mod tests {
         p.settle();
         let file = dir.join("rich.txt");
         std::fs::write(&file, WITH_NOTES_AND_TAGS).unwrap();
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
         enter(&mut p);
         p.settle();
@@ -4416,7 +4452,7 @@ mod tests {
         first.settle();
         let file = dir.path().join("rich.txt");
         std::fs::write(&file, WITH_NOTES_AND_TAGS).unwrap();
-        typed(&mut first, "i");
+        assert!(first.run_command("otp.import", &[], &mut Ctx::new()));
         first.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
         enter(&mut first);
         first.settle();
@@ -4444,7 +4480,7 @@ mod tests {
         );
 
         // Wrong passphrase keeps note hidden.
-        typed(&mut next, "v");
+        assert!(next.run_command("otp.note", &[], &mut Ctx::new()));
         assert!(text(&next).contains("Enter vault passphrase to view note:"));
         typed(&mut next, "wrong pass");
         assert!(
@@ -4458,7 +4494,7 @@ mod tests {
         assert!(!after_wrong.contains("ALICE_SECRET_RECOVERY"));
 
         // Correct passphrase reveals ONLY the selected entry's note.
-        typed(&mut next, "v");
+        assert!(next.run_command("otp.note", &[], &mut Ctx::new()));
         typed(&mut next, "long passphrase");
         assert!(!text(&next).contains("long passphrase"));
         enter(&mut next);
@@ -4477,7 +4513,7 @@ mod tests {
         let mut p = unlocked_rich(dir.path());
 
         let reveal_current = |p: &mut OtpPane| {
-            typed(p, "v");
+            assert!(p.run_command("otp.note", &[], &mut Ctx::new()));
             typed(p, "long passphrase");
             enter(p);
             p.settle();
@@ -4535,15 +4571,15 @@ mod tests {
         let mut p = unlocked_rich(dir.path());
 
         // Reveal entry 0's note and copy it with `y`.
-        typed(&mut p, "v");
+        assert!(p.run_command("otp.note", &[], &mut Ctx::new()));
         typed(&mut p, "long passphrase");
         enter(&mut p);
         p.settle();
-        typed(&mut p, "y");
+        assert!(p.run_command("otp.copy_note", &[], &mut Ctx::new()));
         assert_eq!(p.clipboard.get().as_deref(), Some("ALICE_SECRET_RECOVERY"));
 
         // Edit revealed note directly with `e`.
-        typed(&mut p, "e");
+        assert!(p.run_command("otp.edit_note", &[], &mut Ctx::new()));
         p.handle_key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             &mut Ctx::new(),
@@ -4561,7 +4597,7 @@ mod tests {
         // Adding a note to entry 2 (which has no note) via `e` requires passphrase verification.
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "e");
+        assert!(p.run_command("otp.edit_note", &[], &mut Ctx::new()));
         assert!(text(&p).contains("Enter vault passphrase to edit note:"));
         typed(&mut p, "long passphrase");
         enter(&mut p);
@@ -4579,14 +4615,14 @@ mod tests {
         assert!(!text(&p).contains("NEW_RECOVERY_9999"));
         assert!(!text(&p).contains("BANK_PIN_HINT"));
 
-        typed(&mut p, "v");
+        assert!(p.run_command("otp.note", &[], &mut Ctx::new()));
         typed(&mut p, "long passphrase");
         enter(&mut p);
         p.settle();
         assert!(text(&p).contains("NEW_RECOVERY_9999"));
 
         // Clearing the note removes it from the vault.
-        typed(&mut p, "e");
+        assert!(p.run_command("otp.edit_note", &[], &mut Ctx::new()));
         p.handle_key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             &mut Ctx::new(),
@@ -4854,7 +4890,7 @@ mod tests {
         // Select ungrouped Bank and open the real form. Tab moves from available groups to input.
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         let form = text(&p);
         assert!(form.contains("Edit groups · Bank (dave)"), "{form}");
         assert!(form.contains("Available groups"), "{form}");
@@ -4890,14 +4926,14 @@ mod tests {
         assert_eq!(entry_tags(&p, 2), vec!["Finance", "ops", "中文", "team"]);
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         choose_group(&mut p, "ops");
         p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
         ctrl_s(&mut p);
         assert_eq!(entry_tags(&p, 2), vec!["Finance", "中文", "team"]);
 
         // A dirty Esc asks explicitly; a second Esc discards candidates without changing disk.
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "cancelled");
         enter(&mut p);
@@ -4912,7 +4948,7 @@ mod tests {
     fn group_save_requires_pending_text_to_be_added_or_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         choose_group(&mut p, "cloud");
         p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
@@ -4937,7 +4973,7 @@ mod tests {
         ctrl_s(&mut p);
         assert_eq!(entry_tags(&p, 0), vec!["work"]);
 
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "clean-pending");
         ctrl_s(&mut p);
@@ -4958,7 +4994,7 @@ mod tests {
         let mut p = unlocked_rich(dir.path());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
         p.handle_key(key(KeyCode::Down), &mut Ctx::new());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "retry-team");
         enter(&mut p);
@@ -5003,7 +5039,7 @@ mod tests {
     fn group_save_refuses_to_overwrite_an_external_vault_change() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "local-candidate");
         enter(&mut p);
@@ -5038,7 +5074,7 @@ mod tests {
     fn group_save_preserves_external_changes_to_other_entries() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "local-candidate");
         enter(&mut p);
@@ -5087,7 +5123,7 @@ mod tests {
             before
         };
 
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         let form = text(&p);
         assert!(form.contains("#legacy,team"), "structured tag: {form}");
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
@@ -5122,7 +5158,7 @@ mod tests {
         assert!(text(&p).contains("[#work 2]"));
 
         // Removing Example from work keeps the filter and selects the remaining visible entry.
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         choose_group(&mut p, "work");
         p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
         ctrl_s(&mut p);
@@ -5139,7 +5175,7 @@ mod tests {
         );
 
         // Removing the last member makes the empty filter group disappear and returns to All.
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         choose_group(&mut p, "work");
         p.handle_key(key(KeyCode::Char(' ')), &mut Ctx::new());
         ctrl_s(&mut p);
@@ -5153,7 +5189,7 @@ mod tests {
     fn shared_lock_drops_group_candidates_and_never_reveals_notes() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "not-saved");
         enter(&mut p);
@@ -5184,7 +5220,7 @@ mod tests {
     fn web_generation_lock_prevents_a_stale_group_editor_from_starting_save() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
-        typed(&mut p, "t");
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         p.handle_key(key(KeyCode::Tab), &mut Ctx::new());
         typed(&mut p, "stale-web-lock");
         enter(&mut p);
@@ -5316,7 +5352,7 @@ mod tests {
         enter(&mut p);
         let empty = text(&p);
         assert!(empty.contains("Edit groups") && empty.contains("Select an entry first"));
-        typed(&mut p, "t");
+        assert!(!p.run_command("otp.groups", &[], &mut Ctx::new()));
         assert!(text(&p).contains("Select an entry first"));
     }
 
@@ -5337,19 +5373,19 @@ mod tests {
     }
 
     #[test]
-    fn editing_tags_with_t_immediately_clears_revealed_note() {
+    fn editing_tags_from_actions_immediately_clears_revealed_note() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = unlocked_rich(dir.path());
 
         // Reveal entry 0's note.
-        typed(&mut p, "v");
+        assert!(p.run_command("otp.note", &[], &mut Ctx::new()));
         typed(&mut p, "long passphrase");
         enter(&mut p);
         p.settle();
         assert!(text(&p).contains("ALICE_SECRET_RECOVERY"));
 
-        // Pressing `t` must immediately clear/hide the revealed note.
-        typed(&mut p, "t");
+        // Choosing Edit groups must immediately clear/hide the revealed note.
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         let view = text(&p);
         assert!(view.contains("Edit groups · Example"), "{view}");
         assert!(
@@ -5382,7 +5418,7 @@ mod tests {
         }
         let file = dir.path().join("many.txt");
         std::fs::write(&file, lines).unwrap();
-        typed(&mut p, "i");
+        assert!(p.run_command("otp.import", &[], &mut Ctx::new()));
         p.run_command("otp.paste", &[file.display().to_string()], &mut Ctx::new());
         enter(&mut p);
         p.settle();
@@ -5402,8 +5438,8 @@ mod tests {
             "entry #20 visible in scrollable body: {scrolled}"
         );
 
-        // Pressing `v` keeps the passphrase prompt visible in the 10-row viewport.
-        typed(&mut p, "v");
+        // Choosing View note keeps the passphrase prompt visible in the 10-row viewport.
+        assert!(p.run_command("otp.note", &[], &mut Ctx::new()));
         let prompt_v = render_screen(&mut p, 80, 10);
         assert!(
             prompt_v.contains("Enter vault passphrase to view note:"),
@@ -5421,8 +5457,8 @@ mod tests {
             "error banner must stay visible when scrolled: {err_screen}"
         );
 
-        // Pressing `e` keeps the edit-note passphrase prompt visible.
-        typed(&mut p, "e");
+        // Choosing Edit note keeps the edit-note passphrase prompt visible.
+        assert!(p.run_command("otp.edit_note", &[], &mut Ctx::new()));
         let prompt_e = render_screen(&mut p, 80, 10);
         assert!(
             prompt_e.contains("Enter vault passphrase to edit note:"),
@@ -5430,8 +5466,8 @@ mod tests {
         );
         p.handle_key(key(KeyCode::Esc), &mut Ctx::new());
 
-        // Pressing `t` keeps Save/Cancel and the group editor visible.
-        typed(&mut p, "t");
+        // Choosing Edit groups keeps Save/Cancel and the group editor visible.
+        assert!(p.run_command("otp.groups", &[], &mut Ctx::new()));
         let prompt_t = render_screen(&mut p, 80, 10);
         assert!(
             prompt_t.contains("Edit groups") && prompt_t.contains("Save"),
@@ -5469,7 +5505,7 @@ mod tests {
         enter(&mut p);
 
         // Reveal and enter EditNote on the multiline note.
-        typed(&mut p, "e");
+        assert!(p.run_command("otp.edit_note", &[], &mut Ctx::new()));
         typed(&mut p, "long passphrase");
         enter(&mut p);
         p.settle();

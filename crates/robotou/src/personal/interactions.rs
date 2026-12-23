@@ -596,7 +596,7 @@ fn calendar_destination_controls_new_edit_paste_and_narrow_layout() -> Result<()
                     .replace(' ', "");
                 assert!(rendered.contains("Meeting"));
                 if width >= 80 {
-                    assert!(rendered.contains("Shift+S→Y"));
+                    assert!(rendered.contains(&tr("Sync options").replace(' ', "")));
                 }
                 assert!(rendered.contains(&tr("Local only").replace(' ', "")));
                 assert!(p

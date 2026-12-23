@@ -399,6 +399,7 @@ fn message_menus_follow_the_focused_region_and_selection() {
         };
         (ids(main), ids(more))
     };
+    assert_eq!(press(&mut pane, KeyCode::Char('m')), Handled::No);
     let (single, more) = commands(&pane);
     assert_eq!(
         single,
@@ -529,7 +530,7 @@ fn marked_mail_actions_use_one_uid_set_and_one_question() {
 fn marked_read_and_move_are_batched_by_uid_set() {
     let (mut pane, log) = marked_mail_pane();
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('u'));
+    assert!(pane.run_command("mail.toggle_seen", &[], &mut Ctx::new()));
     wait(&mut pane, "the marked flags", |pane| {
         text(pane).contains("3 done, 0 not done")
     });
@@ -542,7 +543,7 @@ fn marked_read_and_move_are_batched_by_uid_set() {
     assert_eq!(stores, 2, "read and unread messages need one UID set each");
 
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('m'));
+    assert!(pane.run_command("mail.move", &[], &mut Ctx::new()));
     press(&mut pane, KeyCode::Down);
     press(&mut pane, KeyCode::Enter);
     assert!(text(&pane).contains("Move 3 messages?"));
@@ -563,7 +564,7 @@ fn marked_read_and_move_are_batched_by_uid_set() {
 fn a_failed_uid_set_stays_marked_and_the_result_counts_it() {
     let (mut pane, _) = marked_mail_pane_with(true);
     ctrl(&mut pane, 'a');
-    press(&mut pane, KeyCode::Char('u'));
+    assert!(pane.run_command("mail.toggle_seen", &[], &mut Ctx::new()));
     wait(&mut pane, "the partial flag result", |pane| {
         text(pane).contains("2 done, 1 not done")
     });
@@ -580,9 +581,9 @@ fn an_older_single_reply_does_not_complete_a_new_batch() {
     let (mut pane, _) = marked_mail_pane_with(true);
     pane.open_mut().unwrap().boxes[0].cursor.selected = 2;
 
-    press(&mut pane, KeyCode::Char('s'));
+    assert!(pane.run_command("mail.toggle_star", &[], &mut Ctx::new()));
     press(&mut pane, KeyCode::Char(' '));
-    press(&mut pane, KeyCode::Char('u'));
+    assert!(pane.run_command("mail.toggle_seen", &[], &mut Ctx::new()));
     wait(&mut pane, "the unread failure", |pane| {
         text(pane).contains("0 done, 1 not done")
     });
@@ -606,12 +607,12 @@ fn two_marked_mail_batches_keep_their_own_replies() {
         let b = &mut pane.open_mut().unwrap().boxes[0];
         b.marks.set([b.key(3)], None);
     }
-    press(&mut pane, KeyCode::Char('u'));
+    assert!(pane.run_command("mail.toggle_seen", &[], &mut Ctx::new()));
     {
         let b = &mut pane.open_mut().unwrap().boxes[0];
         b.marks.set([b.key(2)], None);
     }
-    press(&mut pane, KeyCode::Char('u'));
+    assert!(pane.run_command("mail.toggle_seen", &[], &mut Ctx::new()));
     wait(
         &mut pane,
         "both marked flag batches",
@@ -1458,7 +1459,7 @@ fn folder_and_move_selectors_are_visible_highlighted_and_scroll_in_compact_and_w
         press(&mut pane, KeyCode::Esc);
         assert_eq!(pane.region, MailRegion::List);
 
-        press(&mut pane, KeyCode::Char('m'));
+        assert!(pane.run_command("mail.move", &[], &mut Ctx::new()));
         assert_eq!(pane.region, MailRegion::Content);
         for _ in 0..40 {
             press(&mut pane, KeyCode::Down);
@@ -1739,7 +1740,7 @@ fn an_account_is_added_then_mail_is_read_answered_and_deleted() {
     assert_eq!(p.title(), "Mail");
 
     // r answers it; Ctrl+S sends it, and a copy is kept in Sent.
-    press(&mut p, KeyCode::Char('r'));
+    assert!(p.run_command("mail.reply", &[], &mut Ctx::new()));
     let shown = text(&p);
     assert!(shown.contains("New message from me@example.com"), "{shown}");
     assert!(
@@ -4054,7 +4055,7 @@ fn offline_cache_is_opt_in_and_searchable_after_restart_without_imap() {
     });
     let mut p = opened_with_account(dir.path(), server.server());
     wait(&mut p, "inbox", |p| text(p).contains("Lunch"));
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     until(&mut p, "Enable encrypted");
     assert!(
         screen(&mut p).contains("me@example.com"),
@@ -4083,7 +4084,7 @@ fn offline_cache_is_opt_in_and_searchable_after_restart_without_imap() {
     press(&mut p, KeyCode::Enter);
     wait(&mut p, "body", |p| text(p).contains("Needle"));
     press(&mut p, KeyCode::Esc);
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     until(&mut p, "Bodies: 1");
     typed(&mut p, "L");
     assert!(!screen(&mut p).contains("Lunch"));
@@ -4097,7 +4098,7 @@ fn offline_cache_is_opt_in_and_searchable_after_restart_without_imap() {
     typed(&mut p, "long passphrase");
     press(&mut p, KeyCode::Enter);
     p.settle();
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     until(&mut p, "Lunch");
     for query in ["离线needle", "RECIPIENT1230", "missing-word"] {
         ctrl(&mut p, 'f');
@@ -4537,7 +4538,7 @@ fn threaded_actions_and_refresh_restore_use_displayed_thread_identity() {
     ];
     b.threaded = true;
     b.cursor.selected = 1;
-    press(&mut pane, KeyCode::Char('s'));
+    assert!(pane.run_command("mail.toggle_star", &[], &mut Ctx::new()));
     wait(&mut pane, "thread flag", |_| {
         log.lock()
             .unwrap()
@@ -5195,7 +5196,7 @@ fn terminal_contacts_can_manage_learning_and_confirm_forget() {
     let imap = robotou_mail::testing::stateful_imap_server(Default::default());
     let mut p = opened_with_account(dir.path(), imap.server());
     let book = p.open_mut().unwrap().boxes[0].worker.contacts().unwrap();
-    typed(&mut p, "K");
+    assert!(p.run_command("mail.contacts", &[], &mut Ctx::new()));
     assert!(p.contact_view.is_some());
     typed(&mut p, "l");
     assert!(!book.snapshot().unwrap().learning);
@@ -5338,7 +5339,7 @@ fn terminal_keeps_the_open_mime_and_exports_from_cache_without_overwriting() {
             .unwrap()
     };
     let snapshot = || request(robotou_mail::offline::Action::Search(Default::default()));
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     // Let the initial read finish and render the opt-in prompt before confirming.
     assert!(!snapshot().enabled);
     p.tick();
@@ -5356,7 +5357,7 @@ fn terminal_keeps_the_open_mime_and_exports_from_cache_without_overwriting() {
     assert!(snapshot().hits[0].complete);
     drop(imap);
     press(&mut p, KeyCode::Esc);
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     snapshot();
     p.tick();
     press(&mut p, KeyCode::Enter);
@@ -5468,7 +5469,7 @@ fn offline_terminal_cycles_scope_and_restarts_stale_search_pages() {
         p.render(area, &mut buf, true, &mut Vec::new());
         buf.content().iter().map(|c| c.symbol()).collect::<String>()
     };
-    typed(&mut p, "O");
+    assert!(p.run_command("mail.offline", &[], &mut Ctx::new()));
     assert!(screen(&mut p).contains("Row-55"));
     typed(&mut p, "]");
     assert!(screen(&mut p).contains("Row-05"));
@@ -5951,7 +5952,7 @@ fn terminal_spam_requires_confirmation_and_rechecks_marks() {
     let mut p = opened_with_account(dir.path(), server.server());
     wait(&mut p, "inbox", |p| text(p).contains("CheckSpam"));
     ctrl(&mut p, 'a');
-    press(&mut p, KeyCode::Char('J'));
+    assert!(p.run_command("mail.spam", &[], &mut Ctx::new()));
     let preview = draw_reading(&mut p, Rect::new(0, 0, 105, 24)).0;
     assert!(
         preview.contains("Quarantine") && preview.contains("Spam"),
@@ -5972,7 +5973,7 @@ fn terminal_spam_requires_confirmation_and_rechecks_marks() {
         2
     );
     ctrl(&mut p, 'a');
-    press(&mut p, KeyCode::Char('J'));
+    assert!(p.run_command("mail.spam", &[], &mut Ctx::new()));
     press(&mut p, KeyCode::Char('y'));
     wait(&mut p, "spam", |p| text(p).contains("2 done"));
     assert_eq!(
@@ -6162,7 +6163,7 @@ fn terminal_categories_label_change_preview_and_forget_without_sending() {
     press(&mut p, KeyCode::Esc);
     press(&mut p, KeyCode::Esc);
     assert!(screen(&mut p).replace(' ', "").contains("Yourlabel·工作"));
-    key(&mut p, 'C');
+    assert!(p.run_command("mail.categories", &[], &mut Ctx::new()));
     key(&mut p, 'b');
     assert!(screen(&mut p).contains("Remove from test batch"));
     key(&mut p, 'e');

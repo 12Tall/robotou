@@ -543,13 +543,9 @@ impl<B: Board> Planner<B> {
             if info.review > 0 {
                 status.push_str(&format!("  !{}", info.review));
             }
-            let action = match info.direction {
-                Access::Manual if info.pending > 0 => "  Shift+S → Y",
-                Access::Download if info.pending > 0 => "  Shift+S → A",
-                _ => "  Shift+S",
-            };
+            let action = format!("  {}", tr("Sync options"));
             if lines[0].width() + status.width() + action.width() < area.width as usize {
-                status.push_str(action);
+                status.push_str(&action);
             }
             let w = status.width();
             if lines[0].width() + w < area.width as usize {
@@ -685,7 +681,7 @@ impl<B: Board> Planner<B> {
                             .is_some_and(|c| c.direction == Access::Download)
                     {
                         Line::styled(
-                            tr("Download only. Shift+S then A to enable uploads."),
+                            tr("Download only. Choose Sync options to enable uploads."),
                             Style::default().fg(Color::Yellow),
                         )
                     } else {

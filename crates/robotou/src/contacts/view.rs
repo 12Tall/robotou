@@ -248,7 +248,7 @@ impl Book {
                 Mode::Edit(f) if f.dropdown() => {
                     t!("Ctrl+Space suggestions · Tab accept · Esc back")
                 }
-                Mode::Edit(_) => t!("Tab next · F3 add field · F4 add relationship · Ctrl+S save"),
+                Mode::Edit(_) => t!("Tab next · Ctrl+S save · Esc cancel"),
                 Mode::Browse => format!(
                     "{}  {}  {}",
                     self.visible.len(),

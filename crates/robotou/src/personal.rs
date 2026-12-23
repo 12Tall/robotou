@@ -992,6 +992,12 @@ impl<B: Board> Planner<B> {
             }
             return Handled::No;
         }
+        if self.picker.is_none()
+            && matches!(self.mode, Mode::Browse | Mode::Actions(_))
+            && matches!(key.code, KeyCode::Char(c) if !matches!(c,'n'|'1'..='7'|' '))
+        {
+            return Handled::No;
+        }
         // Some terminals encode the AltGr field separator as Ctrl+Alt+|.
         // Do not capture other application shortcuts.
         let chord = KeyModifiers::CONTROL | KeyModifiers::ALT;
@@ -1106,18 +1112,10 @@ impl<B: Board> Pane for Planner<B> {
                 pairs(&[("Space", "mark"), ("Ctrl+A", "select all")])
             }
             Mode::Browse if self.slot.is_some() => pairs(&[("Enter", "open")]),
-            Mode::Browse if B::BATCH => pairs(&[
-                ("n", "new"),
-                ("Ctrl+F", "filter"),
-                ("F5", "sync"),
-                ("o", "more actions"),
-            ]),
-            Mode::Browse => pairs(&[
-                ("n", "new"),
-                ("g", "Jump to date"),
-                ("F5", "sync"),
-                ("o", "more actions"),
-            ]),
+            Mode::Browse if B::BATCH => {
+                pairs(&[("n", "new"), ("Ctrl+F", "filter"), ("F5", "sync")])
+            }
+            Mode::Browse => pairs(&[("n", "new"), ("F5", "sync")]),
         }
     }
     fn wants_esc(&self) -> bool {
@@ -1171,7 +1169,35 @@ impl<B: Board> Pane for Planner<B> {
         }
         Handled::No
     }
+    fn menu(&self) -> Vec<robotou_core::MenuItem> {
+        if !matches!(self.mode, Mode::Browse) || self.picker.is_some() || self.sync_panel.is_some()
+        {
+            return vec![];
+        }
+        let (label, command) = if self.marked.is_empty() {
+            ("More", "planner.more")
+        } else {
+            (self.toggle_command().1, "planner.toggle_marked")
+        };
+        vec![robotou_core::MenuItem {
+            key: String::new(),
+            label: robotou_core::i18n::tr(label).into(),
+            command: command.into(),
+        }]
+    }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+        if matches!(id, "planner.more" | "planner.toggle_marked")
+            && Pane::menu(self)
+                .iter()
+                .any(|item| item.command.as_str() == id)
+        {
+            self.dispatch_action(if id == "planner.more" {
+                KeyCode::Char('o')
+            } else {
+                self.toggle_command().0
+            });
+            return true;
+        }
         let setup = id == "sync.calendar_setup" && B::ID == "calendar";
         if id == B::NEW || setup {
             if matches!(self.mode, Mode::Browse)
@@ -1418,12 +1444,13 @@ pub(super) mod tests {
             KeyCode::Char('1'),
             KeyCode::Char('n'),
             KeyCode::Delete,
-            specific,
         ] {
             assert_eq!(p.input(key.into()), Handled::Yes, "{key:?}");
             assert_eq!(p.message, error);
             assert!(matches!(p.mode, Mode::Browse));
         }
+        assert_eq!(p.dispatch_action(specific), Handled::Yes);
+        assert_eq!(p.message, error);
         for key in [
             KeyCode::Esc,
             KeyCode::Tab,

@@ -7704,7 +7704,7 @@ fn mail_app_compact_selector_and_hidden_hints_keep_questions_visible() {
         .add_modifier
         .contains(ratatui::style::Modifier::REVERSED));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    app.execute("mail.move", vec![]).unwrap();
     for _ in 0..40 {
         press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     }
@@ -7909,8 +7909,10 @@ fn otp_group_editor_keyboard_runs_through_the_actual_app_modal() {
         "{list}"
     );
 
-    // The modal dispatches `t`, Tab, text (including t), Enter-as-add, and Ctrl+S to the form.
+    // Only a menu action opens the form. Its text fields still accept t.
     press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    assert!(!screen(&mut app).contains("Edit groups · Example"));
+    app.execute("otp.groups", vec![]).unwrap();
     assert!(screen(&mut app).contains("Edit groups · Example (alice)"));
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     type_text(&mut app, "team");
@@ -7928,7 +7930,7 @@ fn otp_group_editor_keyboard_runs_through_the_actual_app_modal() {
     assert_eq!(vault.entries[0].tags(), vec!["work", "cloud", "team"]);
 
     // Dirty Esc is resolved inside the editor; only a later Esc closes the outer modal.
-    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    app.execute("otp.groups", vec![]).unwrap();
     press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
     type_text(&mut app, "discard-me");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
@@ -7987,7 +7989,7 @@ fn otp_scrolled_group_hits_follow_the_redrawn_viewport_after_focus_and_resize() 
             let groups = (0..36).map(|n| format!("history-{n:02}"));
             let (_dir, mut app, path) = app_with_synthetic_otp_groups(groups);
             draw_sized(&mut app, 80, 20);
-            press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+            app.execute("otp.groups", vec![]).unwrap();
 
             press(&mut app, KeyCode::End, KeyModifiers::NONE);
             let scrolled = draw_sized(&mut app, 80, 20);
@@ -10471,4 +10473,36 @@ fn following_preview_never_releases_another_tab() {
         app.panes[&id].preview_selection(),
         Some(dir.path().join("second.html"))
     );
+}
+
+#[test]
+fn visible_plugin_switches_in_one_click_even_with_actions_open() {
+    let mut app = App::new_default();
+    for alias in ["memo", "todo"] {
+        crate::addons::set_runtime_enabled(alias, true).unwrap();
+    }
+    let original = app.focused_id();
+    let select = |app: &mut App, name: &str| {
+        draw_sized(app, 136, 40);
+        let r = rect_of(
+            app,
+            &Hit::AddonLauncher {
+                addon: name.into(),
+                launcher: name.into(),
+            },
+        );
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), r.x + 1, r.y));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), r.x + 1, r.y));
+    };
+    select(&mut app, "memo");
+    assert!(app.addon_launcher_open("memo", "memo"));
+    let memo = app.focused_id();
+    app.open_addon_actions((4, 4));
+    assert!(matches!(app.mode, Mode::Context(_)));
+    select(&mut app, "todo");
+    assert!(app.addon_launcher_open("todo", "todo"));
+    select(&mut app, "memo");
+    assert_eq!(app.focused_id(), memo);
+    select(&mut app, "memo");
+    assert_eq!(app.focused_id(), original);
 }

@@ -45,6 +45,12 @@ $$
             ("数据集清理清单", "- 缺失值\n- 重复行", 172800),
             ("论文阅读 · 梯度下降", "复习收敛条件。", 345600),
         ])
+        db.executescript("""
+            CREATE TABLE folders(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE);
+            CREATE TABLE memo_folders(memo INTEGER PRIMARY KEY,folder INTEGER NOT NULL);
+            INSERT INTO folders(name) VALUES ('课题研究'), ('项目会议');
+            INSERT INTO memo_folders VALUES (2, 2), (3, 1), (4, 1);
+        """)
     env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
                                      "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR") if k in os.environ}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(config), ROBOTOU_HOME=str(home),

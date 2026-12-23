@@ -425,7 +425,7 @@ impl Center {
             }
             if i != 0 {
                 detail.push(t!(
-                    "Enter opens the module · Shift+S for permissions and review"
+                    "Enter opens the module · More → Sync options for permissions and review"
                 ));
             } else if !state.running && matches!(state.last, None | Some((_, Outcome::Locked))) {
                 detail.push(t!("Open and unlock Mail first."));

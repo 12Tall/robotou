@@ -56,7 +56,7 @@ def verify(exe, home, output):
     app = subprocess.Popen([exe, "--fresh", str(project)], cwd=project, env=env)
 
     # Keep all agenda assertions and input in grid coordinates at 1x.
-    padding = 32 - 18
+    padding = 32  # integrated title and second plugin row
 
     def frame():
         g = window.get_geometry()
@@ -136,10 +136,23 @@ def verify(exe, home, output):
         row_height = (agenda[1] - 144) // weeks
         click(65 + cell % 7 * 99, 135 + cell // 7 * row_height)
         assert bar(frame(), selected, 70) != day
-        x11.key("t")
+        snapshot("other-date")
+        click(244, 100)
+        snapshot("date-menu")
+        x11.key("Home")
+        for _ in range(4):
+            x11.key("Down")
+        x11.key("Return")
         x11.wait_for(lambda: bar(frame(), selected, 70) == day, "today not restored")
         x11.key("n")
-        snapshot("event")
+        draft = snapshot("event")
+        # Click the second toolbar directly while an event form has focus.
+        click(388, 9)
+        assert bar(frame(), selected, 500), "Todo did not open on first click"
+        click(305, 9)
+        returned = snapshot("event-return")
+        assert draft.crop((45, 54, 740, 350)).tobytes() == returned.crop(
+            (45, 54, 740, 350)).tobytes(), "switching discarded the form"
         x11.key("Escape")
         x11.key("Escape")
         assert records(events, "SELECT spec FROM events ORDER BY id") == initial
@@ -150,12 +163,13 @@ def verify(exe, home, output):
         x11.key("Escape")
         assert not completed()
         click(x + 13, y + 26)
-        x11.key("d", "Shift_L")
+        snapshot("todo-selection")
+        click(70, 100)
         x11.wait_for(lambda: completed() == [("整理设计评审记录",)], "wrong task completed")
         snapshot("todo-completed")
         x11.key("4")
         snapshot("todo-done")
-        x11.key("d", "Shift_L")
+        click(185, 100)
         x11.wait_for(lambda: not completed(), "task not reopened")
         snapshot("todo-reopened")
         x11.key("1")
@@ -180,7 +194,7 @@ def verify(exe, home, output):
         account = snapshot("account")
         address = bar(account, field, 280)
         save = bar(account, accent, 80)
-        assert save and address and save[0] > 200
+        assert save and address and add[0] < save[0] <= address[0] and save[1] > address[1]
         x, y = save[0], address[1]
         click(x + 145, y + 26)
         assert frame().getpixel((x + 350, y + 24)) == field

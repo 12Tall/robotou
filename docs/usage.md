@@ -66,8 +66,12 @@ command = "keys.prefix"
 | Refresh the current data panel or sync Calendar or Todo | F5 |
 | Sync all selected modules once | Alt+S or click **Sync now** in the status bar |
 | Retry only failed modules | Click **Retry failed** in the status bar or run `sync.retry` |
-| Complete or reopen tasks in Todo, complete linked tasks in Calendar | Shift+D |
+| Complete or reopen tasks in Todo, complete linked tasks in Calendar | **Done** or **Reopen** |
 | Previous / next problem | Shift+F8 / F8 |
+
+When a plugin menu is open, click another visible plugin icon once to switch.
+Returning to a plugin restores its open form. Confirmation prompts still need a choice.
+Use **Actions** or the context menu for additional commands. Custom mappings stay in effect.
 
 ## Desktop window
 
@@ -118,6 +122,7 @@ Use a direct transfer for SSH. Programs may require explicit graphics settings.
 
 The GUI opens a [translucent month view](architecture/desktop-wallpaper.png) at the lower right of the desktop.
 It stays behind application windows and remains visible when the workspace is in the tray.
+Click the gear at the top of the calendar to open its settings.
 Hold Ctrl and double-click a date to open its day agenda. A disabled Calendar prompts you to enable it.
 Under Settings → Desktop, enable `calendar_plain_double_click` to allow ordinary double-clicks too.
 To hide the desktop calendar, turn off `calendar_wallpaper` and restart Robotou.
@@ -128,6 +133,10 @@ Quitting the last project closes the calendar.
 The calendar shows ISO week numbers, today’s date and local time.
 In Settings, search for `world_clocks` and enter up to two comma-separated time zones,
 such as `Europe/London,America/New_York`. Leave it empty for local time only.
+Set `weather_city` to show the current temperature and a weather icon. Clear it to turn weather off.
+Weather is off by default. The city goes to [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api).
+Robotou uses the first result’s coordinates for [Open-Meteo weather](https://open-meteo.com/en/docs) every 30 minutes.
+World clocks and weather update after you save.
 
 On small displays the calendar shrinks to fit the available area. Changes to desktop scaling can take a few seconds to appear.
 On X11, the calendar follows the current workspace's reported work area, including panel changes.
@@ -429,7 +438,10 @@ F5 refreshes the sample. Tab switches actions, Enter runs the selected action an
 Alt+M opens notification history over the workspace. Esc returns to the previous editor tab.
 The bottom bar shows ♨ for CPU temperature and ▤ for workspace disk use.
 Click a dash to check for missing CPU sensors, an inaccessible volume or an older remote daemon.
-After upgrading an older robotou-server, reconnect the workspace. SSH never uses local readings.
+The server measures the volume containing the workspace and reads CPU sensors available to your login.
+On older Linux servers with missing readings, Robotou uses the existing connection to run a read-only
+`df` and `/sys` check at most every 15 seconds during ordinary polling. No elevated permissions are requested.
+A VM or container may expose no CPU sensors. SSH never substitutes local readings.
 
 Notifications appear above workspace content at the top right. Ordinary notices disappear
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
@@ -2960,18 +2972,16 @@ complete them there using the same local Todo data.
 
 The desktop task list puts the title beside its priority and due date.
 A red **!** indicates an overdue task. A green **✓** appears on completed tasks.
-The checkbox on the left marks a task for a batch action. Press **Shift+D** to
-complete or reopen it. In narrow windows, tags and notes follow the title.
+The checkbox on the left marks a task for a batch action. Choose **Done** or **Reopen**. In narrow windows, tags and notes follow the title.
 
-Press o or click More to see available actions and views in Todo or Calendar.
-Use ↑/↓, PgUp/PgDn, Home/End or the wheel to move. Enter, a click, or
-the displayed shortcut runs an action. Esc closes the menu without changing
+Choose **More** to see available actions and views in Todo or Calendar.
+Use ↑/↓, PgUp/PgDn, Home/End or the wheel to move. Enter or a click runs an action. Esc closes the menu without changing
 the selection. Marked batches keep their own controls instead.
 
 1–4 select open, today, overdue and completed. 5 shows tomorrow and 6 shows
 this Monday through Sunday, including overdue tasks in that week. Click the
 tabs or use their numbers. Press Ctrl+F to filter titles, tags, lists and notes,
-Enter to apply (an empty filter clears it), Esc to cancel. Press s to switch
+Enter to apply (an empty filter clears it), Esc to cancel. Choose **More → Sort** to switch
 between due and priority order. Filters and sorting stay in the open pane.
 
 In **Today** and **Tomorrow**, press **n**, type a title and press **Enter**.
@@ -2985,7 +2995,7 @@ relative to today on your computer. **Ctrl+S** saves and **Esc** cancels.
 **Paste a list** directly in Todo or Calendar, or paste several lines in
 a new form with only the date or start filled in. Use one item per line.
 Blank lines are skipped. In Today and Tomorrow, plain task titles inherit
-the tab's due date. In Calendar, use **+** first to paste tasks due on the
+the tab's due date. In Calendar, use **More → Task** first to paste tasks due on the
 selected day. A full pipe-separated task uses the date in that line.
 
 Review the items with the wheel, ↑/↓ or PgUp/PgDn. Paste again to replace
@@ -2994,21 +3004,20 @@ the preview. **Ctrl+S** or **Save all** saves the whole list together.
 open. If any row fails, nothing is added. A batch can contain up to 100 items,
 48 KiB after dates are filled in, and 2048 bytes per item.
 
-- d opens task details. Enter a list name or choose an existing one with F2,
-  then Tab to add a one-line note. Clear the name to leave the list. Use g
+- **More → Details** opens task details. Enter a list name or choose an existing one with F2,
+  then Tab to add a one-line note. Clear the name to leave the list. Use **More → Group**
   to group by list and show subtasks immediately after their parent.
-- + creates a subtask of the selected top-level task. Subtasks inherit the
+- **More → Subtask** creates a subtask of the selected top-level task. Subtasks inherit the
   parent's list, have their own due date, note and completion status, and
   remain searchable even if the parent isn't in the view. Remove subtasks
   before deleting a parent; there is no cascading delete.
 - Space or a click on the row checkbox marks a task. Ctrl+A selects or clears all
-  tasks in the current filtered view, including rows off screen. Shift+D
-  completes the selection (reopens it in Done). Esc clears marks without
+  tasks in the current filtered view, including rows off screen. **Done** completes the selection. **Reopen** restores completed tasks. Esc clears marks without
   saving. If another session changed a selected task, the entire batch
   rolls back. Esc then F5 reloads the list.
   After a successful change, click the [count in the header](architecture/desktop-todo-completed.png)
   or press **4** for Done or **1** for Open to see the destination list.
-- t opens timing for an open task. Use Tab, F2 or clicks to set the date,
+- **More → Timing** opens timing for an open task. Use Tab, F2 or clicks to set the date,
   local time, repeat rule and optional alert (0–1439 minutes before the
   deadline). Date-only tasks become overdue the next day. Clearing the
   date also clears the due time, recurrence and relative alert.
@@ -3025,14 +3034,14 @@ open. If any row fails, nothing is added. A batch can contain up to 100 items,
   tags, list, note, parent, time and relative alert. Fixed reminders and
   child tasks stay with the original occurrence. Reopening and
   completing the old occurrence cannot create a second copy.
-- 7 shows delivered and snoozed reminders. Use z to choose a delay or
+- 7 shows delivered and snoozed reminders. Use **More → Snooze** to choose a delay or
   dismiss this occurrence, then Enter to save. Snoozing does not change
   the deadline. Use F5 to refresh an already open view. A reminder missed
   while offline is delivered once on the next poll with Todo enabled.
   The global notification contains a count, not private task titles.
   Calendar does not need to be enabled.
 
-Use ↑/↓ or the wheel to select a task, Shift+D to toggle completion, Enter or a
+Use ↑/↓ or the wheel to select a task, **Done** or **Reopen** to toggle completion, Enter or a
 double click to edit, Delete then y to delete, Esc to cancel, F5 to reload.
 New and existing tasks open on the title. Click Due date or Priority, or press
 F2 in that field, to pick a value. Task list names and tags suggest matches
@@ -3095,19 +3104,19 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
 | Ctrl+C or double-click an entry | Copy the current code without spaces. Single-click selects the row. HOTP counters stay unchanged. |
-| `t` | Edit the selected entry's groups |
+| Actions → Edit groups | Edit the selected entry's groups |
 | Tab / Shift+Tab | Move among group filters |
 | F2 on a named group or right-click its sidebar row | Set an icon or short label. Ctrl+S saves. Esc cancels. |
-| `v` / `e` | View / edit the selected entry's password-gated note |
+| Actions → Note / Edit note | View / edit the selected entry's password-gated note |
 | Ctrl+F | Filter by name or group (Esc clears) |
 | n | Add one `otpauth://` URI (paste it) |
-| `s` | Select one OTP QR code on the local screen |
-| `i` | Import a file |
+| Actions → Scan QR | Select one OTP QR code on the local screen |
+| Actions → Import | Import a file |
 | Delete | Delete, after `y` |
-| Shift+N | Next code of a counter (HOTP) entry |
+| Actions → Next (HOTP) | Next code of a counter (HOTP) entry |
 | `L` | Lock |
 
-**Scan a QR code.** Unlock OTP and press `s`, then drag around one visible QR code,
+**Scan a QR code.** Unlock OTP and choose **Actions → Scan QR**, then drag around one visible QR code,
 including its white border. Check the account label: `y` adds that code, `n` skips it,
 and Esc stops without adding the remaining entries. Each accepted entry is saved
 immediately. For Google Authenticator migration codes, press Enter between entries to
@@ -3118,7 +3127,7 @@ Screen capture runs locally, not on a remote workspace. The selection expires af
 Windows uses the built-in Windows PowerShell and Windows Forms. Linux needs
 `/usr/bin/maim` for X11 or `/usr/bin/slurp` and `/usr/bin/grim` on a compatible
 Wayland compositor. For an SSH terminal, an unsupported compositor or blocked
-desktop permissions, use `a` to paste a setup URI instead.
+desktop permissions, use **n** to paste a setup URI instead.
 
 A group badge can use an emoji or up to eight display columns of text. Leave the field empty to reset it.
 Badges are stored with the encrypted entries. Editing a badge keeps the original name and memberships.
@@ -3133,7 +3142,7 @@ Esc to leave; changed candidates require explicit discard confirmation. An empty
 valid and places the entry in **Untagged**. Editing groups never reveals a note or asks for another
 passphrase after the vault is already unlocked.
 
-`i` imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
+**Actions → Import** imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
 asks for its export password, the plain text one is a list of `otpauth://` URIs, which most
 other authenticator apps export too. Tab completes the file's path as a shell does (`~` is your
 home folder; several matches are listed). Codes already in the vault are skipped, and lines that
@@ -3286,20 +3295,20 @@ In the mail pane:
 | n | Write a new message |
 | `h` in the desktop reader | Switch between HTML and plain text |
 | `o` in the desktop reader | Open HTML in a workspace tab |
-| `r`, `R` | Reply, reply to all (without your own address) |
-| `f` | Forward |
+| Actions → Reply / Reply All | Reply, reply to all (without your own address) |
+| Actions → Forward message | Forward |
 | Delete twice | Review and confirm. The second press can also be `y`. Esc cancels |
-| C | Open Bayesian categories for the current message |
-| `m` | Move to another folder, after `y` |
-| `J`, `H` | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
+| Actions → Bayesian categories | Open Bayesian categories for the current message |
+| Actions → Move | Move to another folder, after `y` |
+| Actions → Spam / Not spam | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
 | `F`, then `J` | Select an existing folder and confirm its use as Junk for this account |
 | `U` in the reader | Preview a mailto unsubscribe draft |
-| `u` | Read / unread |
-| `s` | Star |
+| Actions → Mark read / unread | Read / unread |
+| Actions → Add star / Remove star | Star |
 | F5 | Refresh |
 | `M` | Load or retry up to 50 older messages in the current folder |
 | Ctrl+F | Search the live folder on the server |
-| `O` | From the list, open read-only offline mail for this account |
+| Actions → Offline mail | From the list, open read-only offline mail for this account |
 | `P` | While reading, keep this message including attachments offline |
 | `U` | From the list, open local recovery drafts for this account |
 | `F3` | While composing, open templates for the sending account |
@@ -3389,7 +3398,7 @@ Mail. The active workspace uses one signed-in IMAP connection per account.
   cancels pending actions and requests dismissal where supported. The OS
   may retain a notification or silently suppress it.
 
-**Offline mail.** Press `O` in the message list and confirm with `y` to enable
+**Offline mail.** Choose **Actions → Offline mail** in the message list and confirm with `y` to enable
 caching for this account. After unlocking, a recent snapshot can appear while
 the live list refreshes. Cached rows show the last sync time and can be stale.
 Offline reading leaves server flags unchanged and never queues actions.
@@ -3436,7 +3445,7 @@ local date in YYYY-MM-DD format. A missing name stays visible as `{{name}}`.
 
 **Bayesian categories.** Click **▾ Bayesian categories** in the reader.
 It applies to the displayed message. Right-click a message
-or press `C` for the full training and rule controls. Click Work, Personal, Travel or a previous category
+or choose **Actions → Bayesian categories** for the full training and rule controls. Click Work, Personal, Travel or a previous category
 to label the message. Click another category to correct it. **Forget this label** undoes
 the manual label. **New category** lets you type your own name and click **Label this message**.
 Only manual labels train this account.
@@ -3767,7 +3776,7 @@ GET, without saved form data.
 
 Use `/calendar` (or `calendar.open`) to enable the optional local add-on. 1–4 show
 month, Monday-based week, day and the next 30 days. Click a date to select
-it; double-click for day view. Use ←/→ for adjacent periods, t for today,
+it; double-click for day view. Use ←/→ for adjacent periods, **More → Today** for today,
 ↑/↓ or the wheel to select, n to add on the selected date, Enter or double-click
 to edit and Delete then y to delete. Edit/delete apply to the entire recurring
 series. Esc cancels. If another session changes or deletes the event during
@@ -3779,12 +3788,11 @@ It shows due tasks and event times with their titles. The calendar status
 beside each event distinguishes local entries from synced entries. In narrow
 windows the agenda moves below the grid. Use ↑/↓ to reach further entries.
 
-Press o or click More for all available actions and views, even in a narrow pane.
-Press g in any Calendar view to jump to a date without opening an event.
+Choose **More** for all available actions and views, even in a narrow pane.
+Choose **More → Go to date** in any Calendar view to jump to a date without opening an event.
 In the picker, use ‹ / › or PgUp/PgDn for months, « / » or [ / ] for years,
 and t for today. The day is clamped to the last day of short months. Enter
 or Apply moves the current view; Esc leaves the original selection untouched.
-In Todo, g still groups tasks.
 
 Month view shows the selected day's events and tasks below the grid, or on
 the right in panes at least 112 columns wide and 14 rows tall. Click a day
@@ -3801,15 +3809,15 @@ The destination also applies to a list pasted into a blank new event form.
 **Pending upload** means the event is queued. **Outlook ✓** means the saved
 version matches the acknowledged Outlook version. Once a create request has
 been sent, the event cannot switch back to local. Check Outlook before
-recreating an event with an unconfirmed upload. Use Shift+S to review conflicts.
+recreating an event with an unconfirmed upload. Use **More → Sync options** to review conflicts.
 
-Click the sync status in the header or press Shift+S for sync options.
+Click the sync status in the header or choose **More → Sync options**.
 The arrow count shows queued edits, and **!** counts items needing attention.
-With **Outlook · manual**, press Shift+S then Y, sign in for this run,
+With **Outlook · manual**, choose **More → Sync options** then Y, sign in for this run,
 and review the primary calendar and each proposed upload.
-If the header says **Download only**, press Shift+S then A and explicitly
+If the header says **Download only**, choose **More → Sync options** then A and explicitly
 approve uploads when setting up automatic access. This can upload other
-pending changes too. For individual review, use Shift+S then Y. Use F5 for
+pending changes too. For individual review, use **More → Sync options** then Y. Use F5 for
 the current calendar with its saved authorization. Choosing Outlook never
 grants write access.
 
@@ -3869,7 +3877,7 @@ Plain titles share the selected time or the default 09:00. In a blank
 all-day form, plain titles create all-day events. Check the dates and times
 in the preview, then press **Ctrl+S** to save all or **Esc** to cancel.
 
-Press a on a date for an all-day event. Date-only starts use civil dates,
+Choose **More → All day** on a date for an all-day event. Date-only starts use civil dates,
 not instants. The optional Through date is **inclusive**: for example,
 `2027-05-01 | Trip | once | | 2027-05-03 | travel` covers three dates.
 Leave Through empty for one day. Reminders count back from local midnight.
@@ -3904,8 +3912,8 @@ the existing custom option. Examples:
 The start date must match the pattern. Use either a count or an inclusive
 end date. Numbered monthly dates after the 28th and numbered Feb 29
 anniversaries are not supported. Events stay local until explicitly linked.
-With Todo enabled, press + to add a task for the selected date, Enter or
-double-click a □ task to edit it, or Shift+D to complete it. To delete or
+With Todo enabled, choose **More → Task** to add a task for the selected date, Enter or
+double-click a □ task to edit it, or **Done** to complete it. To delete or
 reopen a task use Todo. Calendar never deletes tasks. Task edits retain
 lists, notes and subtasks and check for changes from other sessions.
 Legacy records without revision data remain read-only. Press F5 to refresh
@@ -3916,9 +3924,11 @@ off does not delete it.
 ### Markdown memos
 
 Use **View → Memos** or **Alt+A** and `memo`. Enable the add-on once when prompted.
-Click a memo to preview it. Esc returns through the current view and closes the plugin from its list.
-Use **F3** to assign a folder and comma-separated tags, then **Ctrl+S**.
-Use **F4** and **Enter** to filter by a folder or tag. In the folder list, **n** creates,
+The left tree groups memos by folder, including **Unfiled**. Click a folder to expand or collapse it.
+Use ↑/↓ to select and ←/→ to fold or enter a folder. Click a memo to preview it on the right.
+Narrow windows show the selected memo at full width. Esc returns through the current view and closes the plugin from its list.
+Use **Organize memo** to assign a folder and comma-separated tags, then **Ctrl+S**.
+Use **Manage folders** and **Enter** to filter by a folder or tag. In the folder list, **n** creates,
 **F2** renames and **Delete** then **y** removes the folder while keeping its memos.
 
 Choose **n** or `memo new` to create a memo. Press **Enter** or **F2** to edit it,
@@ -3931,7 +3941,7 @@ Use **PgUp** and **PgDn** or scroll over the preview. **Esc** returns to the lis
 The preview renders basic Markdown and shows formula source. Open the editor for typeset math or text
 beyond the first 8,192 characters.
 
-Press **a** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
+Choose **Actions → Add memo ID to Agent draft** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
 The request contains the memo ID and leaves the title and body out. Review the entire draft before pressing
 **Enter** to send it. The Agent needs separate approval to read the body. Press **Esc** to deny that request.
 
@@ -3978,7 +3988,7 @@ Viewing counts never starts sign-in or sends an upload.
   **Local / paused** includes private tasks and tasks outside the active lists.
   **Linked** means a cloud record exists. Further edits may still need syncing.
 
-Use **Shift+S** inside Calendar or Todo to review permissions and conflicts.
+Use **More → Sync options** inside Calendar or Todo to review permissions and conflicts.
 
 Press **Alt+S** or click **Sync now** in the status bar to run the selected
 modules once, even with the timer off. The status bar counts completed modules.
@@ -3997,7 +4007,7 @@ modules and changes awaiting review stay out of the retry list.
 
 For just Calendar or Todo, press **F5** or click **F5 Sync** in that pane.
 It reloads local data and uses that module's existing authorization and upload
-preference. Without authorization you get sign-in options. **Shift+S** opens
+preference. Without authorization you get sign-in options. **More → Sync options** opens
 the manual review and authorization controls. A locked vault needs unlocking.
 Conflicts and changes requiring approval still wait for review.
 
@@ -4006,10 +4016,10 @@ Conflicts and changes requiring approval still wait for review.
 acknowledged in this run. One task and its checklist can require several writes.
 Zero means no write was confirmed. Check the local-only count and pending changes
 even when the download succeeded.
-**Download only** leaves local changes on this device. Press **Shift+S**,
+**Download only** leaves local changes on this device. Choose **More → Sync options**,
 then **A** and **Y** to authorize automatic uploads of eligible changes.
 **Local only** includes items created before linking and tasks outside active
-lists. Press **Shift+S** then **Y** for a one-time session. After sign-in,
+lists. Choose **More → Sync options** then **Y** for a one-time session. After sign-in,
 choose to review local items, then confirm each upload separately. Confirming
 creates a new cloud item and links future edits. Check for duplicates first.
 Declining leaves that item private. Only supported events and ungrouped
@@ -4052,7 +4062,7 @@ todo_minutes = 5
   and searches. IDLE can still report Inbox changes while writing or searching.
   Locking stops live updates. No scheduled sending or deleting.
 - **Calendar / To Do**: enable the relevant add-on. Create or unlock the
-  shared Mail or 2FA vault. In either Calendar or Todo press **S** (Shift+S). Select **A Auto** to configure the current module.
+  shared Mail or 2FA vault. In either Calendar or Todo choose **More → Sync options**. Select **A Auto** to configure the current module.
   Use an authorized public Microsoft app with device-code support. Choose
   **N** or Enter for download only or explicitly choose **Y** for automatic
   uploads of new and edited items, **including pending changes**. Review
@@ -4131,8 +4141,7 @@ Duplicate references are isolated rather than merged or deleted.
 
 ### Outlook calendar (experimental, manual sync)
 
-Open `calendar.open` and click **Shift+S Sync options** (or press **Shift+S**; on a narrow
-screen see **o More**). The panel asks before connecting. Check the
+Open `calendar.open` and choose **More → Sync options**. The panel asks before connecting. Check the
 calendar and each proposed change; scroll with ↑/↓ or PgDn. **Y** approves,
 **N** or Enter declines. **Esc** stops further steps and returns to the
 refreshed calendar. Requests already sent cannot be recalled. The command
@@ -4340,10 +4349,10 @@ Press Alt+A, type `contacts` and enable the plugin when prompted. Press **n** to
 **F2** to edit, **Ctrl+F** to search and **Delete** to remove a contact after confirmation.
 The name is required. Use a local JPEG or PNG for the avatar. For a company or related person,
 press **Ctrl+Space**, select with arrows, then press **Tab** to accept.
-Use **F3** for a custom field such as QQ or a license plate, **F4** for a relationship,
-and **Ctrl+Delete** to remove the selected pair. **Ctrl+S** saves and **Esc** returns.
+Use **Add field** for a custom field such as QQ or a license plate, **Add relationship** for a relationship,
+and **Remove pair** to remove the selected pair. **Ctrl+S** saves and **Esc** returns.
 
-Press **q** to show a vCard QR code. It includes the name, phone, email, organization,
+Choose **Contact QR** to show a vCard QR code. It includes the name, phone, email, organization,
 job title and address. Custom fields, relationships and photos stay private.
 The plugin stores contacts in the local profile’s SQLite database without encryption.
 

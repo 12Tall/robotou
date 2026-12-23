@@ -130,6 +130,10 @@ impl Change {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["advanced","usb_mapping"]))
     }
 
+    pub fn calendar_display(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if ["world_clocks","weather_city","calendar_plain_double_click"].iter().any(|key|*at==path(&["desktop",key])))
+    }
+
     pub fn launcher_order(&self) -> bool {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["ui","launcher_order"]))
     }
@@ -1108,6 +1112,10 @@ impl Form {
         if typed.is_empty() {
             return Outcome::Change(Change::Remove(field.path), field.label);
         }
+        if calendar_setting(&field.path, typed).is_err() {
+            self.editing = Some(input);
+            return Outcome::Change(Change::Set(field.path, Value::from(typed)), field.label);
+        }
         if field.path == path(&["ui", "launcher_order"])
             && crate::persist::parse_launcher_order(typed).is_err()
         {
@@ -1520,6 +1528,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                     "false",
                 ),
                 ("desktop", "world_clocks", Control::Text, ""),
+                ("desktop", "weather_city", Control::Text, ""),
                 ("desktop", "integrated_titlebar", Control::Toggle, "true"),
                 ("mail", "remote_images", Control::Toggle, "true"),
             ],
@@ -1628,6 +1637,7 @@ pub(crate) fn fixed_fields() -> impl Iterator<Item = (&'static str, &'static str
 /// What each fixed setting does.
 pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
+        ("desktop","weather_city")=>"Weather city · sent to Open-Meteo · clear to disable",
         ("desktop","world_clocks")=>"World clocks · up to two zones, e.g. Europe/London,Asia/Tokyo",
         ("desktop","calendar_wallpaper")=>"Show desktop calendar (restart)",
         ("desktop","calendar_plain_double_click")=>"Allow double-click without Ctrl on desktop calendar",
@@ -1669,9 +1679,9 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
         ("sync", "mail") => "Refresh unlocked mail folders",
         ("sync", "mail_minutes") => "Mail interval (minutes)",
         ("sync","mail_desktop")=>"Desktop mail notifications",
-        ("sync", "calendar") => "Outlook calendar · authorize with Shift+S → A",
+        ("sync", "calendar") => "Outlook calendar · authorize in Sync options",
         ("sync", "calendar_minutes") => "Calendar interval (minutes)",
-        ("sync", "todo") => "Microsoft To Do · authorize with Shift+S → A",
+        ("sync", "todo") => "Microsoft To Do · authorize in Sync options",
         ("sync", "todo_minutes") => "To Do interval (minutes)",
         ("vault", "remember") => "Remember the 2FA and mail passphrase",
         _ => "",
@@ -2141,8 +2151,31 @@ fn usb_ids(typed: &str) -> Result<Array> {
     Ok(ids)
 }
 
+fn calendar_setting(at: &[Seg], typed: &str) -> Result<()> {
+    if at == path(&["desktop", "world_clocks"]) && !typed.trim().is_empty() {
+        let mut zones = Vec::new();
+        for item in typed.split(',') {
+            let zone = item.trim().parse::<chrono_tz::Tz>().ok();
+            if zone.is_none() || zones.contains(&zone) || zones.len() >= 2 {
+                bail!(t!(
+                    "Enter up to two distinct time zones, e.g. Asia/Tokyo,Europe/London"
+                ));
+            }
+            zones.push(zone);
+        }
+    }
+    if at == path(&["desktop", "weather_city"])
+        && (typed.chars().count() > 80 || typed.chars().any(char::is_control))
+    {
+        bail!(t!("Enter a city name of up to 80 characters."));
+    }
+    Ok(())
+}
 /// `text` with `change` made, comments and everything else kept.
 pub fn apply(text: &str, change: &Change) -> Result<String> {
+    if let Change::Set(at, value) = change {
+        calendar_setting(at, value.as_str().unwrap_or(""))?;
+    }
     let mut doc: DocumentMut = text.parse().map_err(|_| {
         anyhow::anyhow!(t!(
             "config.toml is not valid TOML: edit it as text (c) to see where"
@@ -2905,6 +2938,23 @@ mod tests {
         form.render(area, (0, 0), &mut buf, true);
         assert_eq!(form.scroll_position(shown).first, requested);
         assert!(form.targets.iter().any(|&(_, i)| i == form.selected));
+    }
+
+    #[test]
+    fn calendar_settings_validate_before_writing() {
+        let clocks = path(&["desktop", "world_clocks"]);
+        for invalid in [
+            "Bad/City",
+            "Asia/Tokyo,Asia/Tokyo",
+            "UTC,Asia/Tokyo,Europe/London",
+        ] {
+            assert!(calendar_setting(&clocks, invalid).is_err());
+        }
+        assert!(calendar_setting(&clocks, "Asia/Tokyo, Europe/London").is_ok());
+        assert!(calendar_setting(&clocks, "").is_ok());
+        let city = path(&["desktop", "weather_city"]);
+        assert!(calendar_setting(&city, "东京").is_ok());
+        assert!(calendar_setting(&city, "x\ny").is_err());
     }
 
     #[test]

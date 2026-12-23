@@ -53,7 +53,13 @@ fn capacity(root: &Path) -> Option<DiskSpace> {
     fn bytes_for(blocks: impl Into<u64>, size: impl Into<u64>) -> Option<u64> {
         blocks.into().checked_mul(size.into())
     }
-    let bytes = |blocks| bytes_for(blocks, stat.f_frsize);
+    let bytes = |blocks| {
+        if stat.f_frsize == 0 {
+            bytes_for(blocks, stat.f_bsize)
+        } else {
+            bytes_for(blocks, stat.f_frsize)
+        }
+    };
     let total = bytes(stat.f_blocks)?;
     let used = total.checked_sub(bytes(stat.f_bfree)?)?;
     let available = bytes(stat.f_bavail)?.min(total - used);
@@ -129,7 +135,13 @@ fn read_temperature(class: &Path) -> Option<f32> {
         let name = fs::read_to_string(dir.join("name")).unwrap_or_default();
         if !matches!(
             name.trim(),
-            "coretemp" | "k10temp" | "zenpower" | "cpu_thermal"
+            "coretemp"
+                | "k10temp"
+                | "k8temp"
+                | "zenpower"
+                | "cpu_thermal"
+                | "cpu-thermal"
+                | "peci_cputemp"
         ) {
             continue;
         }
@@ -143,9 +155,15 @@ fn read_temperature(class: &Path) -> Option<f32> {
                 continue;
             };
             let label = fs::read_to_string(dir.join(format!("{key}_label"))).unwrap_or_default();
-            let is_package = label.starts_with("Package id") || label.trim() == "Tdie";
+            let is_package = label.starts_with("Package id")
+                || matches!(label.trim(), "Tdie" | "Package" | "Die");
             // Tctl can include a fan control offset, so prefer Tdie when present.
-            if !is_package && !matches!(label.trim(), "" | "Tctl") && !label.starts_with("Core ") {
+            if !is_package
+                && !matches!(label.trim(), "" | "Tctl")
+                && !label.starts_with("Core ")
+                && !label.starts_with("Tccd")
+                && !label.starts_with("CPU")
+            {
                 continue;
             }
             let value = reading(&entry.path());
@@ -161,7 +179,10 @@ fn read_temperature(class: &Path) -> Option<f32> {
             .filter_map(|dir| {
                 let kind = fs::read_to_string(dir.join("type")).ok()?;
                 match kind.trim() {
-                    "x86_pkg_temp" | "cpu-thermal" | "cpu_thermal" | "cpu-thermal-zone" => {
+                    "x86_pkg_temp" => reading(&dir.join("temp")),
+                    name if name.starts_with("cpu")
+                        && (name.contains("thermal") || name.ends_with("-temp")) =>
+                    {
                         reading(&dir.join("temp"))
                     }
                     _ => None,
@@ -172,10 +193,67 @@ fn read_temperature(class: &Path) -> Option<f32> {
     Some(temp as f32 / 1000.0)
 }
 
+// Parse only the bounded, numeric output of our legacy host probe.
+pub(crate) fn legacy_readings(output: &[u8]) -> Option<(Option<DiskSpace>, Option<f32>)> {
+    let mut disk = None;
+    let mut package = None;
+    let mut core = None;
+    let mut zone = None;
+    for line in std::str::from_utf8(output).ok()?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next()? {
+            "disk" => {
+                let mut bytes = || fields.next()?.parse::<u64>().ok()?.checked_mul(1024);
+                if let (Some(total), Some(used), Some(available)) = (bytes(), bytes(), bytes()) {
+                    if total > 0 && used <= total && available <= total - used {
+                        disk = Some(DiskSpace {
+                            total,
+                            used,
+                            available,
+                        });
+                    }
+                }
+            }
+            name => {
+                let slot = match name {
+                    "package" => &mut package,
+                    "core" => &mut core,
+                    "zone" => &mut zone,
+                    _ => continue,
+                };
+                let temp = fields
+                    .next()
+                    .and_then(|n| n.parse::<i32>().ok())
+                    .filter(|n| (-40_000..=150_000).contains(n));
+                *slot = (*slot).max(temp);
+            }
+        }
+    }
+    let temp = package.or(core).or(zone).map(|t| t as f32 / 1000.0);
+    (disk.is_some() || temp.is_some()).then_some((disk, temp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn legacy_sensor_selection_and_workspace_capacity() {
+        let (d, t) =
+            legacy_readings(b"disk 900 300 500\ncore 84000\npackage 61200\nzone 52000\n").unwrap();
+        assert_eq!(
+            d.unwrap(),
+            DiskSpace {
+                total: 900 * 1024,
+                used: 300 * 1024,
+                available: 500 * 1024
+            }
+        );
+        assert_eq!(t, Some(61.2));
+        assert_eq!(legacy_readings(b"disk 1 8 0\ncore 999999"), None);
+        assert!(legacy_readings(b"disk 200 100 80").unwrap().1.is_none());
+    }
 
     #[test]
     fn prefer_package_temperature_and_ignore_unrelated_sensors() {
@@ -190,6 +268,8 @@ mod tests {
         fs::create_dir_all(&zone).unwrap();
         fs::write(zone.join("type"), "x86_pkg_temp\n").unwrap();
         fs::write(zone.join("temp"), "47000").unwrap();
+        assert_eq!(read_temperature(class), Some(47.0));
+        fs::write(zone.join("type"), "cpu-thermal").unwrap();
         assert_eq!(read_temperature(class), Some(47.0));
         fs::write(chip.join("name"), "k10temp").unwrap();
         fs::write(chip.join("temp1_label"), "Tctl").unwrap();

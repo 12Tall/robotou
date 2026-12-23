@@ -100,6 +100,7 @@ pub struct MetricsPoll {
     asking: Option<(String, Receiver<PollOutcome>)>,
     asked: Option<Instant>,
     local_sampler: Arc<Mutex<Option<MetricsSampler>>>,
+    legacy_probe: Option<Instant>,
 }
 
 impl Default for MetricsPoll {
@@ -114,6 +115,7 @@ impl Default for MetricsPoll {
             asking: None,
             asked: None,
             local_sampler: Arc::new(Mutex::new(None)),
+            legacy_probe: None,
         }
     }
 }
@@ -363,6 +365,8 @@ impl App {
             self.metrics.asked = None;
         }
         if changed {
+            self.metrics.legacy_probe = None;
+            self.metrics.support = MetricsSupport::Unknown;
             self.redraw = true;
         }
     }
@@ -370,6 +374,7 @@ impl App {
     /// Forces an immediate background telemetry refresh on the next tick.
     pub(crate) fn refresh_host_metrics(&mut self) {
         self.metrics.asked = None;
+        self.metrics.legacy_probe = None;
         self.metrics.support = MetricsSupport::Unknown;
         self.redraw = true;
     }
@@ -397,6 +402,7 @@ impl App {
             self.metrics.workspace_root.clone_from(&root);
             self.metrics.link_generation = generation;
             self.metrics.snapshot = None;
+            self.metrics.legacy_probe = None;
             self.metrics.support = MetricsSupport::Unknown;
             self.metrics.asking = None;
             self.metrics.asked = None;
@@ -457,7 +463,13 @@ impl App {
             }
         }
 
-        if is_remote && self.metrics.support == MetricsSupport::Unsupported {
+        if is_remote
+            && self.metrics.support == MetricsSupport::Unsupported
+            && self
+                .metrics
+                .legacy_probe
+                .is_none_or(|at| at.elapsed() < Duration::from_secs(15))
+        {
             return dirty;
         }
 
@@ -485,28 +497,73 @@ impl App {
             };
             let (tx, rx) = channel();
             let dest = target_key.clone();
+            let native = client.can(robotou_server::proto::CAN_WORKSPACE_METRICS);
+            let config = self.metrics.config;
+            let legacy = !client.can(robotou_server::proto::CAN_WORKSPACE_METRICS_V2);
+            let probe = legacy
+                && (config.disk || config.temperature)
+                && self
+                    .metrics
+                    .legacy_probe
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(15));
+            if probe {
+                self.metrics.legacy_probe = Some(Instant::now());
+            }
+            let cached = self
+                .metrics
+                .snapshot
+                .as_ref()
+                .map(|s| (s.metrics.workspace_disk, s.metrics.cpu_temp_c));
             std::thread::spawn(move || {
-                let outcome = if !client.supports_metrics() {
-                    PollOutcome::Unsupported
-                } else {
-                    let support = if client.can(robotou_server::proto::CAN_WORKSPACE_METRICS) {
-                        MetricsSupport::Supported
-                    } else {
-                        MetricsSupport::HostOnly
-                    };
-                    match client.workspace_metrics(root.to_str()) {
-                        Ok(Some((metrics, rtt))) => PollOutcome::Sample(
-                            Box::new(TelemetrySnapshot {
-                                metrics,
-                                rtt: Some(rtt),
-                                remote: true,
-                                target: dest,
-                                collected_at: Instant::now(),
-                            }),
-                            support,
-                        ),
-                        Ok(None) => PollOutcome::Unsupported,
-                        Err(_) => PollOutcome::Unavailable,
+                let started = Instant::now();
+                let reading = client.workspace_metrics(root.to_str());
+                let outcome = match reading {
+                    Err(_) => PollOutcome::Unavailable,
+                    Ok(reading) => {
+                        let has_counters = reading.is_some();
+                        let (mut metrics, rtt) = reading.unwrap_or_default();
+                        let mut support = if native {
+                            MetricsSupport::Supported
+                        } else {
+                            MetricsSupport::HostOnly
+                        };
+                        // Some earlier servers know the RPC but report only a subset of
+                        // Linux CPU sensors. Never replace a successful native reading.
+                        if legacy
+                            && ((config.disk && metrics.workspace_disk.is_none())
+                                || (config.temperature && metrics.cpu_temp_c.is_none()))
+                        {
+                            let fields = if probe {
+                                root.to_str()
+                                    .and_then(|path| client.legacy_linux_readings(path))
+                            } else {
+                                cached
+                            };
+                            if let Some((disk, temp)) = fields {
+                                metrics.workspace_disk = metrics.workspace_disk.or(disk);
+                                metrics.cpu_temp_c = metrics.cpu_temp_c.or(temp);
+                                if metrics.workspace_disk.is_some() {
+                                    support = MetricsSupport::Supported;
+                                }
+                            }
+                        }
+                        if !has_counters
+                            && metrics.workspace_disk.is_none()
+                            && metrics.cpu_temp_c.is_none()
+                        {
+                            PollOutcome::Unsupported
+                        } else {
+                            PollOutcome::Sample(
+                                Box::new(TelemetrySnapshot {
+                                    metrics,
+                                    rtt: Some(if has_counters { rtt } else { started.elapsed() }),
+                                    remote: true,
+                                    target: dest,
+                                    collected_at: Instant::now(),
+                                }),
+                                support,
+                            )
+                        }
                     }
                 };
                 let _ = tx.send(outcome);

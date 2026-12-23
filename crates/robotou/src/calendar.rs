@@ -568,11 +568,11 @@ impl Board for Calendar {
     const NEW_SLASH: &'static str = "calendar new";
     const TABS: &'static [&'static str] = &["1 Month", "2 Week", "3 Day", "4 Agenda"];
     const CONTROLS: &'static [(KeyCode, &'static str)] = &[
-        (KeyCode::Char('g'), "g Go to date"),
+        (KeyCode::Char('g'), "Go to date"),
         (KeyCode::Left, "←"),
-        (KeyCode::Char('t'), "t Today"),
+        (KeyCode::Char('t'), "Today"),
         (KeyCode::Right, "→"),
-        (KeyCode::Char('a'), "a All day"),
+        (KeyCode::Char('a'), "All day"),
     ];
     const FIELDS: &'static [Field] = &[
         Field::Start,

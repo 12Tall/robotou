@@ -114,7 +114,7 @@ impl Window {
         #[cfg(target_os = "linux")]
         let attrs = {
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
-            attrs.with_x11_window_type(vec![WindowType::Desktop])
+            attrs.with_x11_window_type(vec![WindowType::Normal])
         };
         #[cfg(windows)]
         let attrs =
@@ -186,7 +186,12 @@ impl Window {
     ) -> Result<Option<Size>> {
         if check {
             #[cfg(target_os = "linux")]
-            let area = self.work.current()?;
+            let area = {
+                if self.shown {
+                    self.work.keep_above_desktop(&self.window);
+                }
+                self.work.current()?
+            };
             #[cfg(not(target_os = "linux"))]
             let area = work_area(events);
             if let Some(next) = placement(events, area) {

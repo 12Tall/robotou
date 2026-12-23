@@ -51,7 +51,7 @@ def windows():
     active = []
     for win in screen.screen().root.query_tree().children:
         try:
-            if win.get_attributes().map_state == X.IsViewable and win.get_geometry().width > 350 and win.get_wm_name() != "Robotou Calendar":
+            if win.get_attributes().map_state == X.IsViewable and win.get_geometry().width > 350 and win.get_wm_name() not in ("Robotou Calendar", "Test desktop icons"):
                 active.append(win)
         except (error.BadWindow, error.BadDrawable):
             # The UI thread can release a hidden window between X requests.
@@ -108,9 +108,9 @@ def check_calendar(main):
     geo = cal.get_geometry()
     print("calendar", geo.x, geo.y, geo.width, geo.height, geo.depth, flush=True)
     assert (geo.x, geo.y, geo.width, geo.height, geo.depth) == (914, 332, 434, 476, 32)
-    assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 1
+    assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 2
     assert cal.get_wm_hints().input == 0
-    for prop, values in (("_NET_WM_WINDOW_TYPE", ["DESKTOP"]),
+    for prop, values in (("_NET_WM_WINDOW_TYPE", ["NORMAL"]),
                          ("_NET_WM_STATE", ["BELOW", "STICKY", "SKIP_TASKBAR", "SKIP_PAGER"])):
         atoms = cal.get_full_property(screen.intern_atom(prop), X.AnyPropertyType).value
         assert all(screen.intern_atom(prop + "_" + value) in atoms for value in values)
@@ -160,8 +160,24 @@ def check_day_editor(cal):
     double_click_today(cal, False)
     time.sleep(.5)
     assert not windows()
-    day = double_click_today(cal, True)
-    win = window()
+    # A desktop icon manager can map a full-screen sibling after login.
+    root = screen.screen().root
+    icons = root.create_window(0, 0, 1360, 820, 0, X.CopyFromParent)
+    icons.change_property(screen.intern_atom("_NET_WM_WINDOW_TYPE"), Xatom.ATOM, 32,
+                          [screen.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")])
+    icons.set_wm_name('Test desktop icons')
+    icons.map()
+    screen.sync()
+    try:
+        def above_icons():
+            stack = root.query_tree().children
+            return stack.index(cal) > stack.index(icons)
+        wait_for(above_icons, "calendar covered by desktop icon layer")
+        day = double_click_today(cal, True)
+        win = window()
+    finally:
+        icons.destroy()
+        screen.sync()
     assert len(windows()) == 1
     assert str(day) in win.get_full_property(screen.intern_atom("_NET_WM_NAME"), X.AnyPropertyType).value.decode()
     if len(sys.argv) > 2:
@@ -199,7 +215,7 @@ def check_work_area(cal):
         root.change_property(desktop, Xatom.CARDINAL, 32, [1])
         screen.sync()
         wait_for(lambda: geometry() == (862, 72, 306, 336), "calendar did not fit workspace")
-        assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 1
+        assert len(cal.shape_get_rectangles(shape.SK.Input).rectangles) == 2
         assert calendars() == [cal]
     finally:
         root.delete_property(desktop)
@@ -277,6 +293,22 @@ def test(root):
             ImageGrab.grab(xdisplay=os.environ["DISPLAY"], bbox=(898, 316, 1360, 820)).save(sys.argv[2])
         check_day_editor(calendar)
         check_work_area(calendar)
+        geo = calendar.get_geometry()
+        xtest.fake_input(screen, X.MotionNotify, x=geo.x + 217, y=geo.y + 20)
+        xtest.fake_input(screen, X.ButtonPress, 1)
+        xtest.fake_input(screen, X.ButtonRelease, 1)
+        screen.sync()
+        win = window()
+        key("Return")
+        for letter in "utc":
+            key(letter, "Shift_L")
+        key("Return")
+        wait_for(lambda: 'world_clocks = "UTC"' in config.read_text(),
+                 "gear did not open an editable world clock setting")
+        key("Escape")
+        close(win)
+        wait_for(lambda: not windows(), "calendar settings did not close")
+        print("calendar settings opened from the desktop", flush=True)
         dbus.Interface(item, "org.kde.StatusNotifierItem").Activate(0, 0)
         win = window()
         assert calendars() == [calendar]

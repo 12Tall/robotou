@@ -910,6 +910,44 @@ impl Client {
         self.workspace_metrics(None)
     }
 
+    /// Used only for older Linux workspace hosts, on an existing connection.
+    /// Spawn through the regular process API, never through the local shell.
+    pub fn legacy_linux_readings(
+        &self,
+        root: &str,
+    ) -> Option<(Option<crate::DiskSpace>, Option<f32>)> {
+        if !root.starts_with('/') || self.can(crate::proto::CAN_WORKSPACE_METRICS_V2) {
+            return None;
+        }
+        let linux = match &self.welcome().info {
+            Some(info) => info.os == "linux",
+            None => self.info().ok()?.os == "linux",
+        };
+        if !linux {
+            return None;
+        }
+        self.probe_linux_readings(root)
+    }
+
+    pub(crate) fn probe_linux_readings(
+        &self,
+        root: &str,
+    ) -> Option<(Option<crate::DiskSpace>, Option<f32>)> {
+        let ran = self
+            .run(
+                &["/bin/sh".into(), "-s".into()],
+                root,
+                &Default::default(),
+                include_bytes!("metrics/legacy-linux.sh"),
+                Duration::from_secs(2),
+            )
+            .ok()?;
+        if ran.code != Some(0) || ran.stdout.len() > 16 * 1024 {
+            return None;
+        }
+        crate::metrics::legacy_readings(&ran.stdout)
+    }
+
     /// Older daemons continue to serve host counters without a disk capacity reading.
     pub fn workspace_metrics(
         &self,

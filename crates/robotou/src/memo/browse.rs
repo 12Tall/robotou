@@ -7,6 +7,7 @@ pub(super) struct Layout {
     // Mouse events are relative to the pane, even when rendered in a modal.
     pub(super) list: Rect,
     preview: Rect,
+    width: u16,
 }
 impl Layout {
     pub(super) fn page(&self) -> isize {
@@ -16,7 +17,11 @@ impl Layout {
 
 impl Notebook {
     pub(super) fn load_preview(&mut self) {
-        let key = self.rows.get(self.selected).map(|r| r.0);
+        let key = self
+            .rows
+            .get(self.selected)
+            .filter(|_| self.tree.heading.is_none())
+            .map(|r| r.0);
         if matches!((&self.preview, key), (Some((old,_)), Some(k)) if (old.0,old.1)==(k.0,k.1)) {
             return;
         }
@@ -91,11 +96,12 @@ impl Notebook {
             }
             MouseEventKind::Down(MouseButton::Left) if over(self.layout.list) => {
                 let index = self.first + usize::from(ev.row - self.layout.list.y);
-                if index < self.rows.len() {
-                    self.expanded = self.layout.preview.is_empty();
-                    self.selected = index;
-                    self.load_preview();
+                if matches!(self.tree.nodes.get(index), Some(tree::Node::Memo(_))) {
+                    self.expanded = self.layout.list.width < 72
+                        && self.layout.preview.is_empty()
+                        && self.layout.list.width == self.layout.width;
                 }
+                self.tree_select(index, true);
             }
             _ => return Handled::No,
         }
@@ -125,23 +131,15 @@ impl Notebook {
         header.render(row(0, 0, width), buf);
         let (mut x, mut y) = (0, 1);
         for (key, label) in [
-            (K::Char('n'), "n New"),
-            (K::Enter, "Enter Edit"),
-            (
-                K::Char(' '),
-                if self.expanded {
-                    "Space List"
-                } else {
-                    "Space Preview"
-                },
-            ),
-            (K::Char('a'), "a Agent draft"),
-            (K::Char('f'), "Ctrl+F Filter"),
-            (K::Delete, "Del Delete"),
-            (K::F(3), "Folder and tags"),
-            (K::F(4), "Folders and tags"),
+            (K::Char('n'), "New"),
+            (K::Enter, "Edit"),
+            (K::Char(' '), if self.expanded { "List" } else { "Preview" }),
+            (K::Char('f'), "Filter"),
+            (K::Delete, "Delete"),
+            (K::F(3), "Organize memo"),
+            (K::F(4), "Manage folders"),
         ] {
-            if self.rows.is_empty() && !matches!(key, K::Char('n' | 'f') | K::F(4)) {
+            if self.preview.is_none() && !matches!(key, K::Char('n' | 'f') | K::F(4)) {
                 continue;
             }
             let part = Span::styled(
@@ -176,50 +174,62 @@ impl Notebook {
             Line::styled(message, Style::default().fg(Color::Yellow)).render(row(0, y, width), buf);
             y += 1;
         }
-        if y >= area.height || self.rows.is_empty() {
+        if y >= area.height || self.tree.nodes.is_empty() {
             return;
         }
         let left = if self.expanded {
             0
         } else if width >= 72 {
-            width.min(120) * 2 / 5
+            (width * 7 / 20).clamp(24, 42)
         } else {
             width
         };
         let top = y + 1;
         let height = area.height - top;
+        self.layout.width = width;
         if left > 0 {
             self.layout.list = Rect::new(0, top, left, height);
-            self.first = (self.selected + 1).saturating_sub(height as usize);
-            Line::styled(format!("  {}", tr("Updated")), muted).render(row(0, y, left), buf);
-            for (j, (_, title, when)) in self
-                .rows
+            let cursor = self.cursor();
+            self.first = self
+                .first
+                .min(cursor)
+                .max((cursor + 1).saturating_sub(height as usize));
+            Line::styled(format!("  {}", tr("Folders")), muted).render(row(0, y, left), buf);
+            for (j, node) in self
+                .tree
+                .nodes
                 .iter()
                 .enumerate()
                 .skip(self.first)
                 .take(height as usize)
             {
-                let selected = j == self.selected;
-                let date = if left >= 42 {
-                    when.as_str()
-                } else {
-                    when.get(5..10).unwrap_or("")
+                let line = row(0, top + (j - self.first) as u16, left);
+                let (label, style) = match *node {
+                    tree::Node::Folder(id) => {
+                        let name = self
+                            .tree
+                            .folders
+                            .iter()
+                            .find(|(key, _)| *key == id)
+                            .map_or(tr("Unfiled"), |(_, name)| name.as_str());
+                        let arrow = if self.tree.closed.contains(&id) {
+                            "▸"
+                        } else {
+                            "▾"
+                        };
+                        (format!(" {arrow}  {name}"), accent)
+                    }
+                    tree::Node::Memo(index) => {
+                        (format!("    ▤  {}", self.rows[index].1), Style::default())
+                    }
                 };
-                let style = if selected {
+                let style = if j == cursor {
                     accent.bg(Color::Rgb(34, 67, 83))
                 } else {
-                    Style::default()
+                    style
                 };
-                let line = row(0, top + (j - self.first) as u16, left);
                 buf.set_style(line, style);
-                Line::from(vec![
-                    Span::styled(
-                        format!("{} {date}  ", if selected { "›" } else { " " }),
-                        if selected { accent } else { muted },
-                    ),
-                    Span::raw(title.as_str()),
-                ])
-                .render(line, buf);
+                Line::styled(label, style).render(line, buf);
             }
         }
         if left == width {
@@ -239,8 +249,8 @@ impl Notebook {
             return;
         }
         Line::from(vec![
-            Span::styled(format!("#{}  ", key.0), muted),
             Span::styled(self.rows[self.selected].1.as_str(), accent),
+            Span::styled(format!("  {}", self.rows[self.selected].2), muted),
             Span::styled(
                 format!("   {}", self.tags.get(&key.0).map_or("", String::as_str)),
                 muted,

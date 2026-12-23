@@ -236,15 +236,15 @@ pub(crate) fn common_lines() -> Vec<String> {
                 ("← / Esc", tr("Back to menu")),
                 ("Space / Ctrl+click", tr("Select / deselect message")),
                 ("Shift+↑/↓ / Shift+click", tr("Extend selection")),
-                ("C", tr("Bayesian categories")),
                 ("Delete ×2", tr("Delete again to confirm, Esc to cancel")),
             ][..],
         ),
         (
             tr("Calendar"),
             &[
-                ("Shift+S → Y", tr("Review uploads individually")),
-                ("Shift+S → A", tr("Set up Outlook Calendar sync")),
+                ("1–4", tr("Calendar")),
+                ("← / →", tr("Previous / Next")),
+                ("F5", tr("sync")),
             ][..],
         ),
         (

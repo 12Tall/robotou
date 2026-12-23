@@ -62,10 +62,7 @@ fn short_toolbars_show_named_actions_and_mouse_opens_the_same_form() -> Result<(
     let mut calendar = Planner::<Calendar>::new(Some(home.path().join("calendar")));
     todo.board.save(todo.db.as_ref().unwrap(), None, "Finish")?;
     todo.refresh();
-    for (lang, new, more) in [
-        (Lang::En, "n New", "o More"),
-        (Lang::ZhCn, "n 新增", "o 更多"),
-    ] {
+    for (lang, new, more) in [(Lang::En, "New", "More"), (Lang::ZhCn, "新建", "更多")] {
         with_lang(lang, || {
             for w in [24, 35, 84] {
                 let screen = paint(&mut todo, w, 12);
@@ -107,7 +104,8 @@ fn menu_scroll_and_escape_do_not_move_or_edit_the_underlying_list() -> Result<()
     p.refresh();
     p.apply(KeyCode::Down)?;
     let old = p.rows[p.selected].key.unwrap().0;
-    assert_eq!(p.input(KeyCode::Char('o').into()), Handled::Yes);
+    assert_eq!(p.input(KeyCode::Char('o').into()), Handled::No);
+    assert!(p.run_command("planner.more", &[], &mut Ctx::new()));
     assert!(p.wants_esc());
     paint(&mut p, 24, 5);
     p.handle_mouse(

@@ -15,7 +15,7 @@ use robotou_core::{
 use unicode_width::UnicodeWidthStr;
 
 type Command = (KeyCode, &'static str);
-const MORE: Command = (KeyCode::Char('o'), "o More");
+const MORE: Command = (KeyCode::Char('o'), "More");
 
 pub(super) struct Menu {
     commands: Vec<Command>,
@@ -27,9 +27,9 @@ impl<B: Board> Planner<B> {
         (
             KeyCode::Char('D'),
             if self.board.completed_view() {
-                "D Reopen"
+                "Reopen"
             } else {
-                "D Done"
+                "Done"
             },
         )
     }
@@ -39,7 +39,7 @@ impl<B: Board> Planner<B> {
         let own = row.is_some_and(|r| r.key.is_some());
         let linked = self.board.task_anchor().is_some() && crate::addons::is_enabled("todo");
         let due = linked && matches!(row.and_then(|r| r.schedule), Some(Schedule::Due(Some(_))));
-        let mut commands = vec![(KeyCode::Char('n'), "n New"), (KeyCode::F(5), "F5 Sync")];
+        let mut commands = vec![(KeyCode::Char('n'), "New"), (KeyCode::F(5), "Sync")];
         if B::BATCH && own {
             commands.push(self.toggle_command());
         }
@@ -55,18 +55,18 @@ impl<B: Board> Planner<B> {
             commands.push((key, label));
         }
         if linked {
-            commands.push((KeyCode::Char('+'), "+ Task"));
+            commands.push((KeyCode::Char('+'), "Task"));
         }
         if due {
-            commands.push((KeyCode::Char('D'), "D Done"));
+            commands.push((KeyCode::Char('D'), "Done"));
         }
         if own || due {
-            commands.push((KeyCode::Enter, "Enter Edit"));
+            commands.push((KeyCode::Enter, "Edit"));
         }
         if own {
-            commands.push((KeyCode::Delete, "Del Delete"));
+            commands.push((KeyCode::Delete, "Delete"));
         }
-        commands.push((KeyCode::Char('S'), "Shift+S Sync options"));
+        commands.push((KeyCode::Char('S'), "Sync options"));
         commands
     }
 
@@ -86,29 +86,27 @@ impl<B: Board> Planner<B> {
 
     pub(super) fn toolbar(&self, width: u16) -> Vec<Command> {
         let mut commands = self.commands();
-        if width < 40 && B::ID == "calendar" {
-            for (key, label) in &mut commands {
-                if *key == KeyCode::Char('g') {
-                    *label = "g Date";
-                }
+        // Keep primary actions in a stable order. Everything else is in More.
+        let mut room = usize::from(width).saturating_sub(tr(MORE.1).width() + 2);
+        commands.retain(|(key, label)| {
+            if !matches!(
+                key,
+                KeyCode::Char('n' | 'D' | 'f')
+                    | KeyCode::Enter
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::F(5)
+            ) {
+                return false;
             }
-        }
-        let width = usize::from(width);
-        let size = |label: &str| tr(label).width() + 2;
-        if commands.iter().map(|(_, s)| size(s)).sum::<usize>() > width
-            || B::TABS.iter().map(|s| size(s)).sum::<usize>() > width
-        {
-            let mut remaining = width.saturating_sub(size(MORE.1));
-            commands.retain(|(_, s)| {
-                let w = size(s);
-                if w > remaining {
-                    return false;
-                }
-                remaining -= w;
-                true
-            });
-            commands.push(MORE);
-        }
+            let size = tr(label).width() + 2;
+            if size > room {
+                return false;
+            }
+            room -= size;
+            true
+        });
+        commands.push(MORE);
         commands
     }
 }

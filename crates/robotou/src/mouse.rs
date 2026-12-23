@@ -103,6 +103,28 @@ impl App {
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.notify_outside_focused_content(ev);
         }
+        // A visible launcher is a direct destination. Only dismiss transient
+        // overlays outside their bounds; forms and confirmations retain focus.
+        if ev.kind == MouseEventKind::Down(MouseButton::Left)
+            && matches!(
+                self.hitmap.hit(ev.column, ev.row),
+                Some(Hit::Launcher(_) | Hit::AddonLauncher { .. })
+            )
+        {
+            let overlay = match &self.mode {
+                Mode::Context(menu) => Some(menu.area(self.screen)),
+                Mode::Metrics(s) => {
+                    Some(crate::host_metrics::card_layout(self.screen, self, s).area)
+                }
+                Mode::Jobs(_) => Some(crate::ui::popup_area(self.screen)),
+                Mode::Palette(s) if s.picker.is_none() => Some(self.palette_targets.0),
+                _ => None,
+            };
+            if overlay.is_some_and(|area| !contains(area, ev.column, ev.row)) {
+                self.mode = Mode::Normal;
+                self.palette_scrollbar_drag = None;
+            }
+        }
         if matches!(self.mode, Mode::Confirm(_)) {
             self.handle_confirm_mouse(ev, self.screen);
             return;

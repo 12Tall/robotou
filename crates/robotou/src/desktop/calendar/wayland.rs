@@ -186,10 +186,17 @@ impl Layer {
                 self.surface
                     .set_buffer_scale((size.width / logical.width) as i32);
             }
-            if self.state.pointer.is_some() || self.role.version() >= 4 {
+            {
                 let r = super::grid_input(logical);
                 let region = self.compositor.create_region(&self.queue.handle(), ());
                 region.add(r.x.into(), r.y.into(), r.width.into(), r.height.into());
+                let settings = super::settings_input(logical);
+                region.add(
+                    settings.x.into(),
+                    settings.y.into(),
+                    settings.width.into(),
+                    settings.height.into(),
+                );
                 self.surface.set_input_region(Some(&region));
                 region.destroy();
             }

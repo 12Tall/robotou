@@ -2,6 +2,7 @@
 //! Never serialize note titles or bodies into workspace or terminal history.
 mod browse;
 mod organize;
+mod tree;
 use crate::personal::{self, Key};
 use anyhow::{ensure, Context, Result};
 use ratatui::{
@@ -131,6 +132,7 @@ struct Notebook {
     rows: Vec<(Key, String, String)>,
     selected: usize,
     first: usize,
+    tree: tree::Tree,
     preview: Option<(Key, String)>,
     wrapped: Option<(u16, Vec<Line<'static>>)>,
     expanded: bool,
@@ -160,6 +162,7 @@ impl Notebook {
             rows: vec![],
             selected: 0,
             first: 0,
+            tree: Default::default(),
             preview: None,
             wrapped: None,
             expanded: false,
@@ -194,9 +197,14 @@ impl Notebook {
         }
         let db = self.db()?;
         let version = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let folders = db
+            .prepare("SELECT id,name FROM folders ORDER BY name COLLATE NOCASE,id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut parents = Vec::new();
         let mut stmt=db.prepare(
           "SELECT m.id, m.revision,m.title,strftime('%Y-%m-%d %H:%M',m.updated,'unixepoch','localtime'),
-             trim(coalesce(f.name,'') || ' ' || coalesce(group_concat('#'||t.tag,' '),''))
+             trim(coalesce(f.name,'') || ' ' || coalesce(group_concat('#'||t.tag,' '),'')),coalesce(f.id,0)
            FROM memos m LEFT JOIN memo_folders mf ON mf.memo=m.id
            LEFT JOIN folders f ON f.id=mf.folder LEFT JOIN memo_tags t ON t.memo=m.id
            WHERE (?1='' OR instr(lower(m.title),lower(?1)) OR instr(lower(m.body),lower(?1)))
@@ -210,18 +218,28 @@ impl Notebook {
             let key = Key(r.get(0)?, r.get(1)?);
             rows.push((key, r.get(2)?, r.get(3)?));
             tags.insert(key.0, r.get(4)?);
+            parents.push(r.get(5)?);
         }
         drop(result);
         drop(stmt);
         self.tags = tags;
         self.version = version;
+        let previous = self.rows.get(self.selected).map(|row| row.0 .0);
+        self.tree.folders = folders;
+        self.tree.parents = parents;
+        self.tree.heading = None;
         self.rows = rows;
+        if let Some(index) = self.rows.iter().position(|row| Some(row.0 .0) == previous) {
+            self.selected = index;
+        }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.rebuild_tree();
         Ok(())
     }
     fn refresh(&mut self) {
         if let Err(error) = self.load() {
             self.rows.clear();
+            self.tree = Default::default();
             self.note = error.to_string();
         } else {
             self.note.clear()
@@ -312,7 +330,8 @@ impl Notebook {
         match &mut self.mode {
             Mode::Browse => match k {
                 K::Char('n') => self.open(None)?,
-                K::Enter | K::F(2) => {
+                K::Enter if self.tree.heading.is_some() => self.tree_key(k),
+                K::Enter | K::F(2) if self.tree.heading.is_none() => {
                     if let Some(row) = self.rows.get(self.selected) {
                         self.open(Some(row.0))?
                     }
@@ -329,11 +348,8 @@ impl Notebook {
                 K::Esc if self.expanded => self.expanded = false,
                 K::PageUp => self.scroll(-self.layout.page()),
                 K::PageDown => self.scroll(self.layout.page()),
-                K::Up => self.selected = self.selected.saturating_sub(1),
-                K::Down => {
-                    self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1))
-                }
-                K::Delete => {
+                K::Up | K::Down | K::Left | K::Right => self.tree_key(k),
+                K::Delete if self.tree.heading.is_none() => {
                     if let Some(row) = self.rows.get(self.selected) {
                         self.mode = Mode::Delete(row.0)
                     }
@@ -349,6 +365,8 @@ impl Notebook {
             Mode::Find(input) => match k {
                 K::Enter => {
                     self.filter = input.text();
+                    self.rows.clear();
+                    self.tree.closed.remove(&0);
                     self.selected = 0;
                     self.mode = Mode::Browse;
                     self.refresh()
@@ -383,6 +401,8 @@ impl Notebook {
                     }
                     self.mode = Mode::Browse;
                     self.filter.clear();
+                    self.rows.clear();
+                    self.tree.closed.remove(&0);
                     self.selected = 0;
                     self.refresh()
                 }
@@ -437,15 +457,18 @@ impl Pane for Notebook {
             || !self.tag.is_empty()
     }
     fn menu(&self) -> Vec<robotou_core::MenuItem> {
-        if self.preview.is_none() || !matches!(self.mode, Mode::Browse) {
+        if !matches!(self.mode, Mode::Browse) {
             return Vec::new();
         }
         [
             ("Enter", "Edit memo", "memo.edit"),
             ("Space", "Toggle memo preview", "memo.preview"),
-            ("a", "Add memo ID to Agent draft", "memo.draft"),
+            ("", "Add memo ID to Agent draft", "memo.draft"),
+            ("", "Organize memo", "memo.assign"),
+            ("", "Manage folders", "memo.folders"),
         ]
         .into_iter()
+        .filter(|(_, _, command)| self.preview.is_some() || *command == "memo.folders")
         .map(|(key, label, command)| robotou_core::MenuItem {
             key: key.into(),
             label: tr(label).into(),
@@ -457,11 +480,8 @@ impl Pane for Notebook {
         let keys: &[(&str, &str)] = match self.mode {
             Mode::Browse => &[
                 ("n", "new"),
-                ("F3", "Folder and tags"),
-                ("F4", "Folders and tags"),
                 ("Enter", "Edit memo"),
                 ("Space", "Toggle memo preview"),
-                ("a", "Agent draft"),
                 ("PgUp/PgDn", "Scroll preview"),
                 ("Ctrl+F", "Find"),
                 ("F5", "refresh"),
@@ -476,7 +496,7 @@ impl Pane for Notebook {
             .map(|(k, l)| (k.to_string(), tr(l).into()))
             .collect()
     }
-    fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
+    fn handle_key(&mut self, k: KeyEvent, _ctx: &mut Ctx) -> Handled {
         if k.kind == KeyEventKind::Repeat && matches!(k.code, K::Esc | K::Enter | K::F(_)) {
             return Handled::Yes;
         }
@@ -507,11 +527,13 @@ impl Pane for Notebook {
                 K::Up
                     | K::Down
                     | K::Enter
-                    | K::Char('n' | 'a' | 'A' | ' ')
+                    | K::Left
+                    | K::Right
+                    | K::Char('n' | ' ')
                     | K::PageUp
                     | K::PageDown
                     | K::Delete
-                    | K::F(2..=5)
+                    | K::F(2 | 5)
                     | K::Esc
             )
         {
@@ -522,9 +544,6 @@ impl Pane for Notebook {
             && matches!(self.mode, Mode::Browse)
         {
             return Handled::Yes;
-        }
-        if matches!(k.code, K::Char('a' | 'A')) && matches!(self.mode, Mode::Browse) {
-            return self.to_agent(ctx);
         }
         self.press(k.code)
     }
@@ -545,8 +564,16 @@ impl Pane for Notebook {
         Handled::Yes
     }
     fn run_command(&mut self, id: &str, _: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(self.mode, Mode::Browse) && id == "memo.folders" {
+            self.press(K::F(4));
+            return true;
+        }
         if matches!(self.mode, Mode::Browse) && self.preview.is_some() {
             match id {
+                "memo.assign" => {
+                    self.press(K::F(3));
+                    return true;
+                }
                 "memo.edit" => {
                     self.press(K::Enter);
                     return true;
@@ -593,6 +620,8 @@ impl Pane for Notebook {
                     self.folder = None;
                     self.tag.clear();
                     self.filter.clear();
+                    self.rows.clear();
+                    self.tree.closed.remove(&0);
                     self.selected = 0;
                 }
                 self.refresh();
@@ -740,7 +769,8 @@ mod tests {
         save(p.db().unwrap(), None, "草稿", "handoff body").unwrap();
         p.refresh();
         let mut c = Ctx::new();
-        p.handle_key(K::Char('a').into(), &mut c);
+        assert_eq!(p.handle_key(K::Char('a').into(), &mut c), Handled::No);
+        assert!(p.run_command("memo.draft", &[], &mut c));
         let req = c.take_requests();
         assert!(
             matches!(req.as_slice(),[robotou_core::pane::Request::Run{command,args}] if command.0=="agent.memo_draft" && args==&["1"])
@@ -784,7 +814,7 @@ mod tests {
         p.handle_mouse(
             mouse(
                 3,
-                p.layout.list.y + 1,
+                p.layout.list.y + 2,
                 MouseEventKind::Down(MouseButton::Left),
             ),
             &mut ctx,
@@ -792,7 +822,15 @@ mod tests {
         assert_eq!(p.preview.as_ref().unwrap().1, "second row");
         draw(&mut p, 48);
         assert!(p.wrapped.is_none());
-        assert!(p.run_command("memo.preview", &[], &mut ctx));
+        p.handle_mouse(
+            mouse(
+                3,
+                p.layout.list.y + 2,
+                MouseEventKind::Down(MouseButton::Left),
+            ),
+            &mut ctx,
+        );
+        assert!(p.expanded);
         draw(&mut p, 48);
         assert!(p.wrapped.is_some());
         assert!(p.wants_esc());
@@ -816,6 +854,14 @@ mod tests {
         b.press(K::F(10));
         assert_eq!(b.rows.len(), 1);
         assert!(b.tags[&1].contains("#test"));
+        assert_eq!(b.tree.nodes.len(), 2);
+        b.press(K::Left);
+        assert!(b.preview.is_none());
+        b.press(K::Enter);
+        assert_eq!(b.tree.nodes.len(), 1);
+        b.press(K::Right);
+        b.press(K::Right);
+        assert_eq!(b.preview.as_ref().unwrap().1, "Body");
         b.press(K::F(4));
         b.press(K::Down);
         b.press(K::Enter);

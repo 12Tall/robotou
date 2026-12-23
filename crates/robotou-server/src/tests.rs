@@ -2678,6 +2678,30 @@ fn an_answer_too_long_for_a_frame_comes_in_parts() {
     assert_eq!(refused["error"]["code"], "too_large", "{refused}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_workspace_fallback_reads_the_remote_process_cwd() {
+    let server = TestServer::start();
+    let client = server.client();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("folder with spaces $HOME '");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    assert!(
+        client.legacy_linux_readings(path).is_none(),
+        "native servers skip the script"
+    );
+    let (disk, temp) = client
+        .probe_linux_readings(path)
+        .expect("legacy probe over server connection");
+    let disk = disk.unwrap();
+    assert!(disk.used <= disk.total && disk.total > 0);
+    assert!(temp.is_none_or(|c| (-40.0..=150.0).contains(&c)));
+    assert!(client
+        .probe_linux_readings(dir.join("missing").to_str().unwrap())
+        .is_none());
+}
+
 #[test]
 fn client_metrics_returns_live_host_telemetry_and_rtt() {
     let server = TestServer::start();

@@ -250,6 +250,19 @@ fn paint(painter: &mut Painter, snapshot: &Snapshot, size: Size, pixels: &mut [u
         TEAL,
         true,
     );
+    let settings = if snapshot.weather.is_empty() {
+        tr("Settings")
+    } else {
+        &snapshot.weather
+    };
+    text(
+        &mut canvas,
+        161,
+        12,
+        &format!("⚙ {}", fit(settings, 10)),
+        TEAL,
+        false,
+    );
     let today_info = day_info(date);
     let label = if today_info.lunar.is_empty() {
         tr("Calendar")

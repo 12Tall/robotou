@@ -1122,7 +1122,9 @@ impl App {
         if open {
             self.close_modal();
         } else {
-            let _ = self.activate_addon_launcher(addon, launcher, false);
+            if let Err(e) = self.activate_addon_launcher(addon, launcher, false) {
+                self.notify(e.to_string());
+            }
         }
     }
 
@@ -1279,7 +1281,7 @@ impl App {
         } else if let Some((addon, contributed)) =
             crate::addons::launcher_for_alias(launcher.label())
         {
-            let _ = self.activate_addon_launcher(addon.as_str(), contributed.id.as_str(), false);
+            self.toggle_addon_launcher(addon.as_str(), contributed.id.as_str());
         } else {
             self.open_modal(launcher);
         }
@@ -3120,7 +3122,7 @@ impl App {
                     args: Vec::new(),
                 });
             } else {
-                self.notify(t!("Mail is connected. Open Calendar and press Shift+S then A to set up Outlook sync."));
+                self.notify(t!("Mail is connected. Open Calendar → More → Sync options to set up Outlook sync."));
             }
             return Ok(());
         }

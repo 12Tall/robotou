@@ -4,6 +4,7 @@ mod native;
 mod popup;
 #[cfg(target_os = "linux")]
 mod wayland;
+mod weather;
 
 use super::paint::Painter;
 use crate::calendar::{desktop_month, Month};
@@ -98,12 +99,17 @@ struct Snapshot {
     plain_double_click: bool,
     month: Option<Month>,
     clocks: Vec<String>,
+    weather: String,
 }
 
 #[cfg(target_os = "linux")]
 fn grid_input(size: Size) -> ratatui::layout::Rect {
     let px = |v: u32| (v * size.width / WIDTH) as u16;
-    ratatui::layout::Rect::new(px(18), px(70), px(WIDTH - 36), px(365))
+    ratatui::layout::Rect::new(px(18), px(70), px(WIDTH - 36), px(252))
+}
+fn settings_input(size: Size) -> ratatui::layout::Rect {
+    let px = |v: u32| (v * size.width / WIDTH) as u16;
+    ratatui::layout::Rect::new(px(157), px(4), px(120), px(33))
 }
 struct Click {
     size: Size,
@@ -125,6 +131,8 @@ pub(super) struct Wallpaper {
     unavailable: bool,
     config_stamp: Option<SystemTime>,
     zones: Vec<chrono_tz::Tz>,
+    weather: weather::Weather,
+    pub(super) request_settings: bool,
     last_click: Option<(Instant, NaiveDate)>,
     plain_double_click: bool,
     request_calendar: bool,
@@ -169,6 +177,10 @@ fn clocks(zones: &[chrono_tz::Tz]) -> Vec<String> {
 impl Wallpaper {
     fn click(&mut self, events: &ActiveEventLoop, click: Click) {
         let previous = self.last_click.take();
+        if settings_input(click.size).contains((click.x as u16, click.y as u16).into()) {
+            self.request_settings = true;
+            return;
+        }
         let Some(snapshot) = &self.last else { return };
         let Some(day) = draw::date_at(snapshot.date, click.size, click.x, click.y) else {
             return;
@@ -256,6 +268,11 @@ impl Wallpaper {
                     .parse::<toml::Table>()
                     .unwrap_or_default();
                 let desktop = cfg.get("desktop");
+                self.weather.configure(
+                    desktop
+                        .and_then(|d| d.get("weather_city")?.as_str())
+                        .unwrap_or_default(),
+                );
                 self.zones = desktop
                     .and_then(|d| d.get("world_clocks")?.as_str())
                     .map(zones)
@@ -264,7 +281,12 @@ impl Wallpaper {
                     .and_then(|d| d.get("calendar_plain_double_click")?.as_bool())
                     .unwrap_or(false);
             }
+            let weather = self.weather.poll();
             if let Some(last) = &mut self.last {
+                if last.weather != weather {
+                    last.weather = weather.to_string();
+                    self.rendered = None;
+                }
                 let time = clocks(&self.zones);
                 if last.clocks != time || last.plain_double_click != self.plain_double_click {
                     last.plain_double_click = self.plain_double_click;
@@ -318,6 +340,7 @@ impl Wallpaper {
                 plain_double_click: self.plain_double_click,
                 month: result.ok(),
                 clocks: clocks(&self.zones),
+                weather: self.weather.poll().to_string(),
             };
             if snapshot.month.is_none() {
                 self.source = None; // retry transient locks without a busy loop
