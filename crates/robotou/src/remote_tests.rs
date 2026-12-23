@@ -7573,18 +7573,27 @@ fn a_marked_file_the_editor_refuses_leaves_the_last_opened_one_in_front() {
     open_marked_remote_palette_files(&mut app, &["paper.pdf", "large.log"], "large.log");
     wait_until(&mut app, "the marked batch did not finish", |app| {
         files_idle(app)
-            && app
-                .panes
-                .values()
-                .any(|pane| pane.preview_selection().is_some())
-            && message(app).contains("large.log")
     });
 
+    // Another worker can replace the status line on the same tick. Check the
+    // editor's actual refusal and the selected preview independently.
+    let notices: Vec<_> = app.notices.history().map(|n| n.text.as_str()).collect();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("large.log") && text.contains("larger than 20 MB")),
+        "missing size refusal: {notices:?}"
+    );
     assert_eq!(app.focused_kind(), robotou_core::PaneKind::Editor);
-    assert!(app.panes[&app.focused_id()]
+    let editor = &app.panes[&app.focused_id()];
+    let selected = editor
+        .preview_selection()
+        .expect("PDF should stay selected");
+    assert!(robotou_core::same_file(&selected, &root.join("paper.pdf")));
+    assert!(editor
         .open_copy_paths()
         .iter()
-        .any(|path| robotou_core::same_file(path, &root.join("paper.pdf"))));
+        .any(|path| robotou_core::same_file(path, &selected)));
 }
 
 /// Runs one agent tool call and ticks until its answer arrives.
