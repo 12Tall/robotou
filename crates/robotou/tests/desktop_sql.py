@@ -71,8 +71,21 @@ def verify(exe, home, output):
         assert (red > 15) == failed, f"unexpected query diagnostic ({red} red pixels)"
 
     def copy_cell(expected):
-        x11.key("c", "Control_L")
-        x11.wait_for(lambda: clipboard.wait_for_text() == expected, f"expected cell {expected}")
+        # A page load clears the grid until the query completes. Do not accept
+        # a previous copy of the same value or send a sort to an empty grid.
+        pending = "waiting for a new grid selection"
+        clipboard.set_text(pending, -1)
+        Gdk.Display.get_default().sync()
+
+        def copied():
+            x11.key("c", "Control_L")
+            text = clipboard.wait_for_text()
+            if text is None or text == pending:
+                return False
+            assert text == expected, f"expected cell {expected}, copied {text!r}"
+            return True
+
+        x11.wait_for(copied, f"no grid value copied for {expected}")
 
     def row_bounds(image):
         # The row highlight starts just after the first cell when column 1 is selected.
@@ -181,9 +194,10 @@ def verify(exe, home, output):
         run("UPDATE projects SET progress = 0;")
         check_query_state(snapshot("readonly"), failed=True)
         command("sql go projects")
-        x11.key("s")
-        ascending = snapshot("ascending")
         copy_cell("1")
+        x11.key("s")
+        copy_cell("1")
+        ascending = snapshot("ascending")
         left, _, top, bottom = row_bounds(ascending)
         height = bottom - top + 1
         click(left - height, top - height // 2)
