@@ -17,6 +17,18 @@ pub(super) fn modifiers(m: ModifiersState) -> M {
     out
 }
 
+pub(super) fn mac_modifiers(key: &Key, state: ModifiersState, right_option: bool) -> Option<M> {
+    // Don't translate Spotlight or the application switcher to Ctrl+Space/Tab.
+    if state.super_key() && matches!(key, Key::Named(N::Space | N::Tab)) {
+        return None;
+    }
+    let mut mods = modifiers(state);
+    if right_option && matches!(key, Key::Character(_) | Key::Dead(_)) {
+        mods.remove(M::ALT);
+    }
+    Some(mods)
+}
+
 pub(super) fn key(key: &Key, text: Option<&str>, mut mods: M, repeat: bool) -> Option<Event> {
     let code = match key {
         Key::Named(n) => match n {
@@ -88,6 +100,33 @@ pub(super) fn key(key: &Key, text: Option<&str>, mut mods: M, repeat: bool) -> O
         key.kind = KeyEventKind::Repeat;
     }
     Some(Event::Key(key))
+}
+
+/// Command+Shift+brackets on compact Mac keyboards. Resolve the same
+/// configured action as Option+PageUp/Down without taking a bound chord.
+pub(super) fn mac_tab_key(key: &mut KeyEvent, map: &Keymap, context: &str) {
+    if key.modifiers != (M::CONTROL | M::SHIFT) {
+        return;
+    }
+    let (plain, page) = match key.code {
+        C::Char('[' | '{') => ('[', C::PageUp),
+        C::Char(']' | '}') => (']', C::PageDown),
+        _ => return,
+    };
+    if map.lookup(key, Some(context)).is_some() {
+        return;
+    }
+    let mut candidate = *key;
+    candidate.code = C::Char(plain);
+    if map.lookup(&candidate, Some(context)).is_some() {
+        *key = candidate;
+        return;
+    }
+    candidate.code = page;
+    candidate.modifiers = M::ALT;
+    if map.lookup(&candidate, Some(context)).is_some() {
+        *key = candidate;
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -230,6 +269,66 @@ mod tests {
             assert_eq!(event.kind, KeyEventKind::Repeat);
             assert_eq!(event.modifiers, mods);
         }
+    }
+
+    #[test]
+    fn mac_option_text_and_system_keys_never_become_alt_shortcuts() {
+        let letter = Key::Character("n".into());
+        let left = mac_modifiers(&letter, ModifiersState::ALT, false).unwrap();
+        assert_eq!(
+            translated(&letter, None, left),
+            KeyEvent::new(C::Char('n'), M::ALT)
+        );
+        let right = mac_modifiers(&letter, ModifiersState::ALT, true).unwrap();
+        assert_eq!(
+            translated(&letter, Some("ñ"), right),
+            KeyEvent::new(C::Char('ñ'), M::empty())
+        );
+        assert_eq!(
+            mac_modifiers(&Key::Dead(None), ModifiersState::ALT, true),
+            Some(M::empty())
+        );
+        for named in [N::Space, N::Tab] {
+            assert_eq!(
+                mac_modifiers(&Key::Named(named), ModifiersState::SUPER, false),
+                None
+            );
+            assert_eq!(
+                mac_modifiers(&Key::Named(named), ModifiersState::CONTROL, false),
+                Some(M::CONTROL)
+            );
+        }
+    }
+
+    #[test]
+    fn mac_brackets_respect_overrides_unbindings_and_repeat() {
+        let mut map = Keymap::defaults();
+        let mut event = KeyEvent::new(C::Char('{'), M::CONTROL | M::SHIFT);
+        event.kind = KeyEventKind::Repeat;
+        let original = event;
+        mac_tab_key(&mut event, &map, "editor");
+        assert_eq!(event.kind, KeyEventKind::Repeat);
+        assert_eq!(event.code, C::PageUp);
+        assert_eq!(
+            map.lookup(&event, Some("editor")).unwrap().command.as_str(),
+            "tab.prev"
+        );
+        map.unbind("alt+pageup", None);
+        event = original;
+        mac_tab_key(&mut event, &map, "editor");
+        assert_eq!(event, original);
+        map.merge_toml("[[bind]]\nkey='ctrl+shift+['\ncommand='palette.open'\nwhen='editor'")
+            .unwrap();
+        mac_tab_key(&mut event, &map, "editor");
+        assert_eq!(event.code, C::Char('['));
+        assert_eq!(
+            map.lookup(&event, Some("editor")).unwrap().command.as_str(),
+            "palette.open"
+        );
+        let mut next = KeyEvent::new(C::Char(']'), M::CONTROL | M::SHIFT);
+        mac_tab_key(&mut next, &map, "terminal");
+        assert_eq!(next.code, C::PageDown);
+        assert_eq!(next.modifiers, M::ALT);
     }
 
     #[test]

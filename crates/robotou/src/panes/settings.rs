@@ -196,6 +196,7 @@ impl SettingsPane {
         if updated != text {
             document.save(&updated)?;
             self.restart_required |= (!matches!(change, form::Change::Usb(..))
+                && !change.autostart()
                 && !change.calendar_display()
                 && !change.launcher_order()
                 && !change.usb_mapping()
@@ -225,7 +226,7 @@ impl SettingsPane {
         };
         self.message = match &change {
             form::Change::Usb(..) => t!("Saved {name}.", name),
-            _ if change.calendar_display() || change.sync() || change.launcher_order() || change.usb_mapping() => t!("Saved {name}.", name=tr(name)),
+            _ if change.autostart() || change.calendar_display() || change.sync() || change.launcher_order() || change.usb_mapping() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
             _ if matches!(change.addon(),Some("todo"|"calendar"|"memo"|"contacts"|"quark")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(

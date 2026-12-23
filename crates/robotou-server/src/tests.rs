@@ -2146,14 +2146,19 @@ fn stopping_a_kept_process_ends_what_it_started() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("child-finished");
     let command = if cfg!(windows) {
-        let path = marker.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$j=Start-Job -ScriptBlock {{param($p); Start-Sleep -Seconds 2; \
-             [IO.File]::WriteAllText($p,'child')}} -ArgumentList '{path}'; \
-             [Console]::Out.WriteLine('started');[Console]::Out.Flush(); \
-             Wait-Job $j; Start-Sleep -Seconds 30"
-        );
-        ["powershell", "-NoProfile", "-Command", &script]
+        // Wait until keep_spawn has attached the parent to the job object.
+        // Let the child signal readiness directly, without a PowerShell job
+        // broker racing startup or buffering the parent's first stdout line.
+        std::fs::write(
+            dir.path().join("parent.cmd"),
+            "@echo off\r\nset /p gate=\r\ncmd.exe /d /c child.cmd\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("child.cmd"),
+            "@echo off\r\necho started\r\nping -n 3 127.0.0.1 >nul\r\necho child>child-finished\r\n",
+        ).unwrap();
+        ["cmd.exe", "/d", "/c", "parent.cmd"]
             .map(String::from)
             .to_vec()
     } else {
@@ -2167,6 +2172,9 @@ fn stopping_a_kept_process_ends_what_it_started() {
         .client()
         .keep_spawn(&command, &cwd, &Default::default())
         .unwrap();
+    if cfg!(windows) {
+        send_kept(&kept, &mut 0, b"start\r\n");
+    }
     let mut started = Vec::new();
     assert!(read_kept(&kept.channel, &mut started, 7).is_none());
     assert!(String::from_utf8_lossy(&started).contains("started"));

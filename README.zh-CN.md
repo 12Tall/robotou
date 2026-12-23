@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux、Windows 与 macOS** · [下载 v0.10.0 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.0)
+> **Linux、Windows 与 macOS** · [下载 v0.10.1 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.1)
 
 [English](README.md) | 简体中文
 
@@ -31,6 +31,7 @@
 
 - 右击编辑器文件标签可关闭它、其他文件、左侧、右侧或全部文件。按 **Shift+F10** 再按 **t** 操作当前标签。批量关闭前请核对带 * 的未保存文件，按 **Esc** 取消。
 - 工作区标签页、分割窗格、停靠面板、鼠标支持和会话保存。
+- Mac 桌面窗口中，左 Option 用作 Alt，右 Option 输入特殊字符。Fn+↑/↓ 翻页，⌘+Shift+[ 或 ] 切换标签页。
 - Mac 键盘可在「设置 → 按键」选择 `mac` 并重启。先按 **F12**，再按字母代替 Alt 组合键，或按 ↑/↓ 翻页、按 `[` 或 `]` 切换标签页。**Esc** 取消。
 - 按 **Alt+N** [搜索文件、操作和设置](docs/usage.md#the-palette)，按 **Alt+A** 只搜操作。可以输入「日历同步」「重试失败项」或快捷键 `Alt+S`。
 - 打开邮件、日历或待办，在窗口右上角点「操作」新建或管理当前插件的内容。也可在插件窗口按 **Alt+A** 查找操作。
@@ -119,6 +120,7 @@ Windows 使用当前用户的 DPAPI 加密密钥文件。异常退出后用
 用 `robotou session list --json` 查看已分配的 `session_id`。详见[工作区说明](docs/usage.md#workspaces)。
 
 两台设备可用同一 SSH 账号运行 `robotou collab work dev@box:/srv/project notes.txt`，共同编辑主机上的已有文件。
+换设备后可用 `robotou collab work dev@box:/srv/project --resume` 接续主机最近接受的编辑，版本一致时恢复编辑位置。
 各自的光标和文件视图独立。断线时输入暂存在本端内存中。重连后，一端增删整行、另一端修改保留段落的编辑可以自动合并。
 核对内容后按 **Ctrl+S** 保存。若同一行被一端删除、另一端修改，先按 **Alt+Q** 复制本端草稿，在外部确认副本后再退出。
 
@@ -136,7 +138,9 @@ cargo run --no-default-features --features mail
 ```
 
 - 有未读通知时，托盘萝卜会闪红点。悬停或右键可看数量和最近来源。打开「通知」可停止当前会话的提醒。
-- 默认单例运行。托盘可用时，点关闭收起窗口，点击托盘图标或再次启动可恢复。用「退出」关闭当前项目，最后一个项目退出后结束进程。
+- 默认单例运行。托盘可用时，点关闭收起窗口，点击托盘图标或再次启动可恢复。托盘「退出」会关闭所有会话并结束程序。
+- 直接启动会恢复上次退出时未关闭的会话，并选中原来的标签。指定目录、`--session` 或 `--fresh` 时按启动参数打开。
+- 设置 → 外观与语言 → 登录系统时启动 Robotou，默认关闭。更新成功后自动重启，有未保存内容或临时终端时先确认。
 - [半透明桌面月历](docs/architecture/desktop-wallpaper.png)在右下角显示农历、节日和二十四节气。启用日历插件后，标出有日程的日期，并列出今天的时间和标题。
 - 屏幕共享时能看到日程标题。如需隐藏桌面月历，在用户配置 `[desktop]` 下设置 `calendar_wallpaper = false` 并重启。
 - 通过 **Alt+I** 管理会话，**Alt+4** 切换内置终端，**Alt+A** 搜索操作。Ctrl 加减号缩放，Ctrl+0 复位，macOS 使用 Command。
@@ -390,7 +394,7 @@ irm https://raw.githubusercontent.com/12Tall/robotou/main/install.ps1 | iex
 robotou update           # 默认使用稳定版
 robotou update --check   # 只告知是否有更新的版本
 robotou update --preview --check  # 只检查适合当前平台的预览版
-robotou update --preview          # 安装更新的预览版，下次启动生效
+robotou update --preview          # 更新到较新的预览版，通知正在运行的工作区重启
 robotou completions install bash  # 为指定 shell 安装补全
 robotou --version        # robotou 0.1.0 (7248187)：构建所用的提交
 ```

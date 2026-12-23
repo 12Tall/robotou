@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux, Windows and macOS** · [Download v0.10.0 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.0)
+> **Linux, Windows and macOS** · [Download v0.10.1 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.1)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -32,6 +32,7 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - Right-click a file tab to close it, other files, tabs to its left or right, or all files in that editor. Press **Shift+F10** then **t** for the active file.
 - Paste files and folders from your desktop into Files with **Ctrl+V** or **Paste**. SSH workspaces upload them automatically.
 - Workspace tabs, split panes, dock panels, mouse support and saved sessions.
+- In the Mac desktop window, left Option runs Alt shortcuts and right Option types symbols. Use Fn+↑/↓ to page or ⌘+Shift+[ / ] to switch tabs.
 - The [Mac key preset](docs/usage.md#mac-keyboards-and-ssh) uses F12 followed by a letter for Alt shortcuts or ↑/↓ for paging.
 - [Choose Outlook or Local only](docs/usage.md#choosing-an-event-calendar) in the event form. The selected day's agenda shows upload status alongside each event.
 - [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
@@ -123,6 +124,9 @@ name create independent sessions. Also set `ROBOTOU_REMOTE_DRAFTS=1` to include
 unsaved remote file edits. Recovered copies save locally only, never to the host.
 See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
 
+Use `robotou collab work dev@box:/srv/project notes.txt` to edit a shared host draft.
+On another device, run `robotou collab work dev@box:/srv/project --resume` to continue the last edit.
+
 Git features require `git` on PATH. Agent network providers require their configured credentials.
 Robotou [detects languages](docs/usage.md#language-servers) from the project and open files.
 It uses servers on the project host's PATH and can offer to install supported missing servers.
@@ -138,7 +142,10 @@ For a terminal build with mail, use `cargo build --no-default-features --feature
 A blinking red dot on the tray icon signals unseen notifications. Hover or open the tray menu for the count and latest source.
 Open Notifications to acknowledge the current session.
 When the system tray is available, closing the window hides it. Launch again or use the tray to restore the workspace.
-Use Quit to close the active project. A [desktop calendar](docs/usage.md#desktop-calendar) stays visible behind windows.
+Use **Quit** in the tray to close every session. The next plain launch restores open tabs and the active session.
+Enable **Launch Robotou at login** in Settings → Appearance and language to start at sign-in. It defaults to off.
+After an update, Robotou restarts automatically. It asks first if edits or temporary terminals could be lost.
+A [desktop calendar](docs/usage.md#desktop-calendar) stays visible behind windows.
 It shows Chinese lunar dates, festivals and solar terms offline. Enabling Calendar adds event markers and today's titles. Set `calendar_wallpaper = false` under `[desktop]` to hide it.
 
 Open Sessions with Alt+I, Terminal with Alt+4, and actions with Alt+A.
@@ -270,7 +277,7 @@ Then:
 robotou update           # stable channel
 robotou update --check   # only say whether there is a newer one, when it was published and what changed
 robotou update --preview --check  # show the latest compatible preview without installing
-robotou update --preview          # install a newer preview for the next start
+robotou update --preview          # update the running workspace to a newer preview
 robotou completions install bash  # install completion for a particular shell
 robotou --version        # robotou 0.1.0 (7248187): the commit it was built from
 ```

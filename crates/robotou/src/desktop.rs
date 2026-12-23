@@ -122,6 +122,13 @@ impl View {
                     .ok()
             });
         let attributes = Window::default_attributes();
+        // Ask AppKit for the unmodified letter before Option can start a
+        // dead-key composition. Keep the right Option for text entry.
+        #[cfg(target_os = "macos")]
+        let attributes = winit::platform::macos::WindowAttributesExtMacOS::with_option_as_alt(
+            attributes,
+            winit::platform::macos::OptionAsAlt::OnlyLeft,
+        );
         // winit shares this name between X11 WM_CLASS and Wayland app_id.
         #[cfg(target_os = "linux")]
         let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
@@ -314,7 +321,7 @@ impl Desktop<'_> {
             self.invalidate();
             return;
         }
-        self.app.run_command("app.quit", vec![]);
+        self.desk.request_exit(self.app);
         self.send(events, None);
         self.invalidate()
     }
@@ -406,15 +413,31 @@ impl ApplicationHandler for Desktop<'_> {
                 ..
             } if k.state == ElementState::Pressed && self.compose.is_empty() => {
                 let m = self.modifiers.state();
-                let Some(mut event) = input::key(
-                    &k.logical_key,
-                    k.text.as_deref(),
-                    input::modifiers(m),
-                    k.repeat,
-                ) else {
+                let command = cfg!(target_os = "macos") && m.super_key();
+                let mods = if cfg!(target_os = "macos") {
+                    use winit::keyboard::ModifiersKeyState::Pressed;
+                    let right_option = self.modifiers.ralt_state() == Pressed
+                        && self.modifiers.lalt_state() != Pressed;
+                    let Some(mods) = input::mac_modifiers(&k.logical_key, m, right_option) else {
+                        return;
+                    };
+                    mods
+                } else {
+                    input::modifiers(m)
+                };
+                let Some(mut event) = input::key(&k.logical_key, k.text.as_deref(), mods, k.repeat)
+                else {
                     return;
                 };
-                let command = cfg!(target_os = "macos") && m.super_key();
+                if command && !self.app.prefix.pending {
+                    if let Event::Key(key) = &mut event {
+                        input::mac_tab_key(
+                            key,
+                            &self.app.keymap,
+                            self.app.focused_kind().context(),
+                        );
+                    }
+                }
                 let primary = command || (!cfg!(target_os = "macos") && m.control_key());
                 let action = match &mut event {
                     Event::Key(key) if primary => input::shortcut(

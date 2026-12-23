@@ -26,6 +26,8 @@ struct Request {
     // An explicit selection in the hosted browser, never part of local IPC.
     #[serde(skip)]
     open: Option<String>,
+    #[serde(skip)]
+    cursor: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]

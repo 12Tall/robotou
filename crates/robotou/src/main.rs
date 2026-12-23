@@ -6,6 +6,7 @@ mod agent_personal;
 mod agent_remote;
 mod agent_tools;
 mod app;
+mod autostart;
 mod calendar;
 #[cfg(feature = "desktop")]
 mod capture;
@@ -123,7 +124,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--w
        robotou --resume | --resident-status                       (Linux/Windows)
        robotou --outlook-client | --outlook-sync | --outlook-diagnose
        robotou update [--check] [--force] [--preview | --from <archive>]
-       robotou collab <name> <folder|user@host:/folder> <relative-file> [--device <label>]
+       robotou collab <name> <folder|user@host:/folder> <relative-file|--resume> [--device <label>]
        robotou session list [--json]
        robotou session rename <old> <new>
        robotou session delete <name>
@@ -149,7 +150,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--w
     --force         install it even over a local build, or the same build
     --from <archive>  install a release archive copied here (no internet); checked
                     against the SHA256SUMS beside it when there is one
-  collab            edit a shared host draft; Ctrl+S saves it on the host
+  collab            edit a shared host draft; --resume opens the last host-accepted edit
   session           list, rename, delete or prune saved sessions and workspaces
     --json           machine-readable output for list and prune
     --yes            delete the currently eligible prune candidates
@@ -321,7 +322,7 @@ fn parse_grammar<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, Stri
             [name, folder, path, tail @ ..]
                 if !name.starts_with('-')
                     && !folder.starts_with('-')
-                    && !path.starts_with('-')
+                    && (!path.starts_with('-') || path == "--resume")
                     && !folder.is_empty()
                     && !path.is_empty() =>
             {
@@ -1023,7 +1024,16 @@ fn start(
     let mut display = (!headless && !graphical)
         .then(term_setup::enter)
         .transpose()?;
+    // On Linux current_exe() can point at a deleted inode after replacement.
+    let launch_path = std::env::current_exe().ok();
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if !headless {
+        if let Some(path) = &launch_path {
+            instance::remember_executable(path);
+        }
+    }
     let mut desk = desk::Desk::default();
+    desk.can_restart = !headless && launch_path.is_some();
     desk.start_sync();
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     {
@@ -1037,6 +1047,14 @@ fn start(
     } else {
         persist::start(&next.session, next.fresh, local_link, next.lock)
     };
+    if workspace.is_none()
+        && opts.session.is_none()
+        && !opts.fresh
+        && !headless
+        && start_notice.is_none()
+    {
+        desk.restore_open(&mut app);
+    }
     if let Some(notice) = start_notice {
         app.notify(notice);
     }
@@ -1064,12 +1082,31 @@ fn start(
         #[cfg(not(any(target_os = "linux", windows)))]
         None => unreachable!(),
     };
+    let restart = desk.restart && result.is_ok();
     let detached = !headless && app.detached;
     drop(app);
     drop(desk);
     // The screen is the shell's again before saying anything.
     drop(display);
     robotou_server::local::end();
+    if restart {
+        let mut command = std::process::Command::new(launch_path.context("missing executable")?);
+        command.arg("--wait");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            return Err(command.exec().into());
+        }
+        #[cfg(not(unix))]
+        {
+            if graphical {
+                command.spawn()?;
+            } else {
+                command.status()?;
+            }
+            return Ok(());
+        }
+    }
     if detached && result.is_ok() {
         println!(
             "{}",
@@ -1217,11 +1254,17 @@ mod main_tests {
             })
         );
         assert!(matches!(
+            parse("collab shared . --resume --device laptop"),
+            Ok(Parsed::Collab { path, device: Some(label), .. }) if path=="--resume" && label=="laptop"
+        ));
+        assert!(matches!(
             parse("collab shared . notes.txt"),
             Ok(Parsed::Collab { device: None, .. })
         ));
         for invalid in [
             "collab shared .",
+            "collab shared . --resume file",
+            "collab shared . file --resume",
             "collab shared . file --fresh",
             "collab shared . file --device",
             "collab shared . file --session another",

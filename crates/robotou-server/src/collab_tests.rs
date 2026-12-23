@@ -66,6 +66,7 @@ fn request(root: &str, session: &str, path: &str, device: &str, known: Option<Ve
         path: path.to_owned(),
         device: device.to_owned(),
         known,
+        cursor: None,
         edit: None,
         save: false,
     }
@@ -688,4 +689,55 @@ fn receipts_never_confirm_failed_saves_stale_edits_or_evicted_ids() {
         .collaborate_tracked(latest, Lookup([202; 16]))
         .is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "external");
+}
+
+#[test]
+fn project_progress_follows_only_accepted_edits_across_devices() {
+    let server = TestServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let root = root(&dir);
+    for file in ["a", "b"] {
+        std::fs::write(dir.path().join(file), "start").unwrap();
+    }
+    let desk = server.client();
+    let laptop = server.client();
+    let first = join(&desk, &root, "work", "a", "desk");
+    let second = join(&laptop, &root, "work", "b", "laptop");
+    let recent = || laptop.collab_progress(&root, "work").unwrap();
+    assert_eq!(recent(), None);
+    let mut edit = request(&root, "work", "a", "desk", Some(first.version));
+    edit.edit = Some("中文🙂".into());
+    edit.cursor = Some(4);
+    assert!(desk.collaborate(edit.clone()).is_err());
+    assert_eq!(recent(), None);
+    edit.cursor = Some(2);
+    let accepted = desk.collaborate(edit.clone()).unwrap();
+    drop(desk);
+    let p = recent().unwrap();
+    assert_eq!(p.path, "a");
+    assert_eq!(p.cursor, Some(2));
+    assert_eq!(p.version, accepted.version);
+    assert!(laptop.collab_progress(&root, "other").unwrap().is_none());
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    assert!(laptop
+        .collab_progress(other.to_str().unwrap(), "work")
+        .unwrap()
+        .is_none());
+    let mut update = request(&root, "work", "b", "laptop", Some(second.version));
+    update.edit = Some("next".into());
+    update.cursor = Some(4);
+    let latest = laptop.collaborate(update).unwrap();
+    assert_eq!(laptop.collaborate(edit).unwrap().version, accepted.version);
+    let current = join(&laptop, &root, "work", "a", "laptop");
+    assert_eq!(current.text.as_deref(), Some("中文🙂"));
+    let mut save = request(&root, "work", "a", "laptop", Some(current.version));
+    save.save = true;
+    laptop.collaborate(save).unwrap();
+    let p = recent().unwrap();
+    assert_eq!(p.path, "b");
+    assert_eq!(p.version, latest.version);
+    assert_eq!(p.cursor, Some(4));
+    assert!(laptop.collab_progress("relative", "work").is_err());
+    assert!(laptop.collab_progress(&root, "../work").is_err());
 }

@@ -734,14 +734,21 @@ fn hosted_draft_survives_the_first_editor_and_can_be_saved_by_the_second() {
     );
     second.send(b"unsaved-");
     second.wait_for("Not saved");
-    let mut returning = join("desk");
+    let mut returning = App::start_args(
+        &project,
+        &home,
+        &["collab", "work", ".", "--resume", "--device", "desk"],
+        &[],
+    );
     returning.wait_for("after-unsaved-shared-original");
     returning.wait_for("Not saved");
+    returning.send(b"resume-");
+    second.wait_for("after-unsaved-resume-shared-original");
     returning.send(b"\x13");
     second.wait_for("Saved");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        "after-unsaved-shared-original\n"
+        "after-unsaved-resume-shared-original\n"
     );
     for app in [&mut second, &mut returning] {
         app.send(b"\x1bq");

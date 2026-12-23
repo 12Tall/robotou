@@ -60,6 +60,9 @@ pub const CAN_COLLAB: &str = "collab-v1";
 /// The host can confirm an earlier edit/save without resending it.
 pub const CAN_COLLAB_RECEIPTS: &str = "collab-receipts-v1";
 
+/// Query the last accepted edit without joining or mutating a draft.
+pub const CAN_COLLAB_PROGRESS: &str = "collab-progress-v1";
+
 /// Optional: Attach can negotiate shell integration and a local launch environment.
 pub const CAN_SHELL_INTEGRATION: &str = "shell-integration-v1";
 
@@ -94,6 +97,7 @@ pub const CAN: &[&str] = &[
     crate::pixels::SCALED_PAN_CAP,
     CAN_COLLAB,
     CAN_COLLAB_RECEIPTS,
+    CAN_COLLAB_PROGRESS,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -468,6 +472,8 @@ pub enum Op {
     },
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
     Collaborate { request: crate::collab::Request },
+    /// Look up the last edit for one project and collaboration.
+    CollabProgress { root: String, session: String },
     CollaborateTracked {
         request: crate::collab::Request,
         tracking: crate::collab::Tracking,

@@ -130,6 +130,10 @@ impl Change {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["advanced","usb_mapping"]))
     }
 
+    pub fn autostart(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["desktop", "autostart"]))
+    }
+
     pub fn calendar_display(&self) -> bool {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if ["world_clocks","weather_city","calendar_plain_double_click"].iter().any(|key|*at==path(&["desktop",key])))
     }
@@ -1520,6 +1524,7 @@ fn fixed() -> Vec<(&'static str, Vec<Fixed>)> {
                 ("ui", "hints", choice(&["smart", "always", "off"]), "smart"),
                 ("ui", "scrollbars", choice(&["auto", "off"]), "auto"),
                 ("ui", "tooltips", Control::Toggle, "true"),
+                ("desktop", "autostart", Control::Toggle, "false"),
                 ("desktop", "calendar_wallpaper", Control::Toggle, "true"),
                 (
                     "desktop",
@@ -1639,6 +1644,7 @@ pub fn help_of(section: &str, key: &str) -> &'static str {
     match (section, key) {
         ("desktop","weather_city")=>"Weather city · sent to Open-Meteo · clear to disable",
         ("desktop","world_clocks")=>"World clocks · up to two zones, e.g. Europe/London,Asia/Tokyo",
+        ("desktop","autostart")=>"Launch Robotou at login",
         ("desktop","calendar_wallpaper")=>"Show desktop calendar (restart)",
         ("desktop","calendar_plain_double_click")=>"Allow double-click without Ctrl on desktop calendar",
         ("desktop","integrated_titlebar")=>"Integrated Linux title bar (restart)",

@@ -9,7 +9,7 @@ export GIO_USE_VFS=local NO_AT_BRIDGE=1
 /usr/bin/python3 -B "$tests/desktop_parity.py" "$binary"
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" \
     /usr/bin/python3 -B "$tests/capture.py"
-for test in linux_wry desktop_capture desktop_workspace desktop_git desktop_preview desktop_review desktop_sql desktop_otp desktop_personal desktop_menus desktop_ime desktop_tray; do
+for test in linux_wry desktop_capture desktop_workspace desktop_git desktop_preview desktop_review desktop_sql desktop_otp desktop_personal desktop_menus desktop_ime desktop_tray desktop_lifecycle; do
     dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" \
         /usr/bin/python3 -B "$tests/$test.py" "$binary"
 done

@@ -370,11 +370,18 @@ impl View {
             epoch: None,
             edit: None,
             open: None,
+            cursor: None,
         };
         if let Some(draft) = &self.draft {
             // Recovery is always a read against the last acknowledged epoch.
             if !self.offline {
                 req.edit = draft.local_edit();
+                if self.host.is_some() && req.edit.is_some() {
+                    req.cursor = draft
+                        .editor
+                        .active_buffer()
+                        .map(|buf| buf.char_index(buf.cursor));
+                }
             }
             if req.edit.is_none() && self.next.is_some() && self.save.is_none() && !self.offline {
                 req.document = self.next;
@@ -521,7 +528,14 @@ impl View {
                     self.draft = Some(Draft {
                         id,
                         epoch,
-                        editor: EditorPane::draft(title, &base),
+                        editor: EditorPane::draft_at(
+                            title,
+                            &base,
+                            self.host
+                                .as_ref()
+                                .and_then(|host| host.resume_cursor)
+                                .unwrap_or(0),
+                        ),
                         base,
                     });
                 }

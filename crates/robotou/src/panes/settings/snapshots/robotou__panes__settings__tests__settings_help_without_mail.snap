@@ -1,6 +1,5 @@
 ---
 source: crates/robotou/src/panes/settings/tests.rs
-assertion_line: 397
 expression: screen(&mut p)
 ---
 Settings   changes apply after restarting robotou                                                                        [ Export settings ]
@@ -10,20 +9,20 @@ Ctrl+F Search settings · [ ] Sections
   Agent                   │  hints                  ▾ smart (default)             Key hints row: smart (learns), always or off             █
   Files                   │  scrollbars             ▾ auto (default)              Vertical scrollbars when content does not fit: auto or o…█
   Terminal                │  tooltips               [x] on (default)              Tooltips when the pointer rests on a button, tab or stat…█
-  Updates                 │  calendar_wallpaper     [x] on (default)              Show desktop calendar (restart)                          │
-  Web                     │  calendar_plain_double… [ ] off (default)             Allow double-click without Ctrl on desktop calendar      │
-  File previews           │  world_clocks           — (default)                   World clocks · up to two zones, e.g. Europe/London,Asia/…│
-  Vault                   │  weather_city           — (default)                   Weather city · sent to Open-Meteo · clear to disable     │
-  Automatic sync          │  integrated_titlebar    [x] on (default)              Integrated Linux title bar (restart)                     │
-  Status bar              │  remote_images          [x] on (default)              Load remote HTTPS images in mail (restart)               │
-  Language servers        │  Keys                                                                                                          │
-  Add-ons                 │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default), vscode or mac           │
-  Advanced features       │  Agent                                                                                                         │
-  Plugins                 │  provider               ▾  (default)                  The agent's provider: claude, ollama, …                  │
-  Remote hosts            │  effort                 ▾ medium (default)            How hard the agent thinks: low to max                    │
-  As text                 │  max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply           │
+  Updates                 │  autostart              [ ] off (default)             Launch Robotou at login                                  │
+  Web                     │  calendar_wallpaper     [x] on (default)              Show desktop calendar (restart)                          │
+  File previews           │  calendar_plain_double… [ ] off (default)             Allow double-click without Ctrl on desktop calendar      │
+  Vault                   │  world_clocks           — (default)                   World clocks · up to two zones, e.g. Europe/London,Asia/…│
+  Automatic sync          │  weather_city           — (default)                   Weather city · sent to Open-Meteo · clear to disable     │
+  Status bar              │  integrated_titlebar    [x] on (default)              Integrated Linux title bar (restart)                     │
+  Language servers        │  remote_images          [x] on (default)              Load remote HTTPS images in mail (restart)               │
+  Add-ons                 │  Keys                                                                                                          │
+  Advanced features       │  preset                 ▾ jetbrains (default)         Key preset: jetbrains (default), vscode or mac           │
+  Plugins                 │  Agent                                                                                                         │
+  Remote hosts            │  provider               ▾  (default)                  The agent's provider: claude, ollama, …                  │
+  As text                 │  effort                 ▾ medium (default)            How hard the agent thinks: low to max                    │
+                          │  max_tool_rounds        25 (default)                  Most tool rounds the agent takes for one reply           │
                           │  show_pages             [x] on (default)              Show web pages the agent reads                           │
                           │    Set up an agent provider…                                                                                   │
                           │  Files                                                                                                         │
-                          │  icons                  [x] on (default)              Icons before names in the files tree                     │
 Changes are saved to config.toml as you make them.  ·  Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys · p pr

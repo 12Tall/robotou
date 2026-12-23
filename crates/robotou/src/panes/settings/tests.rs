@@ -1113,3 +1113,36 @@ fn settings_export_button_creates_a_portable_private_profile_without_keys_or_bin
     assert!(pane.error.is_some());
     assert_eq!(fs::read_dir(dir.join("exports")).unwrap().count(), 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autostart_registration_follows_a_validated_settings_save() {
+    // Exercise the real XDG backend without touching the user's login items.
+    const CHILD: &str = "ROBOTOU_TEST_XDG_LOGIN";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let root = TempDir::new().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "panes::settings::tests::autostart_registration_follows_a_validated_settings_save",
+            ])
+            .env(CHILD, root.path())
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("ROBOTOU_HOME", root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert_eq!(directories::BaseDirs::new().unwrap().config_dir(), root);
+    let startup = root.join("autostart/robotou-login.desktop");
+    let (mut config, _) = Document::load(&root.join("config"), FileKind::Config).unwrap();
+    assert!(config.save("[desktop]\nautostart=1").is_err());
+    assert!(!startup.exists());
+    config.save("[desktop]\nautostart=true").unwrap();
+    let text = fs::read_to_string(&startup).unwrap();
+    assert!(text.contains("Exec=") && text.contains("--wait"));
+    config.save("[desktop]\nautostart=false").unwrap();
+    assert!(!startup.exists());
+}

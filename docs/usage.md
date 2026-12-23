@@ -25,7 +25,14 @@ toggle an interface. Ctrl+S applies the selection to future connections. Esc dis
 
 ### Mac keyboards and SSH
 
-In **Settings → Keys**, choose **mac** and restart, or set `preset = "mac"`
+In the macOS desktop window, use **left Option (⌥)** for Alt shortcuts and **right Option**
+to type accents and symbols. Use **Fn+↑ / Fn+↓** to page. **⌘+Shift+[ / ]** invokes the
+current Option+Page Up / Page Down bindings unless the bracket chord is already mapped.
+Unbinding either paging shortcut also removes its alias. Robotou leaves ⌘+Space and ⌘+Tab
+to macOS. These shortcuts apply to the focused window only.
+
+For terminal and SSH use, or to avoid holding Option, choose **mac** in **Settings → Keys**
+and restart, or set `preset = "mac"`
 under `[keys]` in `config.toml`. This works when the workspace runs on Linux
 or Windows. Press **F12** (Fn+F12 on a media key row), release it, then
 press the second key. Esc cancels. Command and Option keep their usual
@@ -105,8 +112,24 @@ The tray omits message bodies, account names and file paths. An Agent reply send
 Open **Notifications** or run `messages` to acknowledge the current session. This keeps the message history intact.
 Dismissed and expired notifications also stop blinking. Switch sessions to check any remaining notices.
 Launch Robotou again with the same profile or use **Show Robotou** from the tray to return.
-Unsaved buffers, terminals and tasks stay in the process. Use **Quit** in the File or tray menu for the normal save and exit checks.
-If another project is still open it resumes in the same window. Quitting the last project exits.
+Unsaved buffers, terminals and tasks stay in the process when hidden.
+**Quit** in the tray lists all open sessions and unsaved files before closing every session and terminal.
+Press Esc to cancel. A pending transfer or file operation can block shutdown.
+Closing a single session continues with another project if one is open.
+A plain launch restores the saved tabs and focuses the previous active session.
+Deleted sessions and sessions owned by another process are skipped.
+Explicit paths, `--session` and `--fresh` take priority.
+
+**Settings → Appearance and language → Launch Robotou at login** is off by default.
+Changing it updates the current user's login entry immediately.
+Linux uses XDG autostart, Windows uses the current user's Run key and macOS uses a LaunchAgent.
+The setting is stored as `desktop.autostart`. Use the Settings control to register or remove the system entry.
+
+After a successful in-app update, Robotou saves open sessions and restarts.
+An update from the CLI also notifies the running owner of the same profile and installation in single-instance mode.
+Checking for updates alone never restarts the app. Unsaved files or temporary terminals require confirmation.
+Cancel to keep working and use the installed build at the next launch.
+An installed macOS application bundle still requires replacing Robotou.app as a whole.
 Without a system tray, closing the window runs the regular quit checks. On Linux the desktop needs a StatusNotifierItem host.
 Set `tray = false` under `[desktop]` in config.toml to use quit on close next time.
 On narrow windows, the file and Agent sidebars shrink together to keep the middle pane usable.
@@ -650,7 +673,7 @@ there. For push, open the palette, type `git push`, then press Enter.
 ### Preview updates
 
 Run `robotou update --preview --check` to see the compatible preview and your current version.
-Run `robotou update --preview` to install a newer preview, then restart robotou.
+Run `robotou update --preview` to install a newer preview. From 0.10.1 the CLI also asks the running single-instance owner to restart.
 Linux previews support these commands from `0.10.0-linux.2`.
 Windows x64 and Mac command-line previews support them from `0.10.0-preview.1`.
 On macOS, replace the entire Finder app when upgrading to keep the bundle signature intact.
@@ -928,7 +951,7 @@ local folder. `robotou host:path` and `robotou user@host:path` use the same remo
 in-app command; an empty path (`user@host:`) means the host account's home folder, and bracketed
 IPv6 is accepted (`user@[2001:db8::1]:/srv/app`). An existing local path wins when it contains a
 colon, Windows drive paths such as `C:\\work` are always local, and UNC paths are local.
-A plain `robotou` starts with the last workspace; `robotou --session <name>` starts with a named
+A plain `robotou` restores the open sessions and selects the last workspace. `robotou --session <name>` starts with a named
 session (a new name is saved as it starts, so Tab offers it in another shell while it runs). When
 another running robotou has the last session open (including one parked behind its remote
 workspace), a plain `robotou` opens the current folder's session instead, says so in the status
@@ -961,9 +984,25 @@ project directory, collaboration name and relative file. For example:
 robotou collab work dev@box:/srv/project src/main.rs --device desk
 # Second device
 robotou collab work dev@box:/srv/project src/main.rs --device laptop
+# On another device, continue the most recent edit in this project and collaboration.
+robotou collab work dev@box:/srv/project --resume --device laptop
 # Or directly on box, as the same user
 robotou collab work /srv/project src/main.rs --device console
 ```
+
+**Continue on another device.** Use `--resume` in place of the file after the host has accepted
+an edit. The same absolute project root and collaboration name select the last edited file.
+When the draft version still matches, typing continues at the character position sent with
+that edit. If the file changed, the new view starts at the top. Opening a file, moving the
+cursor, polling and saving unchanged text leave the bookmark alone. A failed disk save
+can still leave an accepted edit in the shared draft. Check the save indicator.
+
+The host keeps up to 64 project and collaboration bookmarks in memory until restart.
+An edit adds a character offset to the existing SSH request. Resuming uses one extra read
+on `collab-progress-v1` hosts. No new accounts, ports or periodic requests are needed.
+Use an explicit relative file on older hosts, after a restart, or if the file was removed.
+Older clients can update the shared file without providing a cursor. Only the collaborative
+draft is shared. Regular workspace tabs, terminals and settings remain local to each device.
 
 The project host needs a running or startable robotou server supporting `collab-v1`.
 Use a known SSH host with noninteractive login. There is no new listening port, account or
@@ -1841,7 +1880,7 @@ search_url = "https://www.bing.com/search?q={}"  # the default
 
 [update]
 check = true          # look for a newer build once a day at start (release builds only)
-auto = false          # and install it, for the next start
+auto = false          # install and restart after a successful update
 server = "ask"        # a host's older robotou server: "ask" to upgrade it, "always" (when it
                       # runs no terminals) or "never"
 

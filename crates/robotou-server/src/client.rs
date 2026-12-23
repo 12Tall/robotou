@@ -869,6 +869,25 @@ impl Client {
         self.typed(Op::Collaborate { request })
     }
 
+    /// Read a collaboration bookmark. Older daemons still support explicit file joins.
+    pub fn collab_progress(
+        &self,
+        root: &str,
+        session: &str,
+    ) -> io::Result<Option<crate::collab::Progress>> {
+        if !self.can(crate::proto::CAN_COLLAB_PROGRESS) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let progress: Option<crate::collab::Progress> = self.typed(Op::CollabProgress {
+            root: root.into(),
+            session: session.into(),
+        })?;
+        if let Some(p) = &progress {
+            crate::collab::validate_path(&p.path)?;
+        }
+        Ok(progress)
+    }
+
     /// A receipt lookup is never downgraded to an ordinary document poll.
     pub fn collaborate_tracked(
         &self,

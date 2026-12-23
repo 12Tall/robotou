@@ -321,9 +321,17 @@ impl EditorPane {
     /// A writable, pathless draft owned and persisted by an embedding pane (for example SQL).
     /// This does not open files, start language servers or create an undo entry.
     pub fn draft(title: &str, text: &str) -> Self {
+        Self::draft_at(title, text, 0)
+    }
+
+    /// Open an embedded draft at a character index in this exact text revision.
+    pub fn draft_at(title: &str, text: &str, cursor: usize) -> Self {
         let mut pane = Self::new();
         pane.embedded = true;
         let mut buffer = Buffer::from_text(None, text);
+        if cursor > 0 && cursor <= buffer.rope.len_chars() {
+            buffer.move_to(buffer.pos_at(cursor), false);
+        }
         buffer.title = Some(title.to_owned());
         buffer.language = Path::new(title)
             .extension()

@@ -1,5 +1,8 @@
 //! An input owner and parked workspaces. A parked App retains its lock, channels, panes and
 //! unsaved edits; no document or terminal input crosses a slot boundary.
+mod lifecycle;
+pub(crate) use lifecycle::ExitPlan;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,6 +123,7 @@ impl Tab {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) confirmed_exit: Option<ExitPlan>,
     pub id: u64,
     pub parked: bool,
     pub secondary: bool,
@@ -453,6 +457,8 @@ impl App {
 
 #[derive(Default)]
 pub(crate) struct Desk {
+    pub(crate) can_restart: bool,
+    pub(crate) restart: bool,
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     pub instance: Option<crate::instance::Instance>,
     #[cfg(feature = "desktop")]

@@ -228,6 +228,7 @@ fn hosted_offline_input_survives_ssh_cut_and_a_concurrent_host_edit() {
                 project.to_str().unwrap().into(),
                 "notes.txt".into(),
                 device.into(),
+                None,
             )
         };
         let mut desk = open("desk");
@@ -609,12 +610,14 @@ fn hosted_lost_save_reply_rejoins_without_replaying_a_write_over_ssh() {
             root.clone(),
             "notes.txt".into(),
             "desk".into(),
+            None,
         );
         let mut laptop = hosted::transport(
             laptop_link.clone(),
             root,
             "notes.txt".into(),
             "laptop".into(),
+            None,
         );
         let mut a = View::default();
         let mut b = View::default();
@@ -678,4 +681,23 @@ fn hosted_lost_save_reply_rejoins_without_replaying_a_write_over_ssh() {
         );
         assert_eq!(b.draft.as_ref().unwrap().epoch, 3);
     });
+}
+
+#[test]
+fn resume_starts_at_the_shared_character_but_never_follows_later_polls() {
+    let mut view = View::default();
+    let status = Status {
+        resume_cursor: Some(3),
+        ..host()
+    };
+    view.delivered(view_reply(1, 4, Some("甲\n🙂b")), None, Some(status));
+    assert_eq!(view.request("qa").cursor, None);
+    view.handle(key(KeyCode::Char('!')));
+    let req = view.request("qa");
+    assert_eq!(req.edit.as_deref(), Some("甲\n🙂!b"));
+    assert_eq!(req.cursor, Some(4));
+    deliver(&mut view, view_reply(1, 5, None), req.edit);
+    assert_eq!(view.request("qa").cursor, None);
+    view.handle(key(KeyCode::Char('2')));
+    assert_eq!(text(&view), "甲\n🙂!2b");
 }

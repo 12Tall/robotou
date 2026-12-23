@@ -1854,6 +1854,7 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                             | crate::pixels::PAN_CAP
                             | crate::pixels::SCALED_PAN_CAP
                             | crate::proto::CAN_COLLAB
+                            | crate::proto::CAN_COLLAB_PROGRESS
                             | crate::proto::CAN_COLLAB_RECEIPTS
                     ) || crate::scoped_files::supported()
                 })
@@ -1874,6 +1875,11 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
     let rid = request.id;
     match request.op {
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
+        Op::CollabProgress { root, session } => {
+            let drafts = server.drafts.clone();
+            in_background(conn, rid, move || drafts.progress(&root, &session));
+            Ok(())
+        }
         Op::Collaborate { request } => {
             let drafts = server.drafts.clone();
             in_background(conn, rid, move || drafts.handle(request, None));

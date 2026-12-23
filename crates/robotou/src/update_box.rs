@@ -1,6 +1,6 @@
 //! Updates inside robotou: Help › Check for updates asks GitHub on a thread and shows the newest
 //! build, when it was published and what changed since this one; "Update now" downloads it as a
-//! job (with its progress, and stoppable) for the next start. After an update, the first start
+//! cancellable job and queues a restart on success. After an update, the first start
 //! shows once what changed since the build that ran before.
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -30,9 +30,16 @@ pub struct Updates {
     /// The build the open box offers.
     offer: Option<Release>,
     /// The install, while it runs: its message.
-    installing: Option<Receiver<String>>,
+    installing: Option<Receiver<(String, bool)>>,
+    pub(crate) restart: bool,
     /// What changed since the build that ran before, once fetched.
     pub whats_new: Option<Receiver<(String, Changes)>>,
+}
+
+impl Updates {
+    pub(crate) fn installing(&self) -> bool {
+        self.installing.is_some()
+    }
 }
 
 impl Default for Updates {
@@ -44,6 +51,7 @@ impl Default for Updates {
             checking: None,
             offer: None,
             installing: None,
+            restart: false,
             whats_new: None,
         }
     }
@@ -111,9 +119,11 @@ impl App {
         self.add_job(job.watch());
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let message = match install(&release, &job) {
+            let result = install(&release, &job);
+            let installed = result.is_ok();
+            let message = match result {
                 Ok(()) => t!(
-                    "robotou was updated to {release}; it is used from the next start",
+                    "robotou was updated to {release}; preparing to restart",
                     release = release.short()
                 ),
                 Err(err) => t!(
@@ -123,7 +133,7 @@ impl App {
                 ),
             };
             drop(job);
-            let _ = tx.send(message);
+            let _ = tx.send((message, installed));
         });
         self.updates.installing = Some(rx);
         self.notify(t!("updating robotou in the background…"));
@@ -145,7 +155,8 @@ impl App {
         }
         if let Some(rx) = &self.updates.installing {
             match rx.try_recv() {
-                Ok(message) => {
+                Ok((message, installed)) => {
+                    self.updates.restart |= installed;
                     self.updates.installing = None;
                     self.notify(message);
                     dirty = true;
@@ -192,7 +203,7 @@ impl App {
         let (message, items) = match available.changes {
             Some(changes) => (
                 t!(
-                    "{release} is newer than this build ({this}): {count} change(s). It is downloaded, checked and used from the next start.",
+                    "{release} is newer than this build ({this}): {count} change(s). Robotou will verify the download and restart after installation.",
                     release = described(&release),
                     this = crate::update::this_build(),
                     count = changes.total
@@ -201,7 +212,7 @@ impl App {
             ),
             None => (
                 t!(
-                    "{release} is newer than this build ({this}). It is downloaded, checked and used from the next start.",
+                    "{release} is newer than this build ({this}). Robotou will verify the download and restart after installation.",
                     release = described(&release),
                     this = crate::update::this_build()
                 ),

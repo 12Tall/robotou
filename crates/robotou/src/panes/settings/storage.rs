@@ -29,6 +29,7 @@ impl FileKind {
         }
         match self {
             Self::Config => {
+                crate::autostart::enabled(text)?;
                 crate::sync_hub::Settings::read(text)?;
                 robotou_lsp::LspConfig::from_toml(text)?;
                 robotou_agent::config::AgentSettings::from_toml(text)
@@ -139,10 +140,25 @@ impl Document {
         }
         temp.as_file().sync_all()?;
         self.check_conflict()?;
-        if self.baseline.is_none() {
-            temp.persist_noclobber(&self.path).map_err(|e| e.error)?;
+        let login = if self.kind == FileKind::Config {
+            let on = crate::autostart::enabled(text)?;
+            (crate::autostart::enabled(self.text()).unwrap_or(false) != on).then_some(on)
         } else {
-            temp.persist(&self.path).map_err(|e| e.error)?;
+            None
+        };
+        if let Some(on) = login {
+            crate::autostart::apply(on)?;
+        }
+        let saved = if self.baseline.is_none() {
+            temp.persist_noclobber(&self.path)
+        } else {
+            temp.persist(&self.path)
+        };
+        if let Err(err) = saved {
+            if let Some(on) = login {
+                crate::autostart::apply(!on)?;
+            }
+            return Err(err.error.into());
         }
         self.baseline = Some(text.as_bytes().to_vec());
         Ok(())

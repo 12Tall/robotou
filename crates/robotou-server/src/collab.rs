@@ -33,6 +33,9 @@ pub struct Request {
     pub device: String,
     pub known: Option<Version>,
     pub edit: Option<String>,
+    /// Character index in the proposed edit. Never sent on a heartbeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<usize>,
     pub save: bool,
 }
 
@@ -40,6 +43,14 @@ pub struct Request {
 pub struct Version {
     pub generation: [u8; 16],
     pub epoch: u64,
+}
+
+/// Last host-accepted edit in a project and collaboration, without document contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub path: String,
+    pub version: Version,
+    pub cursor: Option<usize>,
 }
 
 /// One random ID per write, independent of the user-visible device label.
@@ -97,11 +108,22 @@ struct DocumentState {
 pub(crate) struct Hub {
     documents: Mutex<HashMap<Key, Arc<Document>>>,
     dirty_documents: AtomicUsize,
+    // One per project/session, newest first. Independent of clean draft eviction.
+    progress: Mutex<VecDeque<(String, String, Progress)>>,
     // A stop (including an automatic upgrade) must not race an accepted edit.
     closed: std::sync::RwLock<bool>,
 }
 
 impl Hub {
+    pub(crate) fn progress(&self, root: &str, session: &str) -> io::Result<Option<Progress>> {
+        validate_project(root, session)?;
+        let root = normalized_root(root)?;
+        Ok(lock(&self.progress)
+            .iter()
+            .find(|(r, s, _)| r == &root && s == session)
+            .map(|(_, _, progress)| progress.clone()))
+    }
+
     pub(crate) fn handle(&self, req: Request, tracking: Option<Tracking>) -> io::Result<Snapshot> {
         let closed = self
             .closed
@@ -119,8 +141,9 @@ impl Hub {
             }
         }
 
+        let root = normalized_root(&req.root)?;
         let key = Key {
-            root: normalized_root(&req.root)?,
+            root: root.clone(),
             session: req.session.clone(),
             path: req.path.clone(),
         };
@@ -205,6 +228,23 @@ impl Hub {
                 state.text = edit;
                 state.epoch = epoch;
                 self.mark_dirty(&mut state);
+                // Serialize progress with the actual edit, never with a later read,
+                // stale writer, receipt lookup or explicit save of unchanged text.
+                let mut recent = lock(&self.progress);
+                recent.retain(|(r, s, _)| r != &root || s != &req.session);
+                recent.push_front((
+                    root,
+                    req.session,
+                    Progress {
+                        path: key.path.clone(),
+                        version: Version {
+                            generation: state.generation,
+                            epoch,
+                        },
+                        cursor: req.cursor,
+                    },
+                ));
+                recent.truncate(MAX_DOCUMENTS);
             }
         }
 
@@ -345,38 +385,46 @@ fn windows_spelling(mut key: Key) -> io::Result<Key> {
     Ok(key)
 }
 
-fn validate_request(req: &Request) -> io::Result<()> {
-    if req.root.is_empty()
-        || req.root.len() > MAX_ROOT_BYTES
-        || req.root.contains('\0')
-        || !Path::new(&req.root).is_absolute()
+fn validate_project(root: &str, session: &str) -> io::Result<()> {
+    if root.is_empty()
+        || root.len() > MAX_ROOT_BYTES
+        || root.contains('\0')
+        || !Path::new(root).is_absolute()
     {
         return Err(invalid("the collaboration root is invalid"));
     }
-    if req.session.is_empty()
-        || req.session.len() > MAX_SESSION_BYTES
-        || req.session.chars().count() > MAX_SESSION_CHARS
-        || req
-            .session
+    if session.is_empty()
+        || session.len() > MAX_SESSION_BYTES
+        || session.chars().count() > MAX_SESSION_CHARS
+        || session
             .chars()
             .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
     {
         return Err(invalid("the collaboration session is invalid"));
     }
-    if req.path.is_empty()
-        || req.path.len() > MAX_PATH_BYTES
-        || req.path.starts_with('/')
-        || req.path.starts_with('\\')
-        || req.path.contains('\0')
-        || req.path.contains('\\')
-        || req.path.chars().any(char::is_control)
-        || req
-            .path
+    Ok(())
+}
+
+pub(crate) fn validate_path(path: &str) -> io::Result<()> {
+    if path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(invalid("the collaboration path is invalid"));
     }
+    Ok(())
+}
+
+fn validate_request(req: &Request) -> io::Result<()> {
+    validate_project(&req.root, &req.session)?;
+    validate_path(&req.path)?;
     if req.device.is_empty()
         || req.device.len() > 64
         || !req
@@ -391,6 +439,11 @@ fn validate_request(req: &Request) -> io::Result<()> {
     }
     if let Some(edit) = &req.edit {
         validate_text(edit)?;
+        if req.cursor.is_some_and(|at| at > edit.chars().count()) {
+            return Err(invalid("invalid collaboration cursor"));
+        }
+    } else if req.cursor.is_some() {
+        return Err(invalid("a collaboration cursor requires an edit"));
     }
     Ok(())
 }

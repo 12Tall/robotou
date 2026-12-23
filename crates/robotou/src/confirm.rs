@@ -166,6 +166,7 @@ pub enum Then {
     },
     /// Quit with an extra option to leave resumable terminals running.
     Quit,
+    ExitDesk(crate::desk::ExitPlan),
     /// Choose a source for unsaved files without submitting the chat.
     AgentFiles(Box<crate::agent::DraftBatch>),
     /// Open another workspace.
@@ -613,6 +614,7 @@ impl App {
             return;
         }
         match state.then {
+            Then::ExitDesk(plan) => self.desk.confirmed_exit = Some(plan),
             Then::Quit if choice == Choice::Keep => {
                 self.run_command("app.detach", vec![CONFIRMED.to_string()]);
             }

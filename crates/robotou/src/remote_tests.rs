@@ -10125,6 +10125,7 @@ fn hosted_document_outlives_the_first_ssh_link_and_rejoins_after_an_outage() {
         path: "notes.txt".into(),
         device: device.into(),
         known: None,
+        cursor: None,
         edit: None,
         save: false,
     };
@@ -10139,11 +10140,19 @@ fn hosted_document_outlives_the_first_ssh_link_and_rejoins_after_an_outage() {
             c.collaborate(Request {
                 known: Some(base.version),
                 edit: Some("同步\n".into()),
+                cursor: Some(2),
                 ..join("desk")
             })
         })
         .unwrap();
     drop(first);
+    let progress = second
+        .with(|c| c.collab_progress(fixture.project.to_str().unwrap(), "project"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.path, "notes.txt");
+    assert_eq!(progress.cursor, Some(2));
+    assert_eq!(progress.version, edited.version);
     let received = second
         .with(|c| {
             c.collaborate(Request {

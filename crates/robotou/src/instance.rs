@@ -1,4 +1,4 @@
-//! Default same-user, per-profile desktop instance routing. Only typed open requests cross
+//! Default same-user, per-profile desktop routing. Only typed open and update notices cross
 //! this endpoint. Never forward keys, commands, credentials or an instruction to reset data.
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,12 +24,37 @@ const ENDPOINT: &str = "folder-workspace-owner-v1";
 #[serde(deny_unknown_fields)]
 enum Intent {
     Current,
+    Installed,
     Named { name: String, cwd: PathBuf },
     Folder(PathBuf),
     Remote { target: String, root: String },
 }
 
 type Reply = Result<(), String>;
+
+// Never accept an executable path from IPC. Compare the launch binary to
+// the one now installed at that same, process-owned path.
+static RUNNING: std::sync::OnceLock<(PathBuf, std::time::SystemTime, u64)> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn remember_executable(path: &Path) {
+    if let Ok(meta) = path.metadata() {
+        if let Ok(time) = meta.modified() {
+            let _ = RUNNING.set((path.to_owned(), time, meta.len()));
+        }
+    }
+}
+
+pub(crate) fn notify_install() -> bool {
+    let Some(dir) = robotou_core::config::data_dir() else {
+        return false;
+    };
+    let Ok(mut stream) = ipc::connect(&dir, ENDPOINT) else {
+        return false;
+    };
+    ipc::send(&mut stream, &Intent::Installed).is_ok()
+        && matches!(ipc::recv::<Reply>(&mut stream), Ok(Ok(())))
+}
 
 pub(crate) struct Instance {
     socket: ipc::Listener,
@@ -188,7 +213,7 @@ impl Intent {
                 Availability::Detached => {
                     bail!("resident workspace is detached; use robotou --resume")
                 }
-                Availability::Busy if !matches!(self, Self::Current) => {
+                Availability::Busy if !matches!(self, Self::Current | Self::Installed) => {
                     bail!("workspace busy; finish the active interaction first")
                 }
                 _ => {}
@@ -199,6 +224,15 @@ impl Intent {
         }
         let (name, folder, recent_remote) = match self {
             Self::Current => return Ok(()),
+            Self::Installed => {
+                let (path, time, len) = RUNNING.get().context("no running installation")?;
+                let meta = path.metadata()?;
+                if meta.modified()? == *time && meta.len() == *len {
+                    bail!("running executable is unchanged");
+                }
+                app.updates.restart = true;
+                return Ok(());
+            }
             Self::Named { name, cwd } => {
                 workspaces::validate_named_session(&name)?;
                 if app.desk.focus_named(&name) {

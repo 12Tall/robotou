@@ -438,6 +438,15 @@ pub fn run(check: bool, force: bool, preview: bool, say: Say) -> Result<()> {
     install_here(&release, say)
 }
 
+fn notify_running(say: Say) {
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if crate::instance::enabled() && crate::instance::notify_install() {
+        say(&t!("The running workspace will restart when ready."));
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    let _ = say;
+}
+
 fn install_here(release: &Release, say: Say) -> Result<()> {
     let exe = std::env::current_exe().context(t!("cannot tell where this robotou is"))?;
     say(&format!(
@@ -446,8 +455,9 @@ fn install_here(release: &Release, say: Say) -> Result<()> {
         release.short()
     ));
     install(release, &exe)?;
+    notify_running(say);
     say(&t!(
-        "updated {exe} to {release}; it is used from the next start",
+        "updated {exe} to {release}",
         exe = exe.display(),
         release = release.short()
     ));
@@ -793,11 +803,8 @@ pub fn install_from(archive: &Path, exe: &Path, check: bool, say: Say) -> Result
         return Ok(());
     }
     install_archive(&name, &bytes, exe)?;
-    say(&t!(
-        "updated {exe} from {name}; it is used from the next start",
-        exe = exe.display(),
-        name
-    ));
+    notify_running(say);
+    say(&t!("updated {exe} from {name}", exe = exe.display(), name));
     Ok(())
 }
 
@@ -964,7 +971,9 @@ fn due(settings: UpdateSettings) -> bool {
 
 /// The start-up check, on a thread of its own: the message to show when there is a newer build
 /// (or it was installed), or `None`. Never blocks the start.
-pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::Receiver<String>> {
+pub fn check_in_background(
+    settings: UpdateSettings,
+) -> Option<std::sync::mpsc::Receiver<(String, bool)>> {
     if !due(settings) {
         return None;
     }
@@ -986,15 +995,16 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
                     return;
                 }
             };
+            let mut installed = false;
             let message = if settings.auto {
                 match std::env::current_exe()
                     .map_err(anyhow::Error::from)
                     .and_then(|exe| install(&release, &exe))
                 {
-                    Ok(()) => t!(
-                        "robotou was updated to {release}; it is used from the next start",
-                        release = release.short()
-                    ),
+                    Ok(()) => {
+                        installed = true;
+                        t!("robotou was updated to {release}; preparing to restart", release = release.short())
+                    },
                     Err(err) => t!(
                         "update to {release} failed: {err}",
                         release = release.short(),
@@ -1007,7 +1017,7 @@ pub fn check_in_background(settings: UpdateSettings) -> Option<std::sync::mpsc::
                     release = release.short()
                 )
             };
-            let _ = tx.send(message);
+            let _ = tx.send((message, installed));
         })
         .ok()?;
     Some(rx)

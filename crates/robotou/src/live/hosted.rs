@@ -21,6 +21,7 @@ pub(super) struct Status {
     pub devices: usize,
     pub conflict: bool,
     pub stale_save: bool,
+    pub resume_cursor: Option<usize>,
 }
 
 impl Status {
@@ -227,12 +228,30 @@ pub(crate) fn join(
 ) -> anyhow::Result<()> {
     let (link, root) = connect(folder)?;
     let device = device.unwrap_or_else(|| robotou_core::capability::random_text(16));
+    let (path, resume) = if path == "--resume" {
+        let bookmark = match link.with(|c| c.collab_progress(&root, name)) {
+            Ok(Some(progress)) => progress,
+            Ok(None) => anyhow::bail!(t!(
+                "No recent edit for this project and collaboration. Specify a relative file first."
+            )),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => anyhow::bail!(t!(
+                "This host cannot resume edits. Specify a relative file or upgrade the host."
+            )),
+            Err(e) => return Err(e.into()),
+        };
+        (
+            bookmark.path,
+            bookmark.cursor.map(|at| (bookmark.version, at)),
+        )
+    } else {
+        (path, None)
+    };
     let browser = Browser::new(link.clone(), root.clone());
     peer::run(
         name,
         collab::MAX_TEXT,
         Some(browser),
-        transport(link, root, path, device),
+        transport(link, root, path, device, resume),
     )
 }
 
@@ -241,6 +260,7 @@ pub(super) fn transport(
     root: String,
     path: String,
     device: String,
+    mut resume: Option<(Version, usize)>,
 ) -> impl FnMut(Request, bool) -> io::Result<(Reply, Option<Status>)> {
     let mut active = (1, path);
     let mut generation = None;
@@ -266,6 +286,7 @@ pub(super) fn transport(
             device: device.clone(),
             known,
             edit: req.edit,
+            cursor: req.cursor,
             save,
         };
         let snapshot = if let Some(previous) = &pending {
@@ -328,6 +349,12 @@ pub(super) fn transport(
             devices: snapshot.devices,
             conflict: snapshot.conflict,
             stale_save: save && snapshot.text.is_some(),
+            // A newer edit or an external file replacement can win between
+            // the read-only lookup and the join. Never move a live cursor.
+            resume_cursor: resume
+                .take()
+                .filter(|(version, _)| *version == snapshot.version)
+                .map(|(_, at)| at),
         };
         let reply = Reply::View {
             documents: vec![Document {
@@ -363,6 +390,7 @@ mod tests {
             path: "notes".into(),
             device: "desk".into(),
             known: Some(version),
+            cursor: None,
             edit: None,
             save: false,
         };
@@ -411,6 +439,7 @@ mod tests {
             path: "notes".into(),
             device: "desk".into(),
             known: Some(version),
+            cursor: None,
             edit: None,
             save: false,
         };

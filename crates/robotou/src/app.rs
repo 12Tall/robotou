@@ -421,7 +421,7 @@ pub struct App {
     /// Set when the app leaves this workspace for another: the main loop starts it.
     pub switch_to: Option<crate::workspaces::Switch>,
     /// The start-up update check, while it runs: its message, if any, goes on the status line.
-    pub update_check: Option<std::sync::mpsc::Receiver<String>>,
+    pub update_check: Option<std::sync::mpsc::Receiver<(String, bool)>>,
     /// Help › Check for updates, the install it starts, and what is new after an update.
     pub updates: crate::update_box::Updates,
     /// The diff of `changes` (Alt+D), on its way from a worker.
@@ -1600,7 +1600,8 @@ impl App {
         dirty |= self.poll_updates();
         if let Some(check) = &self.update_check {
             match check.try_recv() {
-                Ok(message) => {
+                Ok((message, installed)) => {
+                    self.updates.restart |= installed;
                     self.notify(message);
                     self.update_check = None;
                     dirty = true;

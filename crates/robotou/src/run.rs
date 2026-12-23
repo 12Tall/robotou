@@ -32,6 +32,9 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
     if app.desk.display == crate::resident::Attachment::Detaching {
         return Step::Tick(false);
     }
+    if !app.quit && desk.finish_exit(app) {
+        return Step::Exit;
+    }
     if !app.quit {
         if let Some(hub) = &mut desk.sync {
             dirty |= hub.poll(app);
@@ -51,6 +54,9 @@ pub(crate) fn advance(app: &mut App, desk: &mut Desk, input: Option<Event>) -> S
         if let Some(to) = app.switch_to.take() {
             desk.open(app, to);
         } else if !desk.resume(app) {
+            if let Err(err) = desk.remember_open(app) {
+                tracing::warn!("saving session list: {err}");
+            }
             return Step::Exit;
         }
     } else {

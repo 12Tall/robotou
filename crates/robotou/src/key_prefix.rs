@@ -9,6 +9,22 @@ pub(crate) fn binding(map: &Keymap, context: &str) -> Option<Chord> {
 }
 
 pub(crate) fn label(chord: Chord, prefix: Option<Chord>) -> String {
+    let label = prefix_label(chord, prefix);
+    if cfg!(target_os = "macos") && robotou_core::graphics::cell_size().is_some() {
+        mac_label(&label)
+    } else {
+        label
+    }
+}
+
+fn mac_label(label: &str) -> String {
+    label
+        .replace("Alt+", "⌥+")
+        .replace("PgUp", "Fn+↑")
+        .replace("PgDn", "Fn+↓")
+}
+
+fn prefix_label(chord: Chord, prefix: Option<Chord>) -> String {
     let Some(prefix) = prefix else {
         return chord.to_string();
     };
@@ -88,6 +104,14 @@ impl Prefix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_mac_labels_follow_the_actual_binding() {
+        assert_eq!(mac_label("Alt+N"), "⌥+N");
+        assert_eq!(mac_label("Alt+Shift+PgDn"), "⌥+Shift+Fn+↓");
+        assert_eq!(mac_label("Ctrl+PgUp"), "Ctrl+Fn+↑");
+        assert_eq!(mac_label("F7 N"), "F7 N");
+    }
 
     #[test]
     fn mac_prefix_pages_and_does_not_steal_shell_bindings() {
