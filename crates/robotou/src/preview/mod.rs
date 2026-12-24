@@ -5,6 +5,8 @@ pub(crate) mod inline;
 mod kinds;
 pub(crate) mod linked;
 mod markdown;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub(crate) mod media;
 mod outside;
 mod pane;
 mod rich;

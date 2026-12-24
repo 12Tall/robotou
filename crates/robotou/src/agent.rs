@@ -19,7 +19,6 @@ use crate::mentions::{self, Sources};
 pub(crate) struct CommandTarget {
     pub workspace: bool,
     pub folder: Option<std::path::PathBuf>,
-    pub prompted: bool,
     pub revision: u64,
 }
 
@@ -47,7 +46,19 @@ impl App {
         let pane = self.panes.get_mut(&self.docks.agent)?;
         (pane.as_mut() as &mut dyn std::any::Any).downcast_mut()
     }
-    pub(crate) fn enable_auto_shell(&mut self, id: u64, scope: [u8; 32]) {
+    // The first grant may precede the first command preview. Creating the local
+    // handle does not start a server or dispatch a tool.
+    pub(crate) fn ensure_agent_command_link(&mut self, chat: u64) {
+        if self.local_link.is_none()
+            && (self.remote.workspace.is_none() || !self.shell_uses_workspace(chat))
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                self.local_link = Some(std::sync::Arc::new(robotou_remote::HostLink::local(&exe)));
+            }
+        }
+    }
+
+    pub(crate) fn enable_auto_approval(&mut self, id: u64, scope: [u8; 32], all_tools: bool) {
         if self.shell_scope(id).ok().map(|s| s.0) != Some(scope)
             || self.shell_pane().map(|p| p.shell_chat()) != Some(id)
         {
@@ -56,27 +67,43 @@ impl App {
         }
         let mut ctx = Ctx::new();
         if let Some(p) = self.shell_pane() {
-            p.set_auto_shell(Some(scope), &mut ctx);
+            p.set_auto_approval(Some(scope), all_tools, &mut ctx);
         }
         self.process_pane_requests(self.docks.agent, ctx.take_requests());
     }
-    pub(crate) fn check_auto_shell(&mut self, id: u64, call: &str) {
+    pub(crate) fn check_auto_approval(&mut self, id: u64, call: &str) {
         let mut ctx = Ctx::new();
         let scope = self.shell_scope(id).ok().map(|s| s.0);
         if let Some(p) = self.shell_pane() {
-            p.check_auto_shell(id, call, scope, &mut ctx);
+            p.check_auto_approval(id, call, scope, &mut ctx);
         }
         let requests = ctx.take_requests();
         if !requests.is_empty() {
             self.process_pane_requests(self.docks.agent, requests);
         }
     }
-    pub(crate) fn agent_local_folder(&self) -> Option<&std::path::PathBuf> {
-        self.agent_commands
-            .folder
-            .as_ref()
-            .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
+    pub(crate) fn agent_local_folder(&self) -> Option<std::path::PathBuf> {
+        // Never fall back to a different target when a user-selected folder disappears.
+        let path = match &self.agent_commands.folder {
+            Some(path) => path.clone(),
+            None => std::env::current_dir()
+                .ok()
+                .filter(|p| p.parent().is_some())
+                .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().to_owned()))?
+                .canonicalize()
+                .ok()?,
+        };
+        if !path.is_dir()
+            || path.canonicalize().ok()? != path
+            || path.to_str().is_none()
+            || (self.remote.workspace.is_some()
+                && path.starts_with(self.files_root().canonicalize().ok()?))
+        {
+            return None;
+        }
+        Some(path)
     }
+    #[cfg(test)]
     pub(crate) fn agent_needs_local_folder(&self) -> bool {
         self.needs_folder_for(self.agent_pane().map_or(0, |p| p.shell_chat()))
     }
@@ -86,9 +113,8 @@ impl App {
     pub(crate) fn pick_agent_folder(&mut self) {
         let start = self
             .agent_local_folder()
-            .map(|p| crate::workspaces::tilde(p))
+            .map(|p| crate::workspaces::tilde(&p))
             .unwrap_or_else(|| "~".into());
-        self.agent_commands.prompted = true;
         self.open_palette(&format!(
             ">agent local {}/",
             start.trim_end_matches(['/', '\\'])
@@ -122,7 +148,6 @@ impl App {
                 bail!(t!("Choose a local folder outside the SSH cache."));
             }
             self.agent_commands.folder = Some(path);
-            self.agent_commands.prompted = false;
         }
         self.agent_commands.workspace = workspace;
         self.agent_commands.revision = self.agent_commands.revision.wrapping_add(1);
@@ -481,7 +506,12 @@ impl App {
     }
 
     pub(crate) fn active_diff_editor(&self) -> Option<&robotou_editor::EditorPane> {
-        let pane = self.panes.get(&self.focused_id())?;
+        let id = if self.focused_id() == self.docks.agent {
+            self.last_editor?
+        } else {
+            self.focused_id()
+        };
+        let pane = self.panes.get(&id)?;
         (pane.as_ref() as &dyn std::any::Any)
             .downcast_ref::<robotou_editor::EditorPane>()
             .filter(|editor| editor.is_diff_tab())
@@ -548,6 +578,24 @@ impl App {
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         match id {
             "agent.chats" => return self.choose_global_chat(&args),
+            "agent.choose_effort" => {
+                self.open_palette(">agent effort ");
+                return Ok(());
+            }
+            "agent.permissions" | "agent.actions" | "agent.context" => {
+                let name = id.trim_start_matches("agent.");
+                self.open_palette(&format!(">agent {name} {}", args.join(" ")));
+                return Ok(());
+            }
+            "agent.add_editor" => {
+                let (path, _) = self
+                    .last_editor
+                    .and_then(|id| self.panes.get(&id)?.active_file())
+                    .context(t!("select a file"))?;
+                return self
+                    .add_paths_to_agent_draft(&[path])
+                    .map_err(|(_, error)| error);
+            }
             "agent.workspace" | "agent.remote_on" if self.desk.explicit_agent_target() => {
                 return self.choose_agent_session(&args.join(" "));
             }
@@ -580,23 +628,40 @@ impl App {
             "agent.remote_on" | "agent.remote_off" if self.remote.workspace.is_none() => {
                 bail!(t!("Choose an SSH workspace first"));
             }
-            "agent.auto" => {
-                if self.agent_needs_local_folder() {
-                    self.pick_agent_folder();
-                    return Ok(());
-                }
+            "agent.auto" | "agent.full" => {
+                let all = id == "agent.full";
                 let chat = self.shell_pane().context("Agent unavailable")?.shell_chat();
+                self.ensure_agent_command_link(chat);
                 let (scope, host, folder) = self.shell_scope(chat).map_err(anyhow::Error::msg)?;
-                self.ask_then(robotou_core::Confirm{
-                    title:t!("Auto-run shell commands?"),
-                    message:t!("This chat can run pending and future commands without asking, including writes, deletion and network access. Use agent manual to stop."),
-                    items:vec![host,folder],yes:t!("Enable auto shell"),command:id.into(),args:vec![]
-                },crate::confirm::Then::AutoShell(chat,scope));
+                let (title, message, yes) = if all {
+                    (
+                        t!("Allow all tools in this chat?"),
+                        t!("Pending and future tools can write or delete files, run commands, use the network and plugins, change personal data and send mail without asking. Only this chat and target, until restart or agent manual."),
+                        t!("Allow all tools"),
+                    )
+                } else {
+                    (
+                        t!("Auto-run shell commands?"),
+                        t!("This chat can run pending and future commands without asking, including writes, deletion and network access. Use agent manual to stop."),
+                        t!("Enable auto shell"),
+                    )
+                };
+                self.ask_then(
+                    robotou_core::Confirm {
+                        title,
+                        message,
+                        items: vec![host, folder],
+                        yes,
+                        command: id.into(),
+                        args: vec![],
+                    },
+                    crate::confirm::Then::AgentAuto(chat, scope, all),
+                );
                 return Ok(());
             }
             "agent.manual" => {
                 if let Some(p) = self.shell_pane() {
-                    p.set_auto_shell(None, &mut Ctx::new());
+                    p.set_auto_approval(None, false, &mut Ctx::new());
                 }
                 return Ok(());
             }

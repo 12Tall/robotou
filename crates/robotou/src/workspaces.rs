@@ -68,6 +68,18 @@ fn data_dir() -> Option<PathBuf> {
     }
 }
 
+/// Chat history is independent of workspace layout and the current project.
+pub(crate) fn agent_sessions_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    let base = data_dir()?.join(".robotou");
+    #[cfg(not(test))]
+    let base = std::env::var_os(robotou_core::config::HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home().map(|h| h.join(".robotou")))?;
+    Some(base.join("sessions"))
+}
+
 /// Restores the previous persisted registry location when a test ends.
 #[cfg(test)]
 pub(crate) struct TestDataDir(Option<PathBuf>);

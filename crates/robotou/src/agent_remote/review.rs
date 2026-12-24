@@ -134,12 +134,15 @@ impl App {
                 // uses the journal's checked base in case the host changes again.
                 self.remote_file_tool(read.chat_id, read.call_id, &read.name, &read.input);
             }
-            Ok((review, lines)) => self.broadcast(&PaneEvent::AgentPreview {
-                chat_id: read.chat_id,
-                call_id: read.call_id,
-                lines,
-                review: Some(review),
-            }),
+            Ok((review, lines)) => {
+                self.broadcast(&PaneEvent::AgentPreview {
+                    chat_id: read.chat_id,
+                    call_id: read.call_id.clone(),
+                    lines,
+                    review: Some(review),
+                });
+                self.check_auto_approval(read.chat_id, &read.call_id);
+            }
         }
     }
 

@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
 use robotou_core::cells;
 use robotou_core::i18n::pad;
 use robotou_core::t;
@@ -78,27 +78,51 @@ pub(super) fn render(
         return;
     }
     let chat = &pane.chats[pane.active];
-    let rows = input_rows(&chat.input, width.saturating_sub(2).max(1));
+    let framed = pane.global_session.is_some()
+        && rest.height >= 8
+        && area.width >= 12
+        && chat.run.batch.is_none();
+    let overhead = if framed { 3 } else { 0 };
+    let available = usize::from(rest.height) - overhead;
+    let rows = input_rows(
+        &chat.input,
+        width.saturating_sub(if framed { 4 } else { 2 }).max(1),
+    );
     let cursor_row = row_of(&rows, chat.cursor);
     let input_h = if chat.run.batch.is_some() {
         1
     } else {
         rows.len()
             .clamp(1, INPUT_MAX_ROWS)
-            .min(usize::from(rest.height).saturating_sub(1).max(1))
+            .min(available.saturating_sub(2).max(1))
     };
     // Leave room for the conversation even with a large batch attached.
-    let reference_h = chat.draft_references.len().min(6).min(
-        usize::from(rest.height)
-            .saturating_sub(input_h)
-            .saturating_sub(1),
-    );
-    let [full_msg_area, references_area, input_area] = Layout::vertical([
+    let reference_h = chat
+        .draft_references
+        .len()
+        .min(6)
+        .min(available.saturating_sub(input_h + 2));
+    let [full_msg_area, composer_area] = Layout::vertical([
         Constraint::Min(0),
-        Constraint::Length(reference_h as u16),
-        Constraint::Length(input_h as u16),
+        Constraint::Length((reference_h + input_h + overhead) as u16),
     ])
     .areas(rest);
+    let inner = if framed {
+        let frame = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(if focused { accent() } else { dim() });
+        let inner = frame.inner(composer_area);
+        frame.render(composer_area, buf);
+        inner
+    } else {
+        composer_area
+    };
+    let [references_area, input_area, footer] = Layout::vertical([
+        Constraint::Length(reference_h as u16),
+        Constraint::Length(input_h as u16),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
 
     let (lines, buttons) = if empty_desktop {
         (desktop_welcome(width, note.as_deref()), Vec::new())
@@ -177,6 +201,9 @@ pub(super) fn render(
         .collect();
 
     draw_references(pane, references_area, area, buf);
+    if framed {
+        draw_controls(pane, footer, area, buf);
+    }
     let chat = &pane.chats[pane.active];
     if let Some(batch) = &chat.run.batch {
         let hint = if batch.confirming {
@@ -188,7 +215,33 @@ pub(super) fn render(
         };
         Paragraph::new(Span::styled(hint, accent())).render(input_area, buf);
     } else {
-        draw_input(chat, &rows, cursor_row, input_h, input_area, buf, focused);
+        let first = (cursor_row + 1).saturating_sub(usize::from(input_area.height));
+        let visible = &rows[first..rows.len().min(first + usize::from(input_area.height))];
+        if framed {
+            for (row, &(start, end)) in visible.iter().enumerate() {
+                let x0 = input_area.x - area.x;
+                pane.hits.push(Hit {
+                    x0,
+                    x1: x0 + input_area.width,
+                    row: input_area.y - area.y + row as u16,
+                    action: CardAction::InputRow {
+                        chat: chat.id,
+                        start,
+                        end,
+                        x: x0 + 2,
+                    },
+                });
+            }
+        }
+        draw_input(
+            chat,
+            visible,
+            cursor_row - first,
+            input_area,
+            buf,
+            focused,
+            framed,
+        );
     }
     let first = pane
         .max_scroll
@@ -202,6 +255,68 @@ pub(super) fn render(
         buf,
     ) {
         scrollbars.push(region);
+    }
+}
+
+fn draw_controls(pane: &mut AgentPane, area: Rect, parent: Rect, buf: &mut Buffer) {
+    use super::composer::{controls, Action};
+    let chat = &pane.chats[pane.active];
+    let permission = match chat.auto_approval {
+        Some(g) if g.all_tools => t!("Full access"),
+        Some(_) => t!("Auto shell"),
+        None => t!("Manual"),
+    };
+    let target = if chat.remote_access {
+        let name = pane.global_session.as_deref().unwrap_or_default();
+        if pane.host.is_some() {
+            format!("SSH {name}")
+        } else {
+            name.to_string()
+        }
+    } else {
+        t!("Local")
+    };
+    let effort = chat.effort.clone().unwrap_or_else(|| t!("Effort"));
+    let model = if chat.model.is_empty() {
+        t!("Model")
+    } else {
+        chat.model.clone()
+    };
+    let controls = controls(
+        usize::from(area.width.saturating_sub(2)),
+        &model,
+        &effort,
+        &permission,
+        &target,
+        chat.is_streaming(),
+    );
+    for (start, label, action) in controls {
+        let style = match action {
+            Action::Stop => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Action::Submit
+                if chat.is_busy()
+                    || (chat.input.trim().is_empty() && chat.draft_references.is_empty()) =>
+            {
+                dim()
+            }
+            Action::Permission if chat.auto_approval.is_some() => Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            Action::Add | Action::Submit => {
+                accent().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            }
+            Action::Effort => dim(),
+            _ => accent(),
+        };
+        let x = area.x + 1 + start as u16;
+        let end = x + cells::width(&label) as u16;
+        buf.set_string(x, area.y, label, style);
+        pane.hits.push(Hit {
+            row: area.y - parent.y,
+            x0: x - parent.x,
+            x1: end - parent.x,
+            action: CardAction::Composer(chat.id, action),
+        });
     }
 }
 
@@ -367,11 +482,18 @@ fn draw_model_row(
         };
         spans.insert(0, Span::styled(format!("{label} · "), accent()));
     }
-    if chat.auto_shell.is_some() {
+    if let Some(grant) = chat.auto_approval {
         spans.insert(
             0,
             Span::styled(
-                format!("{} · ", t!("Auto shell")),
+                format!(
+                    "{} · ",
+                    if grant.all_tools {
+                        t!("Full access")
+                    } else {
+                        t!("Auto shell")
+                    }
+                ),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -1328,36 +1450,34 @@ fn draw_input(
     chat: &Chat,
     rows: &[(usize, usize)],
     cursor_row: usize,
-    height: usize,
     area: Rect,
     buf: &mut Buffer,
     focused: bool,
+    framed: bool,
 ) {
-    let first = if cursor_row >= height {
-        cursor_row + 1 - height
-    } else {
-        0
-    };
     let prompt = Style::default().fg(Color::Cyan);
-    for k in 0..height {
-        let index = first + k;
-        let Some(&(start, end)) = rows.get(index) else {
-            break;
-        };
+    for (k, &(start, end)) in rows.iter().enumerate() {
         let row = Rect {
             y: area.y + k as u16,
             height: 1,
             ..area
         };
         let text: String = chat.input.chars().skip(start).take(end - start).collect();
-        let mut spans = vec![Span::styled(if index == 0 { "› " } else { "  " }, prompt)];
-        if index == 0 && chat.input.is_empty() {
-            spans.push(Span::styled(t!("Message the agent…"), dim()));
+        let mut spans = vec![Span::styled(if start == 0 { "› " } else { "  " }, prompt)];
+        if start == 0 && chat.input.is_empty() {
+            spans.push(Span::styled(
+                if framed {
+                    t!("Ask anything…  / actions · @ context")
+                } else {
+                    t!("Message the agent…")
+                },
+                dim(),
+            ));
         } else {
             spans.push(Span::raw(text));
         }
         Paragraph::new(Line::from(spans)).render(row, buf);
-        if focused && index == cursor_row {
+        if focused && k == cursor_row {
             let before: String = chat
                 .input
                 .chars()

@@ -30,10 +30,26 @@ pub(crate) fn context_lines(app: &crate::app::App) -> Vec<String> {
 
 pub(crate) fn common_lines() -> Vec<String> {
     let mut lines = Vec::new();
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    if robotou_core::graphics::cell_size().is_some() {
+        lines.push(tr("Media playback").to_string());
+        for (key, label) in [
+            ("file stream", "Open media stream…"),
+            ("Space", "Play or pause"),
+            ("← →", "Seek five seconds"),
+            ("↑ ↓", "Volume"),
+            ("M", "Mute"),
+        ] {
+            lines.push(format!("  {key:<20} {}", tr(label)));
+        }
+    }
     for (heading, group) in [
         (
             tr("Agent draft"),
             &[
+                ("Ctrl+Space · / ↵", tr("Agent actions…")),
+                ("@ ↵", tr("Add context…")),
+                ("/permissions ↵", tr("Tool permissions…")),
                 ("F6 / Shift+F6", tr("Page draft references")),
                 ("s / e", tr("Saved copy or editor snapshot")),
                 ("a", tr("Add diff or selection to Agent draft")),

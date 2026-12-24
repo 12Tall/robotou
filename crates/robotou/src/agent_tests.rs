@@ -453,10 +453,16 @@ fn the_agent_menu_uses_shared_tab_shortcuts() {
     assert!(entries.contains(&("", "agent.log")));
     assert!(entries.contains(&("", "agent.history")));
     assert!(entries.contains(&("", "agent.auto")));
+    assert!(entries.contains(&("", "agent.full")));
     for (key, command) in entries {
         if !matches!(
             command,
-            "settings.agent" | "agent.log" | "agent.history" | "agent.auto" | "agent.copy_chat"
+            "settings.agent"
+                | "agent.log"
+                | "agent.history"
+                | "agent.auto"
+                | "agent.full"
+                | "agent.copy_chat"
         ) {
             assert!(
                 matches!(key, "Alt+T" | "Alt+W" | "b" | "y"),
@@ -1735,4 +1741,59 @@ fn auto_shell_requires_consent_and_manual_restores_review() {
     app.execute("agent.ask", vec!["run".into()]).unwrap();
     wait_for_text(&mut app, "[Run once]");
     assert_eq!(fake.requests().len(), 4);
+}
+
+#[test]
+fn full_access_handles_pending_files_and_follow_up_commands_after_one_consent() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let (_server, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    fake.push(tool_reply(vec![(
+        "file",
+        "write_file",
+        json!({"path":"full.txt","content":"first"}),
+    )]));
+    fake.push(tool_reply(vec![(
+        "cmd",
+        "run_command",
+        json!({"command":"echo second"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    app.execute("agent.ask", vec!["edit".into()]).unwrap();
+    wait_for_text(&mut app, "[Approve all]");
+    type_text(&mut app, "/manual");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!fixture.root().join("full.txt").exists());
+    type_text(&mut app, "/permissions");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let crate::modes::Mode::Palette(state) = std::mem::take(&mut app.mode) else {
+        panic!()
+    };
+    let index = state
+        .rows
+        .iter()
+        .position(|row| row.label == "Allow all tools…")
+        .unwrap();
+    app.click_palette_row(state, index, false, KeyModifiers::NONE);
+    app.answer_confirm(false);
+    assert!(!fixture.root().join("full.txt").exists());
+    app.execute("agent.full", vec![]).unwrap();
+    app.answer_confirm(true);
+    wait_idle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("full.txt")).unwrap(),
+        "first"
+    );
+    assert!(result_text(&fake, 2)[0].1.contains("second"));
+    app.execute("agent.manual", vec![]).unwrap();
+    fake.push(tool_reply(vec![(
+        "later",
+        "write_file",
+        json!({"path":"later.txt","content":"no"}),
+    )]));
+    app.execute("agent.ask", vec!["again".into()]).unwrap();
+    wait_for_text(&mut app, "[Approve all]");
+    assert!(!fixture.root().join("later.txt").exists());
 }

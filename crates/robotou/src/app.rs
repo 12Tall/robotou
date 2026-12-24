@@ -2357,43 +2357,21 @@ impl App {
                         self.start_remote_review(chat_id, call_id, name, input, None);
                         continue;
                     }
-                    // A session can outlive a failed startup lookup of the local executable.
-                    // Recreate only the local handle. No process starts until approval.
-                    if name == "run_command"
-                        && self.local_link.is_none()
-                        && (self.remote.workspace.is_none() || !self.shell_uses_workspace(chat_id))
-                    {
-                        if let Ok(exe) = std::env::current_exe() {
-                            self.local_link =
-                                Some(std::sync::Arc::new(robotou_remote::HostLink::local(&exe)));
-                        }
+                    if name == "run_command" {
+                        self.ensure_agent_command_link(chat_id);
                     }
                     let (lines, review) = if name == "run_command" {
                         self.command_review(chat_id, &input)
                     } else {
                         self.agent_preview(&name, &input)
                     };
-                    if matches!(
-                        review,
-                        Some(robotou_core::pane::AgentFileReview::ChooseLocalFolder)
-                    ) && !self.agent_commands.prompted
-                        && self.agent_pane().is_some_and(|p| p.shell_chat() == chat_id)
-                        && self.focused_id() == self.docks.agent
-                        && !self.desk.parked
-                        && self.modal.is_none()
-                        && matches!(self.mode, Mode::Normal)
-                    {
-                        self.pick_agent_folder();
-                    }
                     self.broadcast(&PaneEvent::AgentPreview {
                         review,
                         chat_id,
                         call_id: call_id.clone(),
                         lines,
                     });
-                    if name == "run_command" {
-                        self.check_auto_shell(chat_id, &call_id);
-                    }
+                    self.check_auto_approval(chat_id, &call_id);
                 }
             }
         }
@@ -3585,6 +3563,8 @@ impl App {
                         .map_err(anyhow::Error::msg)?;
                 }
             }
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            "file.stream" => self.open_stream().map_err(anyhow::Error::msg)?,
             "file.preview_window" => self
                 .preview_window_command(&args)
                 .map_err(anyhow::Error::msg)?,
@@ -5124,7 +5104,19 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.remote_off", "Disable remote access for this chat")
             .slash("agent remote-off"),
         CommandSpec::new("agent.auto", "Auto-run shell commands…").slash("agent auto"),
-        CommandSpec::new("agent.manual", "Require shell confirmation").slash("agent manual"),
+        CommandSpec::new("agent.manual", "Review tools manually").slash("agent manual"),
+        CommandSpec::new("agent.full", "Allow all tools…").slash("agent full"),
+        CommandSpec::new("agent.permissions", "Tool permissions…")
+            .slash("agent permissions")
+            .args("[mode]"),
+        CommandSpec::new("agent.actions", "Agent actions…")
+            .slash("agent actions")
+            .args("[action]"),
+        CommandSpec::new("agent.context", "Add context…")
+            .slash("agent context")
+            .args("[source]"),
+        CommandSpec::new("agent.add_editor", "Attach current file"),
+        CommandSpec::new("agent.choose_effort", "Reasoning effort…"),
         CommandSpec::new("agent.local", "Agent: run commands locally")
             .slash("agent local")
             .args("[folder]"),
@@ -5211,6 +5203,8 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("file.preview_rich", "Preview in workspace")
             .slash("file preview_rich")
             .args("[path]"),
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        CommandSpec::new("file.stream", "Open media stream…").slash("file stream"),
         CommandSpec::new("file.preview_window", "Preview in editor")
             .slash("file preview_window")
             .args("[path]"),

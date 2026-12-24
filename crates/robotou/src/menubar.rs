@@ -141,6 +141,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Preview file as text", "file.preview", Always),
                 ("Preview image in terminal", "file.preview_image", Always),
                 ("Preview in editor", "file.preview_window", Always),
+                #[cfg(all(feature = "desktop", target_os = "linux"))]
+                ("Open media stream…", "file.stream", Always),
                 ("Preview in workspace", "file.preview_rich", Always),
                 (
                     "Toggle preview following file selection",
@@ -165,7 +167,9 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 ("Previous workspace", "tab.prev", Always),
             ];
             if robotou_core::graphics::cell_size().is_none() {
-                list.retain(|(_, command, _)| *command != "file.preview_rich");
+                list.retain(|(_, command, _)| {
+                    !matches!(*command, "file.preview_rich" | "file.stream")
+                });
             } else {
                 list.retain(|(_, command, _)| {
                     !matches!(

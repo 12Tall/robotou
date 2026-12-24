@@ -1371,6 +1371,10 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Picture, String> {
 
 impl crate::app::App {
     pub(crate) fn desktop_document(path: &Path) -> bool {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if super::media::supported(path) {
+            return robotou_core::graphics::cell_size().is_some();
+        }
         robotou_core::graphics::cell_size().is_some()
             && (Kind::for_path(path).is_ok()
                 || robotou_core::links::preview_image_mime(path).is_some())
@@ -1430,6 +1434,10 @@ impl crate::app::App {
         path: PathBuf,
         fragment: Option<String>,
     ) -> Result<(), String> {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if super::media::supported(&path) {
+            return self.open_media(path);
+        }
         #[cfg(feature = "desktop")]
         if robotou_core::links::preview_image_mime(&path).is_some() {
             self.focus_preview_editor(&path)?;

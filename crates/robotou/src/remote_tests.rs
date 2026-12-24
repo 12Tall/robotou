@@ -8032,7 +8032,7 @@ mod ssh_review {
         desk.start_agent(&mut app).unwrap();
         let id = app.agent_pane().unwrap().shell_chat();
         assert!(app.denied_remote_tool(id, "read", "read_file"));
-        assert!(app.needs_folder_for(id));
+        assert!(!app.needs_folder_for(id));
         app.execute("agent.workspace", vec!["dev-session".into()])
             .unwrap();
         assert!(!app.denied_remote_tool(id, "read", "read_file"));
@@ -8059,18 +8059,18 @@ mod ssh_review {
         assert_eq!(fake.requests().len(), 1);
         press(&mut app, KeyCode::Esc);
         wait_idle(&mut app);
-        assert!(app.needs_folder_for(id));
+        assert!(!app.needs_folder_for(id));
     }
 
     #[test]
     fn agent_target_selection_keeps_files_on_the_workspace() {
         let (_host, mut app, _) = setup("agent-target");
         let cache = app.files_root();
-        assert!(app.agent_needs_local_folder());
+        assert!(!app.agent_needs_local_folder());
         assert!(app
             .execute("agent.local", vec![cache.display().to_string()])
             .is_err());
-        assert!(app.agent_needs_local_folder());
+        assert!(!app.agent_needs_local_folder());
         let local = scratch("agent-local");
         app.execute("agent.local", vec![local.display().to_string()])
             .unwrap();
@@ -8096,28 +8096,27 @@ mod ssh_review {
 
     #[cfg(unix)]
     #[test]
-    fn agent_commands_default_to_an_explicit_local_folder_and_keep_files_remote() {
+    fn agent_commands_default_to_local_and_allow_explicit_override() {
         let (host, mut app, fake) = setup("local-command");
         let (_server, link) = crate::agent_remote::server_for_tests();
         app.local_link = Some(link);
         let folder = scratch("agent-shell").join("folder with spaces");
         std::fs::create_dir(&folder).unwrap();
         let input = json!({"command":"pwd; printf done > result"});
-        assert!(app.agent_needs_local_folder());
-        assert!(app.agent_command_place(0).is_err());
+        assert!(!app.agent_needs_local_folder());
+        let (_, target, root) = app.shell_scope(0).unwrap();
+        assert_eq!(target, "Local");
+        assert_eq!(
+            std::path::PathBuf::from(root).canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        );
         fake.push(tool_reply(vec![("run", "run_command", input.clone())]));
         fake.push(Reply::text(&["finished"]));
         app.execute("agent.ask", vec!["local command".into()])
             .unwrap();
-        wait_for_text(&mut app, "agent local");
-        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
-        press(&mut app, KeyCode::Esc);
-        assert!(app.agent_needs_local_folder());
-        let blocked = wait_for_text(&mut app, "[Choose local folder]");
-        assert!(!blocked.contains("[Run once]") && !blocked.contains("This action only"));
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
-        press(&mut app, KeyCode::Esc);
+        let card = wait_for_text(&mut app, "[Run once]");
+        assert!(card.contains("Local"));
+        assert!(matches!(app.mode, crate::modes::Mode::Normal));
         assert_eq!(fake.requests().len(), 1);
         assert!(!app.shell_pane().unwrap().remote_access());
         assert!(app
@@ -8192,6 +8191,39 @@ mod ssh_review {
             results[0].0 && results[0].1.contains("fresh review"),
             "{results:?}"
         );
+    }
+
+    #[test]
+    fn full_access_waits_for_the_selected_ssh_host_to_finish_review() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let (host, mut app, fake) = setup("full-ssh");
+        app.session_name = "dev-session".into();
+        let mut desk = crate::desk::Desk::default();
+        desk.start_agent(&mut app).unwrap();
+        let (_server, link) = crate::agent_remote::server_for_tests();
+        link.client().unwrap();
+        *host.link.lock().unwrap() = Some(link);
+        app.execute("agent.workspace", vec!["dev-session".into()])
+            .unwrap();
+        app.execute("agent.full", vec![]).unwrap();
+        app.answer_confirm(true);
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        fake.push(tool_reply(vec![edit()]));
+        fake.push(Reply::text(&["changed"]));
+        app.execute("agent.ask", vec!["change".into()]).unwrap();
+        wait_until(&mut app, "no review read", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        wait_until(&mut app, "full access did not finish", |app| {
+            files_idle(app) && fake.requests().len() == 2
+        });
+        assert_eq!(host.stores.load(Ordering::SeqCst), 1);
+        assert!(std::fs::read_to_string(host.root.join("README.md"))
+            .unwrap()
+            .contains("new title"));
     }
 
     #[test]

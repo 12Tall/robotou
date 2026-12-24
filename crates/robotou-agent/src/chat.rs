@@ -158,7 +158,46 @@ pub(crate) enum ReviewAction {
     Revoked,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AutoApproval {
+    pub scope: [u8; 32],
+    pub all_tools: bool,
+}
+
 impl PendingCall {
+    pub(crate) fn ready_for_auto(&self, workspace_remote: bool, all_tools: bool) -> bool {
+        use robotou_core::pane::AgentFileReview as Review;
+
+        if self.revoked
+            || self.sent
+            || self.decision.is_some()
+            || self.result.is_some()
+            || self.approved_at.is_some()
+        {
+            return false;
+        }
+        if !all_tools && self.name != "run_command" {
+            return false;
+        }
+        if let Some(ready) = self.once_ready(workspace_remote) {
+            return ready;
+        }
+        if matches!(self.name.as_str(), "edit_file" | "write_file") {
+            return !workspace_remote && matches!(self.review, Some(Review::Local { .. }));
+        }
+        if tools::personal_review(&self.name) {
+            return matches!(self.review, Some(Review::Personal(_)));
+        }
+        if self.name == "web_search"
+            || self.name == "read_page"
+            || self.name.starts_with("plugin__")
+            || self.name.starts_with("mcp__")
+        {
+            return self.previewed && self.review.is_none();
+        }
+        false
+    }
+
     pub(crate) fn command_action(&self) -> ReviewAction {
         use robotou_core::pane::AgentFileReview as Review;
         if self.revoked {
@@ -319,7 +358,7 @@ pub struct Chat {
     pub(crate) remote_access: bool,
     pub(crate) restrict_workspace: bool,
     pub(crate) restrict_shell: bool,
-    pub(crate) auto_shell: Option<[u8; 32]>,
+    pub(crate) auto_approval: Option<AutoApproval>,
     /// What the tools did, oldest first.
     pub log: Vec<LogEntry>,
     pub(crate) changes: Vec<robotou_core::pane::AgentFileChange>,
@@ -348,7 +387,7 @@ impl Chat {
             served_by: None,
             run: Run::default(),
             approve_all: BTreeSet::new(),
-            auto_shell: None,
+            auto_approval: None,
             remote_access: false,
             restrict_workspace: false,
             restrict_shell: false,
@@ -579,7 +618,7 @@ impl Chat {
             }
         }
         self.remote_access = false;
-        self.auto_shell = None;
+        self.auto_approval = None;
         self.approve_all.remove("edit_file");
         self.approve_all.remove("write_file");
     }
@@ -1103,6 +1142,48 @@ mod tests {
             stop,
             served_by: "claude-opus-5-5".into(),
         }
+    }
+
+    #[test]
+    fn full_access_requires_a_valid_preview_and_rejects_stale_calls() {
+        use robotou_core::pane::AgentFileReview as Review;
+        let mut c = chat();
+        c.open_calls(vec![(
+            "mail".into(),
+            "mail_send".into(),
+            json!({"to":"test@example.org","subject":"test","body":"test"}),
+        )]);
+        let call = &mut c.run.calls[0];
+        call.previewed = true;
+        assert!(!call.ready_for_auto(false, true));
+        call.review = Some(Review::Personal([1; 32]));
+        assert!(call.ready_for_auto(false, true));
+        assert!(!call.ready_for_auto(false, false));
+        call.review = Some(Review::Unavailable("locked".into()));
+        assert!(!call.ready_for_auto(false, true));
+        call.name = "write_file".into();
+        call.review = Some(Review::Fetching);
+        assert!(!call.ready_for_auto(true, true));
+        call.review = Some(Review::Remote {
+            file: "file".into(),
+            workspace_generation: 2,
+            stamp: [2; 32],
+        });
+        assert!(!call.ready_for_auto(false, true));
+        assert!(call.ready_for_auto(true, true));
+        call.review = None;
+        for name in [
+            "web_search",
+            "read_page",
+            "plugin__test__run",
+            "mcp__test__run",
+        ] {
+            call.name = name.into();
+            assert!(call.ready_for_auto(false, true));
+            assert!(!call.ready_for_auto(false, false));
+        }
+        call.revoked = true;
+        assert!(!call.ready_for_auto(false, true));
     }
 
     #[test]

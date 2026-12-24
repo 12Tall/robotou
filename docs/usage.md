@@ -1395,6 +1395,38 @@ and check the cloud version before remounting.
 
 ### File preview and opening outside
 
+#### Media in the Linux desktop editor
+
+Open a file in the tree or use **Preview in editor**. Pictures use the existing image viewer.
+Audio and video use a separate decoder process with the system library `libmpv.so.2`.
+On Debian systems that provide the package, install it with `sudo apt install libmpv2`.
+The application starts without the library and explains how to install it when needed.
+
+- Video includes MP4, MOV, WebM, MKV and AVI. Audio includes MP3, M4A, AAC, FLAC, WAV, Ogg and Opus.
+  Codec availability depends on the installed library. Local files play directly from disk.
+- For a stream, choose **View → Open media stream…** or run `file stream`. Paste an HTTP or HTTPS
+  media URL, including an HLS `.m3u8` URL, and press Enter. Use trusted streams only.
+  The decoder can follow redirects and request segments from other hosts.
+- A local M3U or M3U8 channel list stays offline until you open an entry. Choose a row with
+  the mouse or ↑/↓ and Enter. Esc returns to the list. Relative paths stay within the list directory.
+- Local HLS files support unencrypted, relative TS segments, up to 512 MiB in total.
+  Use the stream URL for live, adaptive or fragmented MP4 HLS. Playlist files must be UTF-8
+  and at most 256 KiB with up to 1,024 entries.
+- Standalone SSH media is read into a temporary file on this computer, up to 128 MiB or
+  the server's lower read limit. For a relative reference in an SSH playlist, open the file
+  in the tree. Closing the tab removes the temporary copy.
+
+| Playback | Keyboard or mouse |
+| --- | --- |
+| Start or pause | Space, Enter or the play button |
+| Seek when supported | ←/→ for five seconds, click or drag the timeline |
+| Adjust volume | ↑/↓, mouse wheel or the −/+ buttons |
+| Mute or unmute | M or click the volume indicator |
+| Reload or leave | F5 or Esc |
+
+Playback starts paused. Switching away pauses playback. After ten seconds hidden, the tab
+releases its decoder. Returning reopens the media and attempts to restore the position on seekable sources.
+
 **Preview image in terminal** is available from the file context menu and the action palette.
 Use `file preview_image [path]` or Ctrl+click a PNG, JPEG or GIF path in terminal output.
 Quote paths containing spaces. The viewer shows the first frame of a GIF.
@@ -2721,7 +2753,7 @@ Project files and commands still follow the active workspace.
 | Ask the Agent | What happens |
 | --- | --- |
 | Find matching titles | `personal_list` returns up to 50 IDs, titles and dates per module. The query matches titles only. |
-| Read this message | Open it in Mail first. `personal_read` asks to share its text without attachments. |
+| Read this message | Open it in Mail first. `personal_read` shares its text without attachments under the selected permission mode. |
 | Read one memo or a task note | Review the title and record ID before sharing the body with this chat's model. |
 | Save a memo | `memo_save` creates a memo or replaces one by ID with the approved title and Markdown. |
 | Add a meeting | `calendar_save` uses the linked Outlook calendar by default. Request local only to opt out for a new item. |
@@ -2733,16 +2765,16 @@ Titles and dates can reach the configured model automatically. Treat these as pr
 when choosing a provider. Mail searches cover the current loaded folder. Calendar dates are
 series starts. The personal tools do not issue shell commands or log in on your behalf.
 
-Review each [individual operation](architecture/desktop-personal-review.png).
-**Enter** allows that operation once. **Esc** declines it. Chat-wide approval never applies to a
-personal body read, save, completion change or send. If the selected message or record has changed,
+In manual mode, review each [individual operation](architecture/desktop-personal-review.png).
+**Enter** allows that operation once. **Esc** declines it. **Full access** also covers reading bodies,
+saving changes, completing tasks and sending mail. If the selected message or record has changed,
 request a fresh review. **Sending** queues the approved recipient list, subject and body immediately.
 Check **Outbox** for undo and delivery status. A queue receipt does not confirm delivery.
 
 The existing sync settings govern calendar and task writes. A successful local save can still
 be pending cloud upload. Open **Sync center** to check the calendar status.
 
-**Project tools** can read project files automatically. Edits, shell commands and network tools require approval.
+**Project tools** can read project files automatically. Edits, shell commands and network tools follow the selected permissions.
 Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
 
 ### Chats and workspace access
@@ -2751,16 +2783,17 @@ Open **All chats…** from the Agent toolbar or type `agent chats`. The list inc
 Idle chats move with you. A chat with a running task or an attached draft stays in its original
 session. Select it in **All chats…** to return there.
 
-The local profile stores chats under `agent-chats/chats.json`. Opening an older session imports
-its history. Chat history can contain sensitive messages and attachments. A restart restores
-history and model choices. Workspace access and automatic shell approval expire.
+Agent saves your chat history and model choices in `~/.robotou/sessions/chats.json`.
+With `ROBOTOU_HOME` set, the location is `$ROBOTOU_HOME/sessions/chats.json`.
+On first use it imports the previous data folder's `agent-chats/chats.json` and keeps the original.
+Both files can contain sensitive messages and attachments. Restarting clears workspace access and automatic approval.
 
-- New chats start on **Local**. They have no access to workspace tools or references.
-  Click **Local ▾** or run `agent local` to choose a local folder. **Ctrl+Enter** selects it,
-  and **Esc** cancels. You can also enter `agent local <folder>`.
-- The first command can open the folder picker. If you cancel or the folder disappears,
-  choose **Choose local folder** on the card or press Enter. Check the refreshed path
-  before choosing **Run once**.
+- New chats start on **Local**. Commands use Robotou's launch directory by default.
+  If it is unavailable or the filesystem root, the default is your home folder.
+  Workspace tools and references require selecting a session.
+- To override the command directory, run `agent local <folder>` or use **Choose local folder**.
+  **Ctrl+Enter** selects a folder and **Esc** cancels. If the chosen folder disappears,
+  the command card waits for you to choose another one.
 - To work in an open session, click the target next to the model and select the session by name,
   or run `agent workspace <session>`. Selecting an SSH session grants this chat access to that
   workspace. Commands, file tools, Git and diagnostics use the selected workspace.
@@ -2770,12 +2803,30 @@ history and model choices. Workspace access and automatic shell approval expire.
 - To read a job with `job_output`, select the machine where it started.
   Terminal sessions and plugin jobs keep their own targets.
 
+### Agent input
+
+Use the controls below your message or open **Agent actions** with **Ctrl+Space**.
+Narrow layouts move extra controls to **⋯**. Enter a shortcut on its own line and press **Enter**.
+
+| Control | Shortcut | Action |
+| --- | --- | --- |
+| **+** | `@` or `/attach` | Add the current file, selection, files selected in the tree or a diff. Review references before sending. |
+| **Model** and **Effort** | `/model` and `/effort` | Choose the model and reasoning effort. |
+| **Local** or the session name | `/workspace` or `/local` | Select a session or choose a local directory. |
+| **Manual** or the current permission | `/permissions` | Review permissions or request automatic approval. |
+| **⋯** | `/` | Open actions, including `/new`, `/chats` and `/review`. |
+| **↑** and **■** | **Enter** and **Esc** | Send or stop a streaming reply. **Shift+Enter** inserts a newline. |
+
 ### Review commands
 
-Manual approval is the default. Run `agent auto` and confirm the host and folder to allow all pending
-and future shell commands in this chat, including writes, deletion and network access.
-Use `agent manual` to stop. Changing the target or closing the chat clears automatic approval.
-File editing and external tools keep their own approval rules.
+**Manual** is the default. Use **Tool permissions** to choose how to handle pending and future calls.
+
+- **Auto shell** (`agent auto`) allows shell commands, including writes, deletion and network access.
+- **Full access** (`agent full` or `/full`) also allows file tools, web requests, plugins, MCP,
+  personal data changes and sending mail. Confirm the target and directory once.
+  Account locks, input validation and file version checks still apply. Select a workspace separately.
+- **Review tools manually** (`agent manual` or `/manual`) ends automatic approval.
+  Changing the target, closing the chat or restarting also clears it. Started work can continue.
 
 The [command card](architecture/desktop-agent-command-review.png) identifies the local or SSH host,
 shell invocation, actual working directory and timeout. The default is 60 seconds. The allowed range is 1 to 600 seconds.
@@ -4570,7 +4621,7 @@ this machine for that server.
 
 The agent shows a plugin or MCP tool's name, provider and arguments before approval.
 **Approve all** can allow later calls to that tool within the chat. Shell commands requested via
-`run_command` need individual approval unless you enable `agent auto`. Plugins and servers with a command run on this machine, also in a remote
+`run_command` need individual approval unless you enable `agent auto` or `agent full`. Plugins and servers with a command run on this machine, also in a remote
 workspace. `plugin list` lists the MCP servers, whether they run, their tools and their logs
 (`logs/plugins/mcp-<name>.log`); one that ends is started again on its next tool call, with the same
 back-off as plugins.

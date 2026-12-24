@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = ["mail", "desktop"]
-desktop = ["dep:wry", "dep:gtk", "dep:webkit2gtk", "dep:flate2", "dep:javascriptcore-rs", "dep:hayro", "dep:objc2-web-kit", "dep:objc2-app-kit", "dep:block2", "robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
+desktop = ["dep:libloading", "dep:wry", "dep:gtk", "dep:webkit2gtk", "dep:flate2", "dep:javascriptcore-rs", "dep:hayro", "dep:objc2-web-kit", "dep:objc2-app-kit", "dep:block2", "robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
 mail = ["dep:robotou-mail-addon"]
 quark-sandbox = ["robotou-quark-addon/sandbox"]
 
@@ -80,6 +80,7 @@ toml_edit = "0.25.21"
 rustix = { version = "1", features = ["termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading = { version = "0.8", optional = true }
 wry = { version = "0.57.4", default-features = false, features = ["os-webview"], optional = true }
 gtk = { version = "0.18", optional = true }
 webkit2gtk = { version = "2", features = ["v2_40"], optional = true }

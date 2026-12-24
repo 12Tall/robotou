@@ -889,6 +889,62 @@ impl App {
         let rest_at = rest_start(query, used);
         let head = query[..rest_at].to_string();
         let rest = &query[rest_at..];
+        if matches!(id, "agent.permissions" | "agent.actions" | "agent.context") {
+            let choices = match id {
+                "agent.permissions" => vec![
+                    (t!("Review tools manually"), "agent.manual"),
+                    (t!("Auto-run shell commands…"), "agent.auto"),
+                    (t!("Allow all tools…"), "agent.full"),
+                ],
+                "agent.context" => vec![
+                    (t!("Attach current file"), "agent.add_editor"),
+                    (
+                        t!("Add editor selection to Agent draft"),
+                        "agent.add_selection",
+                    ),
+                    (t!("Add selected files to Agent draft"), "agent.add_files"),
+                    (t!("Add diff or selection to Agent draft"), "agent.add_diff"),
+                    (
+                        t!("Agent: run commands in the workspace"),
+                        "agent.workspace",
+                    ),
+                ],
+                _ => vec![
+                    (t!("Add context…"), "agent.context"),
+                    (t!("Tool permissions…"), "agent.permissions"),
+                    (t!("Switch model…"), "agent.choose_model"),
+                    (t!("Reasoning effort…"), "agent.choose_effort"),
+                    (
+                        t!("Agent: run commands in the workspace"),
+                        "agent.workspace",
+                    ),
+                    (t!("Commands on this machine…"), "agent.local"),
+                    (t!("Agent: review workspace file changes"), "agent.history"),
+                    (t!("New agent chat"), "agent.new_chat"),
+                    (t!("All chats…"), "agent.chats"),
+                ],
+            };
+            let needle = rest.trim().to_lowercase();
+            st.rows = choices
+                .into_iter()
+                .filter(|(label, command)| {
+                    label.to_lowercase().contains(&needle) || command.contains(&needle)
+                })
+                .map(|(label, command)| Row {
+                    group: Group::Values,
+                    label,
+                    detail: String::new(),
+                    key: self.chord_of(command),
+                    path_folder: false,
+                    action: Action::Command {
+                        id: command.into(),
+                        line: String::new(),
+                        needs_args: false,
+                    },
+                })
+                .collect();
+            return;
+        }
         if matches!(id, "agent.workspace" | "agent.chats") {
             let needle = rest.trim().to_lowercase();
             let mut choices = Vec::new();
@@ -897,7 +953,14 @@ impl App {
                 st.typed_wins = !needle.is_empty();
                 choices.push((
                     t!("Local"),
+                    self.agent_local_folder()
+                        .map(|p| crate::workspaces::tilde(&p))
+                        .unwrap_or_default(),
+                    "agent remote-off".to_string(),
+                ));
+                choices.push((
                     t!("Commands on this machine…"),
+                    t!("Choose local folder"),
                     "agent local".to_string(),
                 ));
                 for tab in &self.desk.tabs {

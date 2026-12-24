@@ -652,6 +652,8 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "desktop")]
     match args.first().map(String::as_str) {
+        #[cfg(target_os = "linux")]
+        Some("__media_v1") if args.len() == 1 => return preview::media::helper(),
         Some("__render_v1") => return webview::render(&args[1..]),
         Some("__memo_v1") if args.len() == 1 => return webview::editor::run(),
         _ => {}

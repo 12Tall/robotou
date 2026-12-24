@@ -2236,3 +2236,86 @@ fn file_history_is_bounded_private_and_confirmations_are_consumed_once() {
     assert_eq!(pane.chats()[0].input, "preserve draft");
     assert!(fake.requests().is_empty());
 }
+
+#[test]
+fn global_composer_context_permissions_and_submit_are_local_until_send() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    pane.enter_global("dev".into(), &[]).unwrap();
+    let wide = screen(&mut pane, 82, 14);
+    let footer = wide.lines().nth(12).unwrap();
+    for (label, expected) in [
+        ("+", "agent.context"),
+        ("Manual", "agent.permissions"),
+        ("Local", "agent.workspace"),
+    ] {
+        let x = footer.split_once(label).unwrap().0.chars().count() as u16;
+        let mut ctx = mouse(
+            &mut pane,
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            12,
+            false,
+        );
+        assert!(
+            matches!(ctx.take_requests().as_slice(), [Request::Run{command,..}] if command.as_str()==expected)
+        );
+    }
+    for (input, expected) in [
+        ("/model", "agent.choose_model"),
+        ("/effort", "agent.choose_effort"),
+        ("/permissions", "agent.permissions"),
+        ("@", "agent.context"),
+        ("/", "agent.actions"),
+    ] {
+        type_text(&mut pane, input);
+        let mut ctx = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(ctx.take_requests().as_slice(), [Request::Run{command,..}] if command.as_str()==expected)
+        );
+    }
+    type_text(&mut pane, "长图test");
+    screen(&mut pane, 30, 12);
+    mouse(
+        &mut pane,
+        MouseEventKind::Down(MouseButton::Left),
+        5,
+        9,
+        false,
+    );
+    assert_eq!(pane.chats()[0].cursor, 1);
+    press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut pane, "/home/dev");
+    let slim = screen(&mut pane, 18, 12);
+    assert!(slim.contains("⋯") && slim.contains("↑"), "{slim}");
+    let mut ctx = mouse(
+        &mut pane,
+        MouseEventKind::Down(MouseButton::Left),
+        15,
+        10,
+        false,
+    );
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::AgentSend{text}] if text=="/home/dev")
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn full_access_cannot_follow_a_binding_or_survive_restore() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    pane.enter_global("dev".into(), &[]).unwrap();
+    pane.set_auto_approval(Some([1; 32]), true, &mut Ctx::new());
+    assert!(screen(&mut pane, 82, 14).contains("Full access"));
+    let mut other = fake_pane(&fake);
+    other
+        .enter_global("dev".into(), &[pane.save_state()])
+        .unwrap();
+    assert!(!screen(&mut other, 82, 14).contains("Full access"));
+    pane.bind_session(Some("dev")).unwrap();
+    assert!(!screen(&mut pane, 82, 14).contains("Full access"));
+    pane.set_auto_approval(Some([1; 32]), true, &mut Ctx::new());
+    pane.check_auto_approval(pane.shell_chat(), "stale", Some([2; 32]), &mut Ctx::new());
+    assert!(!screen(&mut pane, 82, 14).contains("Full access"));
+}

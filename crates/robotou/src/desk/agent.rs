@@ -17,8 +17,7 @@ pub(crate) struct ChatStore {
 
 impl ChatStore {
     fn open() -> Result<(Arc<Self>, Vec<Value>)> {
-        let dir =
-            workspaces::data_file("agent-chats").context("Agent data directory unavailable")?;
+        let dir = workspaces::agent_sessions_dir().context("Agent data directory unavailable")?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -36,7 +35,25 @@ impl ChatStore {
         let path = dir.join("chats.json");
         let states: Vec<Value> = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut states = Vec::new();
+                if let Some(old) = workspaces::data_file("agent-chats") {
+                    let source = old.join("chats.json");
+                    if source.try_exists()? {
+                        let owner = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(old.join("owner.lock"))?;
+                        owner.try_lock().context("Agent history in use")?;
+                        let bytes = fs::read(source)?;
+                        states = serde_json::from_slice(&bytes)?;
+                        atomic_write(&path, &bytes, AtomicWrite::Replace)?;
+                    }
+                }
+                states
+            }
             Err(error) => return Err(error.into()),
         };
         Ok((
@@ -238,6 +255,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn agent_session_history_migrates_once_and_keeps_the_old_file() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = workspaces::test_data_dir(data.path());
+        let old = data.path().join("agent-chats");
+        fs::create_dir_all(&old).unwrap();
+        let source = old.join("chats.json");
+        fs::write(&source, b"invalid").unwrap();
+        assert!(ChatStore::open().is_err());
+        let path = data.path().join(".robotou/sessions/chats.json");
+        assert!(!path.exists());
+        fs::write(&source, b"[{}]").unwrap();
+        let (store, states) = ChatStore::open().unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(store.path, path);
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&path).unwrap());
+        drop(store);
+        fs::write(&path, b"[]").unwrap();
+        assert!(ChatStore::open().unwrap().1.is_empty());
+    }
+
+    #[test]
     fn global_pending_approval_stays_with_the_original_session_and_is_reachable() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let data = tempfile::tempdir().unwrap();
@@ -309,7 +347,7 @@ mod tests {
         desk.start_agent(&mut app).unwrap();
         let mut second = App::new_with_agent(&a, &fake);
         assert!(Desk::default().start_agent(&mut second).is_err());
-        assert!(second.agent_needs_local_folder());
+        assert!(!second.agent_needs_local_folder());
         assert!(second.denied_remote_tool(
             second.agent_pane().unwrap().shell_chat(),
             "f",
@@ -319,7 +357,7 @@ mod tests {
         let id = app.agent_pane().unwrap().shell_chat();
         assert!(app.denied_remote_tool(id, "a", "read_file"));
         assert!(!app.denied_remote_tool(id, "a", "run_command"));
-        assert!(app.agent_needs_local_folder());
+        assert!(!app.agent_needs_local_folder());
         app.execute("agent.local", vec![a.display().to_string()])
             .unwrap();
         fake.push(Reply::text(&["global reply"]));

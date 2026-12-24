@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Agent-only preview verified locally. Keep package and desktop checks for every tag.
-      FULL_REGRESSION: ${{ github.ref_name != 'v0.10.5-linux.2' }}
+      # Agent and media regressions verified locally. Keep package and desktop checks for every tag.
+      FULL_REGRESSION: ${{ github.ref_name != 'v0.10.5-linux.3' }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
