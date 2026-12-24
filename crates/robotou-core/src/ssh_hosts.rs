@@ -1,6 +1,9 @@
 //! Bounded discovery of SSH host names from user-owned configuration files.
 
-use std::collections::HashSet;
+use crate::terminal_completion::{
+    CompletionFile, CompletionFileKind, CompletionFs, CompletionMetadata, NativeCompletionFs,
+};
+use std::collections::{BinaryHeap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -83,21 +86,52 @@ struct ConfigReader<'a> {
     deadline: Instant,
 }
 
-fn read_config_text(reader: impl Read, limit: u64) -> (Option<String>, u64) {
+/// Reject special files both by name and on the opened handle. The native
+/// adapter uses a nonblocking open on Unix in case a pipe replaces the path.
+fn open_host_file(
+    fs: &dyn CompletionFs,
+    path: &Path,
+    mut stopped: impl FnMut() -> bool,
+) -> Option<Box<dyn CompletionFile>> {
+    let usable = |meta: CompletionMetadata| {
+        meta.kind == CompletionFileKind::File && meta.len <= MAX_CONFIG_BYTES
+    };
+    if stopped() || !usable(fs.metadata(path, true).ok()?) || stopped() {
+        return None;
+    }
+    let file = fs.open_regular(path).ok()?;
+    if stopped() || !usable(file.metadata().ok()?) || stopped() {
+        return None;
+    }
+    Some(file)
+}
+
+fn read_config_text(
+    reader: impl Read,
+    limit: u64,
+    mut stopped: impl FnMut() -> bool,
+) -> (Option<String>, u64) {
     let mut bytes = Vec::new();
-    if reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        let read = bytes.len() as u64;
-        return (None, read);
+    let mut reader = reader.take(limit.saturating_add(1));
+    let mut chunk = [0; 8192];
+    while !stopped() {
+        match reader.read(&mut chunk) {
+            Ok(0) if !stopped() => {
+                let read = bytes.len() as u64;
+                return (String::from_utf8(bytes).ok(), read);
+            }
+            Ok(0) => break,
+            Ok(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                if bytes.len() as u64 > limit {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
-    let read = bytes.len() as u64;
-    if read > limit {
-        return (None, read);
-    }
-    (String::from_utf8(bytes).ok(), read)
+    (None, bytes.len() as u64)
 }
 
 impl ConfigReader<'_> {
@@ -105,23 +139,9 @@ impl ConfigReader<'_> {
         if depth > MAX_INCLUDE_DEPTH || self.files >= MAX_CONFIG_FILES || self.expired() {
             return;
         }
-        // Look before opening: opening a FIFO would block. `metadata` follows symlinks.
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Some(file) = open_host_file(&NativeCompletionFs, path, || self.expired()) else {
             return;
         };
-        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES || self.expired() {
-            return;
-        }
-        let Ok(file) = std::fs::File::open(path) else {
-            return;
-        };
-        // Check the handle too: the path could have changed after the first metadata call.
-        let Ok(meta) = file.metadata() else {
-            return;
-        };
-        if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES || self.expired() {
-            return;
-        }
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if self.reading.contains(&key) {
             return;
@@ -131,7 +151,8 @@ impl ConfigReader<'_> {
         if remaining == 0 {
             return;
         }
-        let (text, read) = read_config_text(file, remaining.min(MAX_CONFIG_BYTES));
+        let (text, read) =
+            read_config_text(file, remaining.min(MAX_CONFIG_BYTES), || self.expired());
         self.bytes = self.bytes.saturating_add(read);
         if let Some(text) = text {
             self.reading.push(key);
@@ -280,7 +301,10 @@ impl ConfigReader<'_> {
                 let Ok(mut entries) = std::fs::read_dir(dir) else {
                     continue;
                 };
-                let mut names = Vec::new();
+                // Retain only the lexical prefix that can survive the cap.
+                // A directory can yield many more entries than that prefix.
+                let remaining = MAX_GLOB_PATHS - next.len();
+                let mut names = BinaryHeap::new();
                 while !self.expired() && self.glob_entries < MAX_GLOB_ENTRIES {
                     let Some(entry) = entries.next() else {
                         break;
@@ -290,14 +314,19 @@ impl ConfigReader<'_> {
                     else {
                         continue;
                     };
-                    if glob_match(part, &name, !self.windows) {
-                        names.push(name);
+                    match glob_match_checked(part, &name, !self.windows, || self.expired()) {
+                        None => return Vec::new(),
+                        Some(false) => continue,
+                        Some(true) => keep_name(&mut names, name, remaining),
                     }
                 }
-                names.sort();
-                next.extend(names.into_iter().map(|name| dir.join(name)));
-                if next.len() >= MAX_GLOB_PATHS {
-                    next.truncate(MAX_GLOB_PATHS);
+                next.extend(
+                    names
+                        .into_sorted_vec()
+                        .into_iter()
+                        .map(|name| dir.join(name)),
+                );
+                if next.len() == MAX_GLOB_PATHS {
                     break;
                 }
             }
@@ -497,12 +526,37 @@ fn split_args(text: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn keep_name(names: &mut BinaryHeap<String>, name: String, limit: usize) {
+    if names.len() < limit {
+        names.push(name);
+    } else if let Some(mut last) = names.peek_mut() {
+        if name < *last {
+            *last = name;
+        }
+    }
+}
+
 /// glob(7) on one name: `*`, `?`, `[a-z]`, `[!a]` (or `[^a]`) and ASCII POSIX classes. A name
 /// starting with `.` is matched only by a pattern that starts with `.`. With `escapes`, `\` makes
 /// the next character literal.
 pub(crate) fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
+    // The inventory and checked writer need a definitive match even when
+    // interactive discovery has no time left. Never translate a timeout into
+    // "not included" on those paths.
+    glob_match_checked(pattern, name, escapes, || false).expect("uncancellable glob")
+}
+
+fn glob_match_checked(
+    pattern: &str,
+    name: &str,
+    escapes: bool,
+    mut stopped: impl FnMut() -> bool,
+) -> Option<bool> {
+    if stopped() {
+        return None;
+    }
     if name.starts_with('.') && !pattern.starts_with('.') {
-        return false;
+        return Some(false);
     }
     let pat: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();
@@ -510,6 +564,9 @@ pub(crate) fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
     // The last `*`, and how much of the name it has swallowed.
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
+        if stopped() {
+            return None;
+        }
         // How many pattern chars match `name[n]`.
         let step = match pat.get(p) {
             Some('*') => {
@@ -536,10 +593,10 @@ pub(crate) fn glob_match(pattern: &str, name: &str, escapes: bool) -> bool {
                 n = sn + 1;
                 star = Some((sp, sn + 1));
             }
-            (None, None) => return false,
+            (None, None) => return Some(false),
         }
     }
-    pat[p..].iter().all(|&c| c == '*')
+    Some(pat[p..].iter().all(|&c| c == '*'))
 }
 
 /// Whether `c` is in the bracket expression at the start of `pat`, and how long it is. None
@@ -621,23 +678,15 @@ fn known_hosts_into(
     if Instant::now() >= deadline || hosts.len() >= MAX_HOSTS {
         return;
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES || Instant::now() >= deadline {
-        return;
-    }
     let remaining = MAX_TOTAL_BYTES.saturating_sub(*bytes);
     if remaining == 0 {
         return;
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let stopped = || Instant::now() >= deadline;
+    let Some(file) = open_host_file(&NativeCompletionFs, path, stopped) else {
         return;
     };
-    if Instant::now() >= deadline {
-        return;
-    }
-    let (text, read) = read_config_text(file, remaining.min(MAX_CONFIG_BYTES));
+    let (text, read) = read_config_text(file, remaining.min(MAX_CONFIG_BYTES), stopped);
     *bytes = bytes.saturating_add(read);
     let Some(text) = text else {
         return;
@@ -934,14 +983,44 @@ HostName not-a-host
     }
 
     #[test]
+    fn cancelled_reads_account_for_bytes_and_never_parse_a_partial_host_list() {
+        let mut bytes = std::io::Cursor::new(vec![b'a'; 16384]);
+        let mut checks = 0;
+        let (text, read) = read_config_text(&mut bytes, MAX_CONFIG_BYTES, || {
+            checks += 1;
+            checks > 1
+        });
+        assert!(text.is_none());
+        assert_eq!(read, 8192);
+        assert_eq!(bytes.position(), read);
+    }
+
+    #[test]
+    fn replacing_a_checked_path_cannot_supply_a_different_file_kind() {
+        let home = Home::new();
+        let path = home.write(".ssh/known_hosts", "dev ssh-ed25519 AAAA\n");
+        let mut checks = 0;
+        let result = open_host_file(&NativeCompletionFs, &path, || {
+            checks += 1;
+            if checks == 2 {
+                std::fs::rename(&path, path.with_extension("old")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            false
+        });
+        assert!(checks >= 2);
+        assert!(result.is_none());
+    }
+
+    #[test]
     fn config_reads_count_real_bytes_and_reject_overflow() {
         let mut bytes = std::io::Cursor::new(vec![b'#'; MAX_CONFIG_BYTES as usize + 1]);
-        let (text, read) = read_config_text(&mut bytes, MAX_CONFIG_BYTES);
+        let (text, read) = read_config_text(&mut bytes, MAX_CONFIG_BYTES, || false);
         assert!(text.is_none());
         assert_eq!(read, MAX_CONFIG_BYTES + 1);
         assert_eq!(bytes.position(), MAX_CONFIG_BYTES + 1);
 
-        let (text, read) = read_config_text(std::io::Cursor::new(b"Host dev\n"), 64);
+        let (text, read) = read_config_text(std::io::Cursor::new(b"Host dev\n"), 64, || false);
         assert_eq!(text.as_deref(), Some("Host dev\n"));
         assert_eq!(read, 9);
     }
@@ -1019,6 +1098,32 @@ HostName not-a-host
         home.write(".ssh/conf.d/\u{b}dev.conf", "Host dev\n");
         home.write(".ssh/config", "Include conf.d/[[:space:]]*.conf\n");
         assert_eq!(home.hosts(), ["dev"]);
+    }
+
+    #[test]
+    fn interactive_globs_can_stop_without_affecting_config_checks() {
+        let mut checks = 0;
+        let result = glob_match_checked("*[a-z]z", "aaaaaz", true, || {
+            checks += 1;
+            checks == 4
+        });
+        assert_eq!(result, None);
+        assert!(glob_match("*[a-z]z", "aaaaaz", true));
+    }
+
+    #[test]
+    fn glob_retention_is_bounded_and_keeps_the_first_names_in_lexical_order() {
+        for cap in [0, 1, MAX_GLOB_PATHS] {
+            let mut names = BinaryHeap::new();
+            for n in (0..MAX_GLOB_ENTRIES).rev() {
+                keep_name(&mut names, format!("{n:04}"), cap);
+                assert!(names.len() <= cap);
+            }
+            assert_eq!(
+                names.into_sorted_vec(),
+                (0..cap).map(|n| format!("{n:04}")).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
