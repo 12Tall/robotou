@@ -1044,7 +1044,7 @@ fn ssh_chrome_covers_all_dynamic_labels_reasons_and_errors() {
         assert!(keys.contains(&field.name()));
     }
     assert!(keys.contains(&FieldBlockReason::MultipleArguments.message()));
-    for reason in [WriteBlock::IncludedFile, WriteBlock::PatternsOrMultipleNames, WriteBlock::MatchBlock, WriteBlock::GlobalOptions, WriteBlock::ContainsInclude, WriteBlock::DuplicateAlias, WriteBlock::UnsupportedSyntax, WriteBlock::WrongOwner, WriteBlock::UnsafeMode, WriteBlock::NonRegular, WriteBlock::MultipleHardLinks, WriteBlock::ReadOnlyFile, WriteBlock::PosixAcl, WriteBlock::UnsafeParent] {
+    for reason in [WriteBlock::IncludedFile, WriteBlock::PatternsOrMultipleNames, WriteBlock::MatchBlock, WriteBlock::GlobalOptions, WriteBlock::ContainsInclude, WriteBlock::DuplicateAlias, WriteBlock::UnsupportedSyntax, WriteBlock::WrongOwner, WriteBlock::UnsafeMode, WriteBlock::NonRegular, WriteBlock::MultipleHardLinks, WriteBlock::ReadOnlyFile, WriteBlock::PosixAcl, WriteBlock::SpecialMode, WriteBlock::UnsafeSshDirectory, WriteBlock::UnsafeParent] {
         assert!(keys.contains(&reason.message()));
     }
     let errors = [
@@ -1089,6 +1089,14 @@ fn ssh_chrome_covers_all_dynamic_labels_reasons_and_errors() {
             profiles: "work".into(),
         },
         ConfigError::ProfileGuard,
+        ConfigError::CannotCheckSecurityMetadata,
+        ConfigError::CreatedDirectoryChanged { path: ".ssh".into() },
+        ConfigError::Indeterminate { path: "config".into(), cleanup: Default::default() },
+        ConfigError::StagingCleanup {
+            path: "staged".into(),
+            cleanup: Default::default(),
+            original: Box::new(ConfigError::CannotPreserveMetadata),
+        },
         ConfigError::Unsupported,
     ];
     for error in errors {

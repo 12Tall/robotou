@@ -2075,7 +2075,7 @@ impl App {
                     t!("These files have unsaved changes; opening another workspace loses them.")
                 },
                 items: unsaved,
-                yes: t!("Leave without saving"),
+                yes: t!("Discard and leave"),
                 command: "workspace.pick".into(),
                 args: Vec::new(),
             };

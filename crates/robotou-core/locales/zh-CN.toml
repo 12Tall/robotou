@@ -2849,7 +2849,7 @@
 "It has unsaved changes; closing the tab loses them." = "它有未保存的更改；关闭标签页会丢失这些更改。"
 "It runs as you, not sandboxed." = "它以你的身份运行，不在沙箱中。"
 "Leave this workspace?" = "离开这个工作区？"
-"Leave without saving" = "不保存就离开"
+"Discard and leave" = "不保存就离开"
 "may ask for: {permissions}" = "可请求：{permissions}"
 "press the chosen button" = "按下选中的按钮"
 "Quit anyway" = "仍然退出"

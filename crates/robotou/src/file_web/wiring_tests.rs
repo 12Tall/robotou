@@ -844,3 +844,6 @@ fn http_get(authority: &str, target: &str) -> String {
     stream.read_to_string(&mut response).unwrap();
     response
 }
+
+#[path = "browser_fixture.rs"]
+mod browser_fixture;

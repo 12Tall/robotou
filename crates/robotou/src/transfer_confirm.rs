@@ -800,6 +800,7 @@ mod tests {
                     for (action, then) in [
                         ("Delete session", Then::Run),
                         ("Delete permanently", Then::Run),
+                        ("Discard and leave", Then::Run),
                         ("Close terminals", Then::Quit),
                     ] {
                         let mut state = ConfirmState::new(robotou_core::Confirm {

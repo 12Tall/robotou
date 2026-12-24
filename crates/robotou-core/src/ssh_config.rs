@@ -1,7 +1,7 @@
 //! Lossless, bounded inspection and preparation of edits to an OpenSSH user config.
 //!
-//! This module never executes SSH and never writes a file. [`prepare_change`] returns bytes tied
-//! to the exact [`Snapshot`] from which they were prepared; publication belongs to a later layer.
+//! This module never executes SSH. [`prepare_change`] binds edits to the original
+//! [`Snapshot`]. Only [`save_checked`] can publish the prepared configuration.
 
 mod edit;
 mod inventory;
@@ -212,6 +212,7 @@ pub enum ConfigError {
 #[derive(Default)]
 pub struct CleanupReport {
     detail: Option<std::io::Error>,
+    retained_directory: Option<PathBuf>,
 }
 
 impl CleanupReport {
@@ -224,7 +225,14 @@ impl CleanupReport {
     pub(crate) fn leftover(detail: std::io::Error) -> Self {
         Self {
             detail: Some(detail),
+            retained_directory: None,
         }
+    }
+
+    /// A newly created directory could not be verified as ours and empty.
+    /// Never retry removal based solely on this path.
+    pub fn retained_directory(&self) -> Option<&std::path::Path> {
+        self.retained_directory.as_deref()
     }
 
     fn error_kind(&self) -> Option<std::io::ErrorKind> {
@@ -238,10 +246,18 @@ impl std::fmt::Display for CleanupReport {
             write!(
                 formatter,
                 " Staging cleanup also failed and a temporary entry may remain: {detail}"
-            )
-        } else {
-            Ok(())
+            )?;
         }
+        if let Some(path) = self.retained_directory() {
+            write!(
+                formatter,
+                " {}",
+                ConfigError::CreatedDirectoryChanged {
+                    path: path.to_owned()
+                }
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -250,6 +266,7 @@ impl std::fmt::Debug for CleanupReport {
         formatter
             .debug_struct("CleanupReport")
             .field("error_kind", &self.error_kind())
+            .field("directory_retained", &self.retained_directory.is_some())
             .finish()
     }
 }

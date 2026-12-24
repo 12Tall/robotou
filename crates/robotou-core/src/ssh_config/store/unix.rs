@@ -60,6 +60,9 @@ pub(crate) struct TestHooks {
     pub cleanup_lookup_failure: bool,
     pub cleanup_unlink_failure: bool,
     pub stage_identity_failure: bool,
+    pub stage_privacy_failure: bool,
+    pub home_fsync_failure: bool,
+    pub after_stage_unlink: Option<Box<dyn Fn()>>,
     pub before_stage_cleanup: Option<PathHook>,
     pub dependency_lookup_failure: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub created_handle_failure: Option<Box<dyn Fn()>>,
@@ -337,6 +340,12 @@ where
                 #[cfg(test)]
                 if let Some(hooks) = hooks {
                     hooks.home_fsync_count.set(hooks.home_fsync_count.get() + 1);
+                    if hooks.home_fsync_failure {
+                        return Ok(SaveOutcome::CommittedWithWarning(combine_warnings(
+                            io::Error::other("injected home fsync failure"),
+                            cleanup_warning.take(),
+                        )));
+                    }
                 }
                 if let Err(error) = home.sync_all() {
                     return Ok(SaveOutcome::CommittedWithWarning(combine_warnings(
@@ -556,18 +565,25 @@ fn finish_created_directory_error(
     home: &File,
     pinned: Option<&File>,
     expected: Option<UnixFileIdentity>,
-    original: ConfigError,
+    mut original: ConfigError,
     path: &Path,
 ) -> ConfigError {
     let cleaned = pinned
         .zip(expected)
         .is_some_and(|(handle, identity)| cleanup_created_directory(home, handle, identity));
-    if cleaned || matches!(original, ConfigError::Indeterminate { .. }) {
-        original
-    } else {
-        ConfigError::CreatedDirectoryChanged {
-            path: path.to_path_buf(),
+    if cleaned {
+        return original;
+    }
+    match &mut original {
+        ConfigError::Indeterminate { cleanup, .. }
+        | ConfigError::StagingCleanup { cleanup, .. } => {
+            // Retain both the publication outcome and any earlier staging error.
+            cleanup.retained_directory = Some(path.to_owned());
+            original
         }
+        _ => ConfigError::CreatedDirectoryChanged {
+            path: path.to_path_buf(),
+        },
     }
 }
 
@@ -937,24 +953,14 @@ fn create_stage(
             // name-only deletion.
             let owned = (c_name, unsafe { File::from_raw_fd(fd) });
             #[cfg(test)]
-            if hooks.is_some_and(|hooks| hooks.stage_identity_failure) {
-                let path = snapshot
-                    .path
-                    .parent()
-                    .unwrap()
-                    .join(owned.0.to_string_lossy().as_ref());
-                return Err(ConfigError::StagingCleanup {
-                    path,
-                    cleanup: CleanupReport::leftover(io::Error::other(
-                        "staging identity could not be established; entry left in place",
-                    )),
-                    original: Box::new(save_error(
-                        snapshot,
-                        io::Error::other("injected staging identity failure"),
-                    )),
-                });
-            }
-            let identity = match file_identity(&owned.1) {
+            let identity = if hooks.is_some_and(|hooks| hooks.stage_identity_failure) {
+                Err(io::Error::other("injected staging identity failure"))
+            } else {
+                file_identity(&owned.1)
+            };
+            #[cfg(not(test))]
+            let identity = file_identity(&owned.1);
+            let identity = match identity {
                 Ok(identity) => identity,
                 Err(source) => {
                     let path = snapshot
@@ -977,7 +983,15 @@ fn create_stage(
                 identity,
                 cleanup_attempted: false,
             };
-            if let Err(error) = make_stage_private(&stage.file) {
+            #[cfg(test)]
+            let privacy = if hooks.is_some_and(|hooks| hooks.stage_privacy_failure) {
+                Err(ConfigError::CannotPreserveMetadata)
+            } else {
+                make_stage_private(&stage.file)
+            };
+            #[cfg(not(test))]
+            let privacy = make_stage_private(&stage.file);
+            if let Err(error) = privacy {
                 let cleanup = stage.finalize_name(dir, snapshot, hooks).report();
                 return Err(match cleanup {
                     Some(cleanup) => ConfigError::StagingCleanup {
@@ -1115,7 +1129,10 @@ fn rename_noreplace(parent: RawFd, source: &CStr) -> io::Result<RenameNoReplace>
     if result == 0 {
         return Ok(RenameNoReplace::Published);
     }
-    let error = io::Error::last_os_error();
+    classify_rename_failure(io::Error::last_os_error())
+}
+
+fn classify_rename_failure(error: io::Error) -> io::Result<RenameNoReplace> {
     if matches!(error.raw_os_error(), Some(code) if code == libc::ENOSYS || code == libc::EINVAL || code == libc::EOPNOTSUPP)
     {
         Ok(RenameNoReplace::CapabilityUnavailable)
@@ -1263,6 +1280,12 @@ fn cleanup_staging_name(
             };
             #[cfg(not(test))]
             let result = unlinkat(parent, name, 0);
+            #[cfg(test)]
+            if result.is_ok() {
+                if let Some(callback) = hooks.and_then(|h| h.after_stage_unlink.as_ref()) {
+                    callback();
+                }
+            }
             record_operation(hooks, "stage_cleanup");
             match result {
                 Ok(()) => StageCleanup::Clean,
@@ -1415,7 +1438,7 @@ mod tests {
             assert_eq!(hooks.home_fsync_count.get(), 1);
             return;
         }
-        for mask in ["0277", "0477"] {
+        for mask in ["000", "0277", "0477"] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -2214,6 +2237,56 @@ mod tests {
     }
 
     #[test]
+    fn directory_cleanup_preserves_staging_failure_and_original_error() {
+        let home = TempDir::new().unwrap();
+        let hooks = TestHooks {
+            short_write: true,
+            cleanup_unlink_failure: true,
+            ..TestHooks::default()
+        };
+        let error = save_with_hooks(add(home.path()), || Ok(()), Some(&hooks)).unwrap_err();
+        let ConfigError::StagingCleanup {
+            ref cleanup,
+            ref original,
+            ..
+        } = error
+        else {
+            panic!("lost the staging failure");
+        };
+        assert!(cleanup.error_kind().is_some());
+        assert!(cleanup
+            .retained_directory()
+            .is_some_and(|p| p == home.path().join(".ssh")));
+        assert!(error.to_string().contains(&original.to_string()));
+        assert!(!format!("{error:?}").contains(home.path().to_str().unwrap()));
+        assert_eq!(temps(home.path()).len(), 1);
+        assert!(!home.path().join(".ssh/config").exists());
+    }
+
+    #[test]
+    fn uncertain_publication_reports_each_retained_resource_independently() {
+        for leftover in [false, true] {
+            let home = TempDir::new().unwrap();
+            let hooks = TestHooks {
+                publication_failure: Some(PublicationFailure::Indeterminate),
+                cleanup_unlink_failure: leftover,
+                ..TestHooks::default()
+            };
+            let error = save_with_hooks(add(home.path()), || Ok(()), Some(&hooks)).unwrap_err();
+            let ConfigError::Indeterminate { ref cleanup, .. } = error else {
+                panic!("lost the indeterminate publication outcome");
+            };
+            assert_eq!(cleanup.error_kind().is_some(), leftover);
+            assert!(cleanup
+                .retained_directory()
+                .is_some_and(|p| p == home.path().join(".ssh")));
+            assert!(error.to_string().contains("left in place"));
+            assert_eq!(temps(home.path()).len(), usize::from(leftover));
+            assert!(home.path().join(".ssh/config").is_file());
+        }
+    }
+
+    #[test]
     fn staging_identity_and_cleanup_failures_report_leftovers() {
         let home = TempDir::new().unwrap();
         write_config(home.path(), b"Host dev\n    User old\n", 0o600);
@@ -2336,12 +2409,201 @@ mod tests {
 
     #[test]
     fn special_permission_bits_are_read_only() {
+        for mode in [0o4600, 0o2600, 0o1600] {
+            let home = TempDir::new().unwrap();
+            let original = b"Host dev\n    User old\n";
+            write_config(home.path(), original, 0o600);
+            let path = home.path().join(".ssh/config");
+            let ino = std::fs::metadata(&path).unwrap().ino();
+            let target = path.clone();
+            let hooks = TestHooks {
+                before_compare: Some(Box::new(move || {
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                        .unwrap()
+                })),
+                ..TestHooks::default()
+            };
+            assert!(save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)).is_err());
+            assert_eq!(
+                inventory(home.path()).main.eligibility,
+                crate::ssh_config::Eligibility::ReadOnly(WriteBlock::SpecialMode)
+            );
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(temps(home.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn late_hard_link_preserves_both_names() {
         let home = TempDir::new().unwrap();
-        write_config(home.path(), b"Host dev\n    User old\n", 0o4600);
+        let original = b"Host dev\n    User old\n";
+        write_config(home.path(), original, 0o600);
+        let path = home.path().join(".ssh/config");
+        let link = home.path().join("copy");
+        let old = std::fs::metadata(&path).unwrap().ino();
+        let (target, extra) = (path.clone(), link.clone());
+        let hooks = TestHooks {
+            before_compare: Some(Box::new(move || {
+                std::fs::hard_link(&target, &extra).unwrap()
+            })),
+            ..Default::default()
+        };
+        assert!(save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)).is_err());
+        for p in [path, link] {
+            assert_eq!(std::fs::metadata(&p).unwrap().ino(), old);
+            assert_eq!(std::fs::read(&p).unwrap(), original);
+        }
+        assert!(temps(home.path()).is_empty());
+    }
+
+    #[test]
+    fn include_presence_changes_are_caught_before_and_after_staging() {
+        for wildcard in [false, true] {
+            for initially_present in [false, true] {
+                for timing in 0..3 {
+                    let home = TempDir::new().unwrap();
+                    let spec = if wildcard {
+                        "parts/*/extra.conf"
+                    } else {
+                        "parts/a/extra.conf"
+                    };
+                    let original = format!("Include {spec}\nHost dev\n    User old\n");
+                    write_config(home.path(), original.as_bytes(), 0o600);
+                    let path = home.path().join(".ssh/config");
+                    let old = std::fs::metadata(&path).unwrap().ino();
+                    let dep = home.path().join(".ssh/parts/a/extra.conf");
+                    std::fs::create_dir_all(dep.parent().unwrap()).unwrap();
+                    if initially_present {
+                        std::fs::write(&dep, b"# dependency\n").unwrap();
+                    }
+                    let prepared = update(home.path());
+                    let expected = prepared.bytes.clone();
+                    let change = move || {
+                        if initially_present {
+                            std::fs::remove_file(&dep).unwrap()
+                        } else {
+                            std::fs::write(&dep, b"# appeared\n").unwrap()
+                        }
+                    };
+                    let mut hooks = TestHooks::default();
+                    match timing {
+                        1 => change(),
+                        2 => hooks.before_compare = Some(Box::new(change)),
+                        _ => (),
+                    }
+                    let result = save_with_hooks(prepared, || Ok(()), Some(&hooks));
+                    if timing == 0 {
+                        assert_eq!(result.unwrap(), SaveOutcome::Committed);
+                        assert_eq!(std::fs::read(&path).unwrap(), expected);
+                    } else {
+                        assert!(matches!(result, Err(ConfigError::SnapshotMismatch)));
+                        assert_eq!(std::fs::metadata(&path).unwrap().ino(), old);
+                        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+                    }
+                    assert!(temps(home.path()).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_clobber_fallback_only_for_missing_kernel_capabilities() {
+        for code in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
+            assert!(matches!(
+                classify_rename_failure(io::Error::from_raw_os_error(code)),
+                Ok(RenameNoReplace::CapabilityUnavailable)
+            ));
+        }
+        for code in [libc::EEXIST, libc::EACCES, libc::EIO, libc::ESTALE] {
+            assert_eq!(
+                classify_rename_failure(io::Error::from_raw_os_error(code))
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(code)
+            );
+        }
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(".ssh/config");
+        let competitor = path.clone();
+        let hooks = TestHooks {
+            force_link_fallback: true,
+            before_publish: Some(Box::new(move || {
+                std::fs::write(&competitor, b"competitor").unwrap()
+            })),
+            ..Default::default()
+        };
+        assert!(save_with_hooks(add(home.path()), || Ok(()), Some(&hooks)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"competitor");
+        assert!(temps(home.path()).is_empty());
+    }
+
+    #[test]
+    fn cleanup_never_retries_an_unlinked_name_after_uncertain_publication() {
+        let home = TempDir::new().unwrap();
+        let name = Arc::new(Mutex::new(std::path::PathBuf::new()));
+        let (before, after) = (name.clone(), name.clone());
+        let hooks = TestHooks {
+            publication_failure: Some(PublicationFailure::Unchanged),
+            before_stage_cleanup: Some(Box::new(move |path| {
+                *before.lock().unwrap() = path.to_owned()
+            })),
+            after_stage_unlink: Some(Box::new(move || {
+                std::fs::write(&*after.lock().unwrap(), b"new occupant").unwrap()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            save_with_hooks(add(home.path()), || Ok(()), Some(&hooks)),
+            Err(ConfigError::Indeterminate { .. })
+        ));
         assert_eq!(
-            inventory(home.path()).main.eligibility,
-            crate::ssh_config::Eligibility::ReadOnly(WriteBlock::SpecialMode)
+            std::fs::read(&*name.lock().unwrap()).unwrap(),
+            b"new occupant"
         );
+    }
+
+    #[test]
+    fn privacy_and_durability_failures_preserve_cleanup_details() {
+        let report = CleanupReport::leftover(io::Error::other("private marker"));
+        assert!(!format!("{report:?}").contains("private marker"));
+        for privacy in [true, false] {
+            let home = TempDir::new().unwrap();
+            let hooks = TestHooks {
+                stage_privacy_failure: privacy,
+                short_write: !privacy,
+                cleanup_lookup_failure: true,
+                ..Default::default()
+            };
+            let result = save_with_hooks(add(home.path()), || Ok(()), Some(&hooks));
+            assert!(matches!(result, Err(ConfigError::StagingCleanup { .. })));
+            assert_eq!(temps(home.path()).len(), 1);
+            assert!(!home.path().join(".ssh/config").exists());
+        }
+        for home_failure in [true, false] {
+            let home = TempDir::new().unwrap();
+            let prepared = add(home.path());
+            let expected = prepared.bytes.clone();
+            let hooks = TestHooks {
+                force_link_fallback: true,
+                cleanup_unlink_failure: true,
+                home_fsync_failure: home_failure,
+                directory_fsync_failure: !home_failure,
+                ..Default::default()
+            };
+            let Ok(SaveOutcome::CommittedWithWarning(warning)) =
+                save_with_hooks(prepared, || Ok(()), Some(&hooks))
+            else {
+                panic!("lost publication status")
+            };
+            assert!(warning.to_string().contains("fsync"));
+            assert!(warning.to_string().contains("cleanup"));
+            assert_eq!(
+                std::fs::read(home.path().join(".ssh/config")).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

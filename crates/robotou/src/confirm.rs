@@ -12,7 +12,6 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use robotou_core::i18n::tr;
 use robotou_core::{Confirm, CONFIRMED};
-use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::modes::Mode;
@@ -100,17 +99,7 @@ pub(crate) fn decision_layout<T: Copy>(
     if labels.is_empty() || inner.is_empty() {
         return (Vec::new(), 0);
     }
-    let longest = labels
-        .iter()
-        .map(|(_, label)| label.width())
-        .max()
-        .unwrap_or(0);
-    let width = if labels.len() == 1 {
-        longest + 2
-    } else {
-        longest.max(usize::from(BUTTON_WIDTH))
-    }
-    .min(usize::from(inner.width)) as u16;
+    let width = BUTTON_WIDTH.min(inner.width);
     let horizontal = labels.len() == 1 || 3 * width + 2 <= inner.width;
     // Keep the middle row free for two-action dialogs unless that would
     // leave fewer than two rows of context in a short pane.
@@ -762,6 +751,32 @@ mod tests {
         assert_eq!(wrapped_rows("a\nb", 10), 2);
         assert_eq!(wrapped_rows("", 10), 1);
         assert_eq!(wrapped_rows("abcdefghij", 4), 3);
+    }
+
+    #[test]
+    fn translated_labels_cannot_move_a_decision_or_change_the_number_of_rows() {
+        use unicode_width::UnicodeWidthStr;
+        for width in [20, 55, 56, 57, 60] {
+            let inner = Rect::new(2, 1, width, 10);
+            let slots = |text: &str| {
+                let (buttons, rows) =
+                    decision_layout(inner, &[(0, "Cancel".into()), (1, text.into())]);
+                (
+                    buttons
+                        .into_iter()
+                        .map(|(_, _, rect)| rect)
+                        .collect::<Vec<_>>(),
+                    rows,
+                )
+            };
+            assert_eq!(slots("Save"), slots("Leave without saving"));
+            assert_eq!(slots("Save"), slots("不保存就离开"));
+        }
+        for lang in robotou_core::i18n::Lang::ALL {
+            robotou_core::i18n::with_lang(lang, || {
+                assert!(tr("Discard and leave").width() <= usize::from(BUTTON_WIDTH));
+            });
+        }
     }
 
     #[test]

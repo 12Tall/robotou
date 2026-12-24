@@ -115,6 +115,9 @@ Dismissed and expired notifications also stop blinking. Switch sessions to check
 Launch Robotou again with the same profile or use **Show Robotou** from the tray to return.
 Unsaved buffers, terminals and tasks stay in the process when hidden.
 **Quit** in the tray lists all open sessions and unsaved files before closing every session and terminal.
+When leaving a workspace with unsaved edits, **Cancel** keeps the workspace open.
+Choose **Discard and leave** only if you intend to lose those edits. The buttons
+keep their positions when the labels change.
 Press Esc to cancel. A pending transfer or file operation can block shutdown.
 Closing a single session continues with another project if one is open.
 A plain launch restores the saved tabs and focuses the previous active session.

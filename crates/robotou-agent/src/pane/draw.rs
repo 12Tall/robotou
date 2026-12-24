@@ -671,7 +671,7 @@ fn bubble(
     if let Some((buttons, chat_id, index)) = copy {
         let label = format!("[{}]", t!("Copy"));
         let len = cells::width(&label);
-        if n >= len + 1 {
+        if n > len {
             n -= len;
             action = label;
             buttons.push((

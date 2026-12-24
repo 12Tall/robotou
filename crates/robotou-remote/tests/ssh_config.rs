@@ -393,3 +393,61 @@ fn quoted_hash_and_space_values_match_openssh() {
     assert_eq!(effective.hostname, "quoted.invalid");
     assert_eq!(effective.identity_files, [key.display().to_string()]);
 }
+
+#[cfg(unix)]
+#[test]
+fn fixture_isolation_checks_each_quoted_argument_and_symlink_target() {
+    let home = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let owned = home.path().join("owned.conf");
+    let target = outside.path().join("unrelated.conf");
+    let link = home.path().join("outside.conf");
+    std::fs::write(&owned, b"").unwrap();
+    std::fs::write(&target, b"# other fixture").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for row in [
+        format!("Include \"{}\" \"relative.conf\"\n", owned.display()),
+        format!("Include \"{}\"\n", link.display()),
+    ] {
+        assert!(std::panic::catch_unwind(|| {
+            assert_fixture_includes_are_contained(home.path(), row.as_bytes());
+        })
+        .is_err());
+    }
+}
+
+#[test]
+#[ignore = "runs the installed OpenSSH client against a generated config"]
+fn add_restores_leading_defaults_for_an_existing_destination() {
+    let home = TempDir::new().unwrap();
+    write_fixture(
+        home.path(),
+        b"User first\nPort 2200\nHost old\n    HostName old.invalid\n    User later\n    Port 22\n",
+    );
+    let mut draft = EntryDraft::new("added");
+    draft.host_name = Some("added.invalid".into());
+    draft.user = Some("second".into());
+    draft.port = Some("2222".into());
+    apply(home.path(), Mutation::Add(draft));
+    let old = ssh_g(home.path(), "old");
+    assert_eq!(old.hostname, "old.invalid");
+    assert_eq!(old.user, "first");
+    assert_eq!(old.port, "2200");
+    let added = ssh_g(home.path(), "added");
+    assert_eq!(added.user, "second");
+    assert_eq!(added.port, "2222");
+}
+
+#[test]
+#[ignore = "runs the installed OpenSSH client against a generated config"]
+fn identity_file_escaping_roundtrips_through_openssh() {
+    for name in [r#"key"quote"#, r"key\backslash", r"C:\Test Folder\id_test"] {
+        let home = TempDir::new().unwrap();
+        write_fixture(home.path(), b"");
+        let mut draft = EntryDraft::new("dev");
+        draft.host_name = Some("quoted.invalid".into());
+        draft.identity_file = Some(name.into());
+        apply(home.path(), Mutation::Add(draft));
+        assert_eq!(ssh_g(home.path(), "dev").identity_files, [name]);
+    }
+}

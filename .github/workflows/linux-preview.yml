@@ -79,15 +79,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: desktop-release
-      - name: Build native Linux desktop
+      - name: Check Linux desktop dependencies before compiling
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11 libmpv2 ffmpeg python3-pil python3-xlib python3-dbus python3-gi
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11 \
+            libxkbcommon-x11-0 libmpv2 ffmpeg python3-pil python3-xlib python3-dbus python3-gi
+          /usr/bin/python3 -B - <<'PY'
+          import ctypes
+          import dbus
+          from gi.repository import GLib
+          from PIL import ImageGrab
+          from Xlib.ext import xtest
+          for library in ("libxkbcommon-x11.so.0", "libmpv.so.2"):
+              ctypes.CDLL(library)
+          PY
+      - name: Build native Linux desktop
+        run: |
           cargo build --release --locked -p robotou --bin robotou
-      - name: Package and test the extracted desktop
+      - name: Package Linux desktop
+        id: package
         run: |
           sh ci/package-linux.sh "$TARGET" target/release/robotou dist
+          cp install.sh dist/
+          (cd dist && sha256sum install.sh "robotou-$TARGET.tar.gz" > SHA256SUMS)
+      - name: Test the extracted desktop
+        run: |
           tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           bin="$RUNNER_TEMP/robotou-$TARGET/robotou"
           test "$("$bin" --version)" = "robotou ${GITHUB_REF_NAME#v}"
@@ -96,9 +113,9 @@ jobs:
           dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py "$bin"
           timeout 45 /usr/bin/python3 -B crates/robotou/tests/media_blocks.py "$bin"
           timeout 90 dbus-run-session -- xvfb-run -a /usr/bin/python3 -B crates/robotou/tests/desktop_media.py "$bin"
-          cp install.sh dist/
-          (cd dist && sha256sum install.sh "robotou-$TARGET.tar.gz" > SHA256SUMS)
       - uses: actions/upload-artifact@v4
+        # Keep the exact package for diagnosis. A failing test still blocks publication.
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: robotou-${{ env.TARGET }}
           path: |

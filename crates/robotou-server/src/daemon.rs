@@ -3954,6 +3954,55 @@ mod tests {
     }
 
     #[test]
+    fn partial_credit_renews_the_wait_for_the_same_chunk() {
+        let window = Window::default();
+        assert_eq!(
+            window.take(crate::proto::WINDOW as usize, Some(Duration::ZERO)),
+            Taken::Yes
+        );
+        let pending = PendingOutput::new(CHUNK);
+        let clock = TestClock::new();
+        let grants = AtomicU64::new(0);
+        let polls = std::cell::Cell::new(0);
+        let now = || {
+            let poll = polls.get();
+            polls.set(poll + 1);
+            // The initial timestamp and first attempt see an empty window.
+            // Each subsequent retry receives half a chunk before the deadline.
+            if poll >= 2 {
+                clock.advance(Duration::from_millis(3));
+                if poll <= 3 {
+                    grants.fetch_add(1, Ordering::Relaxed);
+                    window.give((CHUNK / 2) as u32);
+                }
+            }
+            clock.now()
+        };
+        let mut sent = 0;
+        let result = forward_bytes_with(
+            &pending,
+            true,
+            &window,
+            &vec![0; CHUNK],
+            DeliveryTiming {
+                stuck_window: Duration::from_millis(4),
+                now: &now,
+                credit_grants: Some(&grants),
+                before_pending_clear: &|| {},
+            },
+            |data| {
+                assert_eq!(grants.load(Ordering::Relaxed), 2);
+                assert_eq!(data.len(), CHUNK);
+                sent += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(sent, 1);
+        assert_eq!(pending.bytes(), 0);
+    }
+
+    #[test]
     fn idle_delivery_expires_while_credit_keeps_arriving_over_budget() {
         let pending = PendingOutput::new(0);
         let bytes = vec![b'x'; PENDING_LIMIT + 1];
@@ -4019,7 +4068,13 @@ mod tests {
         let bytes_for_crossing = bytes.clone();
         let crossing_thread = std::thread::spawn(move || {
             cross.recv().unwrap();
-            crossing.send(()).unwrap();
+            // Prove the new producer actually contends with the drain before
+            // clearing the old deadline. Merely waking the producer is racy.
+            let blocked = matches!(
+                pending_for_crossing.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            crossing.send(blocked).unwrap();
             pending_for_crossing.add(bytes_for_crossing.len(), clock_for_crossing.now());
         });
         let now = || clock.now();
@@ -4034,7 +4089,9 @@ mod tests {
                 credit_grants: None,
                 before_pending_clear: &|| {
                     start_crossing.send(()).unwrap();
-                    crossing_started.recv().unwrap();
+                    assert!(crossing_started
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap());
                 },
             },
             |_| Ok(()),

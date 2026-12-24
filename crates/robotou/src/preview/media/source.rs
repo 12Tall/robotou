@@ -66,7 +66,7 @@ pub(super) fn network(input: &str) -> Result<Track, String> {
         _copy: None,
     })
 }
-fn local(path: &Path, copy: Option<NamedTempFile>) -> Result<Track, String> {
+fn local(path: &Path) -> Result<Track, String> {
     if !path.is_absolute() || !path.is_file() {
         return Err(unreadable());
     }
@@ -74,8 +74,14 @@ fn local(path: &Path, copy: Option<NamedTempFile>) -> Result<Track, String> {
         source: path.to_str().ok_or_else(unreadable)?.to_owned(),
         network: false,
         blocks: None,
-        _copy: copy,
+        _copy: None,
     })
+}
+
+fn temporary(copy: NamedTempFile) -> Result<Track, String> {
+    let mut track = local(copy.path())?;
+    track._copy = Some(copy);
+    Ok(track)
 }
 
 fn relative(base: &Path, name: &str) -> Result<PathBuf, String> {
@@ -99,7 +105,7 @@ pub(super) fn entry(base: &Path, name: &str) -> Result<Loaded, String> {
     if matches!(format(&path), None | Some("playlist")) {
         return Err(invalid());
     }
-    local(&path, None).map(Loaded::Track)
+    local(&path).map(Loaded::Track)
 }
 
 pub(super) fn load(
@@ -148,7 +154,7 @@ pub(super) fn load(
                     };
                     left = left.checked_sub(n).ok_or_else(invalid)?;
                 }
-                local(&file.path().to_owned(), Some(file)).map(Loaded::Track)
+                temporary(file).map(Loaded::Track)
             }
         };
     }
@@ -168,9 +174,9 @@ pub(super) fn load(
             .tempfile()
             .map_err(|_| unreadable())?;
         copy.write_all(&data).map_err(|_| unreadable())?;
-        local(&copy.path().to_owned(), Some(copy))?
+        temporary(copy)?
     } else {
-        local(path, None)?
+        local(path)?
     };
     Ok(Loaded::Track(track))
 }
@@ -236,5 +242,19 @@ impl Remote {
             })),
             Some(self),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn temporary_media_lives_exactly_as_long_as_the_track() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let track = super::temporary(file).unwrap();
+        assert_eq!(std::path::Path::new(&track.source), path);
+        assert!(path.is_file());
+        drop(track);
+        assert!(!path.exists());
     }
 }
