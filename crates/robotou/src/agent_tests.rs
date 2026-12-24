@@ -418,8 +418,12 @@ fn the_agent_menu_uses_shared_tab_shortcuts() {
     assert!(entries.contains(&("", "settings.agent")));
     assert!(entries.contains(&("", "agent.log")));
     assert!(entries.contains(&("", "agent.history")));
+    assert!(entries.contains(&("", "agent.auto")));
     for (key, command) in entries {
-        if !matches!(command, "settings.agent" | "agent.log" | "agent.history") {
+        if !matches!(
+            command,
+            "settings.agent" | "agent.log" | "agent.history" | "agent.auto"
+        ) {
             assert!(
                 matches!(key, "Alt+T" | "Alt+W" | "b" | "y"),
                 "unexpected agent menu key {key}"
@@ -1635,4 +1639,42 @@ mod file_history {
         assert!(screen(&mut app).contains("skipped"));
         assert_eq!(fake.requests().len(), 2);
     }
+}
+
+#[test]
+fn auto_shell_requires_consent_and_manual_restores_review() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    let (_server, link) = crate::agent_remote::server_for_tests();
+    app.local_link = Some(link);
+    app.execute("agent.auto", vec![]).unwrap();
+    app.answer_confirm(false);
+    fake.push(tool_reply(vec![(
+        "a",
+        "run_command",
+        json!({"command":"echo first"}),
+    )]));
+    fake.push(tool_reply(vec![(
+        "b",
+        "run_command",
+        json!({"command":"echo second"}),
+    )]));
+    fake.push(Reply::text(&["done"]));
+    app.execute("agent.ask", vec!["run".into()]).unwrap();
+    wait_for_text(&mut app, "[Run once]");
+    app.execute("agent.auto", vec![]).unwrap();
+    app.answer_confirm(true);
+    wait_idle(&mut app);
+    assert!(result_text(&fake, 1)[0].1.contains("first"));
+    assert!(result_text(&fake, 2)[0].1.contains("second"));
+    app.execute("agent.manual", vec![]).unwrap();
+    fake.push(tool_reply(vec![(
+        "c",
+        "run_command",
+        json!({"command":"echo manual"}),
+    )]));
+    app.execute("agent.ask", vec!["run".into()]).unwrap();
+    wait_for_text(&mut app, "[Run once]");
+    assert_eq!(fake.requests().len(), 4);
 }

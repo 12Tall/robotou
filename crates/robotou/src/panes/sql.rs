@@ -2155,6 +2155,14 @@ impl SqlPane {
     /// tree (or whose column is), else the one selected in the `sql tables` list, else the
     /// one the data view shows.
     fn chosen_table(&self) -> Option<(usize, String)> {
+        if self.results_focus && !self.tree.focus {
+            if self.result_kind == ResultKind::Tables {
+                return self.selected_text(0).map(|t| (self.active, t));
+            }
+            if let Some(view) = &self.data {
+                return Some((self.active, view.table.clone()));
+            }
+        }
         if self.tree.open {
             let nodes = self.tree.nodes(&self.conns, &self.saved);
             if let Some(tree::Node::Table(c, t) | tree::Node::Column(c, t, _)) =
@@ -2735,13 +2743,50 @@ impl Pane for SqlPane {
     }
     fn context_menu(&self) -> Vec<MenuItem> {
         let mut items = Vec::new();
-        if !self.panel && self.results_focus && self.result.is_some() {
+        let item = |key: &str, label: &str, command: &str| MenuItem {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+        };
+        if self.panel {
+            use tree::Node;
+            let nodes = self.tree.nodes(&self.conns, &self.saved);
+            let selected = nodes.get(self.tree.selected);
+            match selected {
+                Some(Node::Table(..) | Node::Column(..)) => {
+                    items.push(item("m", "Show table data", "sql.panel_open"))
+                }
+                Some(Node::Saved(_) | Node::Conn(_) | Node::Note(..)) => {
+                    items.push(item("o", "Open connection", "sql.panel_open"))
+                }
+                _ => {}
+            }
+            if matches!(
+                selected,
+                Some(Node::Table(..) | Node::Column(..) | Node::Conn(_))
+            ) {
+                items.push(item("r", "Refresh tables", "sql.panel_refresh"));
+            }
+            items.push(item("n", "New connection", "sql.open_console --new"));
+            return items;
+        }
+        if self.busy() {
+            return vec![item("s", "Stop the running statement", "sql.cancel")];
+        }
+        let conn = &self.conns[self.active];
+        if !conn.connected && self.result.is_none() {
+            return vec![
+                item("c", "connect", "sql.prompt_connect"),
+                item("n", "New connection", "sql.open_console --new"),
+            ];
+        }
+        if self.results_focus && self.result.is_some() {
             items.push(MenuItem {
                 key: "v".into(),
                 label: "copy cell value".into(),
                 command: "sql.copy_cell".into(),
             });
-            if self.result_kind == ResultKind::Data && self.edits.is_some() {
+            if self.result_kind == ResultKind::Data && self.check_editable().is_ok() {
                 for (key, label, command) in [
                     ("e", "edit cell", "sql.edit_cell"),
                     ("l", "set cell to NULL", "sql.null"),
@@ -2754,7 +2799,26 @@ impl Pane for SqlPane {
                 }
             }
         }
-        items.extend(self.menu());
+        let draft = !self.draft().trim().is_empty();
+        let edits = self.edits.as_ref().is_some_and(|e| !e.is_empty());
+        items.extend(
+            self.menu()
+                .into_iter()
+                .filter(|i| match i.command.as_str() {
+                    "sql.execute" | "sql.run_all" => draft,
+                    "sql.commit" | "sql.rollback" => conn.tx_open,
+                    "sql.prompt_copy" | "sql.prompt_export" => self.result.is_some(),
+                    "sql.save" => edits,
+                    "sql.disconnect" => !edits && !conn.tx_open,
+                    _ => true,
+                }),
+        );
+        if conn.mode == OpenMode::ReadOnly && !conn.locked && !conn.uri_read_only {
+            items.push(item("w", "Enable writes…", "sql.writable"));
+        } else if conn.mode == OpenMode::ReadWrite && !conn.tx_open && !edits {
+            items.push(item("t", "Begin transaction", "sql.begin"));
+            items.push(item("w", "Read only", "sql.readonly"));
+        }
         items
     }
     fn tooltip(&self, column: u16, row: u16) -> Option<Vec<String>> {
@@ -2880,6 +2944,14 @@ impl Pane for SqlPane {
         if id == "sql.agent_query" {
             self.agent_query(args.first().map_or("", String::as_str), ctx);
             return true;
+        }
+        if self.panel && matches!(id, "sql.panel_open" | "sql.panel_refresh" | "sql.show_rows") {
+            let code = if id == "sql.panel_refresh" {
+                KeyCode::F(5)
+            } else {
+                KeyCode::Enter
+            };
+            return self.tree_key(KeyEvent::new(code, KeyModifiers::NONE), ctx);
         }
         if id == "sql.show_rows" {
             match self.chosen_table() {
@@ -3334,6 +3406,7 @@ impl Pane for SqlPane {
         if self.tree.area.contains((ev.column, ev.row).into()) {
             let row = usize::from(ev.row - self.tree.area.y);
             match ev.kind {
+                MouseEventKind::Down(MouseButton::Right) => self.tree_select_for_menu(row),
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.results_focus = false;
                     self.tree_click(row, ctx);

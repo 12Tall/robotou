@@ -276,6 +276,7 @@ impl Local {
                 first = false;
                 let request = match rule.effect {
                     Effect::Move => target.map(|to| Request::Move {
+                        ensure_category: false,
                         batch: None,
                         folder: "INBOX".into(),
                         uid_validity: epoch,

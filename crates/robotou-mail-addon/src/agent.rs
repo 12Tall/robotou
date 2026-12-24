@@ -1632,6 +1632,7 @@ impl MailBackend for WorkerMailBackend {
                 let reply = Self::request(
                     entry,
                     Request::Move {
+                        ensure_category: false,
                         junk: spam.map(robotou_mail::junk::Classification::new),
                         batch: None,
                         folder: from_folder.clone(),

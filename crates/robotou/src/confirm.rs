@@ -173,6 +173,7 @@ pub enum Then {
     },
     /// Choose a source for unsaved files without submitting the chat.
     AgentFiles(Box<crate::agent::DraftBatch>),
+    AutoShell(u64, [u8; 32]),
     /// Open another workspace.
     Switch(Switch),
     InstallServer(Box<crate::remote_server::InstallJob>),
@@ -618,6 +619,7 @@ impl App {
             return;
         }
         match state.then {
+            Then::AutoShell(id, scope) => self.enable_auto_shell(id, scope),
             Then::ExitDesk(plan) => self.desk.confirmed_exit = Some(plan),
             Then::SaveRemoteLayout {
                 generation,

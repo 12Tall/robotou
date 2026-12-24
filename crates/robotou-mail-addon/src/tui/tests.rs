@@ -6395,3 +6395,62 @@ fn sender_contact_uses_only_the_current_reader_single_from_address() {
     r.message.from.push(sender);
     assert!(pane.sender_address().is_none());
 }
+
+#[test]
+fn confirm_category_creates_folder_and_moves_only_displayed_message() {
+    use robotou_mail::testing::{stateful_imap_server, MockImapState};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = MockImapState::default();
+    for name in ["First", "Second"] {
+        state.folder_mut("INBOX").unwrap().push(
+            &[],
+            format!("From: reader@example.test\r\nSubject: {name}\r\n\r\nmessage {name}")
+                .into_bytes(),
+        );
+    }
+    let imap = stateful_imap_server(state);
+    let mut p = opened_with_account(dir.path(), imap.server());
+    wait(&mut p, "inbox", |p| text(p).contains("Second"));
+    press(&mut p, KeyCode::Enter);
+    wait(
+        &mut p,
+        "reader",
+        |p| matches!(&p.state,State::Open(o) if matches!(o.view,View::Read(_))),
+    );
+    let click = |p: &mut MailPane, label: &str| {
+        let view = draw_reading(p, Rect::new(5, 3, 72, 25)).0;
+        let (y, line) = view
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(label))
+            .unwrap_or_else(|| panic!("{label}: {view}"));
+        let mut ev = robotou_core::list::click_at(y as u16);
+        ev.column = robotou_core::cells::width(&line[..line.find(label).unwrap()]) as u16;
+        p.handle_mouse(ev, &mut Ctx::new());
+    };
+    click(&mut p, "▾");
+    click(&mut p, "Work");
+    click(&mut p, "▾");
+    click(&mut p, "Confirm and move");
+    wait(&mut p, "category move", |_| {
+        imap.state()
+            .lock()
+            .unwrap()
+            .folder("Work")
+            .is_some_and(|f| f.messages.len() == 1)
+    });
+    assert_eq!(
+        imap.state()
+            .lock()
+            .unwrap()
+            .folder("INBOX")
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    let log = imap.log();
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|s| s.contains("CREATE ")).count(), 1);
+    assert_eq!(log.iter().filter(|s| s.contains("UID MOVE ")).count(), 1);
+}

@@ -131,6 +131,7 @@ mod tests {
             ("Quarantine", "INBOX")
         };
         assert!(w.send(Request::Move {
+            ensure_category: false,
             folder: folder.into(),
             uid_validity: epoch,
             to: to.into(),

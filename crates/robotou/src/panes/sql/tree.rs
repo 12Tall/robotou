@@ -478,7 +478,7 @@ impl SqlPane {
                     .map(|p| p.to_string_lossy().into_owned())
             };
             match *node {
-                Node::Table(c, t) => {
+                Node::Table(c, t) | Node::Column(c, t, _) => {
                     if let Some(path) = path(c) {
                         let table = self.conns[c].schema.tables[t].name.clone();
                         ctx.run("sql.open_console", vec![path, table]);
@@ -495,7 +495,6 @@ impl SqlPane {
                     ctx.run("sql.open_console", vec!["--new".into()]);
                     return Ok(());
                 }
-                Node::Column(..) => return Ok(()),
                 Node::Saved(_) => {}
             }
         }
@@ -523,6 +522,15 @@ impl SqlPane {
             Node::Note(c, _) => self.use_command(&(c + 1).to_string()),
             Node::Saved(i) => self.open_saved(i),
             Node::Add => self.new_connection(),
+        }
+    }
+
+    pub(super) fn tree_select_for_menu(&mut self, row: usize) {
+        let index = self.tree.sticky.source(self.tree.top, row);
+        self.tree.focus = true;
+        self.results_focus = false;
+        if index < self.tree.nodes(&self.conns, &self.saved).len() {
+            self.tree.selected = index;
         }
     }
 

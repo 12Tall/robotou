@@ -159,6 +159,26 @@ pub struct Panel {
     pub automation: Automation,
 }
 impl Panel {
+    /// Explicit, single-message filing. Never pick a move rule matched only by a sender or subject.
+    pub fn filing_folder(&self) -> Option<&str> {
+        let category = self.category()?;
+        let target = self
+            .rules
+            .iter()
+            .find(|e| {
+                e.verdict == Verdict::Match
+                    && e.rule.effect == Effect::Move
+                    && e.rule
+                        .conditions()
+                        .any(|(f, v)| f == MatchField::Category && fold(v) == fold(category))
+            })
+            .map_or(category, |e| e.rule.destination.as_str());
+        (!target.eq_ignore_ascii_case("INBOX")
+            && !target
+                .split('/')
+                .any(|part| matches!(part, "" | "." | "..")))
+        .then_some(target)
+    }
     pub fn category(&self) -> Option<&str> {
         self.label
             .as_deref()

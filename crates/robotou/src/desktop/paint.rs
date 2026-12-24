@@ -402,9 +402,7 @@ impl Painter {
         let area = grid.area;
         let plain = matches!(app.mode, Mode::Normal);
         let workspace = app.inline_image.is_none();
-        let modal = app
-            .modal
-            .map(|_| ui::modal_area(area, app.hint_row()).outer);
+        let modal = app.modal.map(|_| ui::window_area(area, app).outer);
         let mut decor = HashMap::new();
         let mut nodes = HashMap::new();
         let mut images = vec![];

@@ -355,7 +355,12 @@ impl App {
                     .find(|item| item.id.as_str() == launcher)?;
                 return Some(vec![tr(contribution.title).to_string()]);
             }
-            Hit::AddonActions => tr("Actions").to_string(),
+            Hit::AddonAction(cmd) => {
+                let menu = self.addon_menu()?;
+                let item = menu.items.iter().find(|m| m.command.as_str() == cmd)?;
+                self.with_shortcut(tr(&item.label).to_owned(), cmd)
+            }
+            Hit::AddonScroll(_) => tr("Actions").to_string(),
             Hit::Backdrop => tr("Click closes the box").to_string(),
             Hit::MainMenu | Hit::Menu(_) => return None,
         };

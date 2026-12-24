@@ -1,4 +1,4 @@
-"""Interactive, local screen capture. Only explicit Copy writes pixels/text to stdout."""
+"""Interactive, local screen capture. Only explicit copy or OTP import writes pixels/text to stdout."""
 import queue
 import struct
 import sys
@@ -95,6 +95,7 @@ class Overlay:
         self.bar = tk.Frame(root, bg=BG)
         self.long_button = button(self.bar, tr("Scroll  L", "长截图  L"), self.scroll)
         button(self.bar, tr("OCR  O", "提取文字  O"), self.ocr)
+        button(self.bar, "OTP", lambda: self.copy(b"Q"))
         button(self.bar, tr("Save  Ctrl+S", "保存  Ctrl+S"), self.save)
         button(self.bar, tr("Cancel", "取消"), root.destroy)
         button(self.bar, tr("Copy  ↵", "复制  ↵"), self.copy, True)
@@ -173,13 +174,13 @@ class Overlay:
     def ready(self):
         return self.mode in ("select", "review") and self.image is not None
 
-    def copy(self):
+    def copy(self, target=b"I"):
         if not self.ready():
             return
         if self.image.width*self.image.height > LIMIT:
             messagebox.showerror("Robotou", tr("Too large to copy. Save as PNG.", "图片过大，请保存为 PNG。"))
             return
-        sys.stdout.buffer.write(b"I" + struct.pack(">II", *self.image.size))
+        sys.stdout.buffer.write(target + struct.pack(">II", *self.image.size))
         sys.stdout.buffer.write(self.image.convert("RGBA").tobytes())
         self.root.destroy()
 
@@ -348,6 +349,17 @@ class Overlay:
 def main():
     root = tk.Tk()
     root.withdraw()
+    if sys.argv[2:3] == ["file"]:
+        path = filedialog.askopenfilename(parent=root, filetypes=[("Images", "*.png *.jpg *.jpeg *.webp *.bmp")])
+        if path:
+            with Image.open(path, formats=["PNG", "JPEG", "WEBP", "BMP"]) as source:
+                if source.width * source.height > LIMIT:
+                    sys.stdout.buffer.write(b"Esize")
+                else:
+                    pixels = source.convert("RGBA").tobytes()
+                    sys.stdout.buffer.write(b"Q" + struct.pack(">II", *source.size) + pixels)
+        root.destroy()
+        return
     closed = threading.Event()
     def watch():
         os.read(0, 1)

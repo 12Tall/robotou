@@ -121,6 +121,14 @@ impl Clipboard {
     }
 
     #[cfg(feature = "image-clipboard")]
+    pub fn image_rgba(&mut self) -> Option<(usize, usize, Vec<u8>)> {
+        self.with(|inner| {
+            let image = inner.system()?.get_image().ok()?;
+            Some((image.width, image.height, image.bytes.into_owned()))
+        })
+    }
+
+    #[cfg(feature = "image-clipboard")]
     pub fn set_image(&mut self, width: usize, height: usize, rgba: &[u8]) -> bool {
         self.with(|inner| {
             let Some(system) = inner.system() else {

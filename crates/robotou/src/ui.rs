@@ -81,10 +81,74 @@ pub fn modal_area(screen: Rect, hint_row: bool) -> ModalArea {
     ModalArea { outer, inner }
 }
 
+pub(crate) fn window_area(screen: Rect, app: &App) -> ModalArea {
+    let mut area = modal_area(screen, app.hint_row());
+    if matches!(
+        app.modal,
+        Some(crate::app::Launcher::Addon(_) | crate::app::Launcher::Db)
+    ) && area.outer.bottom() < regions(screen, app.hint_row()).body.bottom()
+    {
+        area.outer.height += 1;
+        area.inner.height += 1;
+    }
+    area
+}
+pub(crate) fn modal_content(app: &App) -> Rect {
+    let mut r = window_area(app.screen, app).inner;
+    if matches!(
+        app.modal,
+        Some(crate::app::Launcher::Addon(_) | crate::app::Launcher::Db)
+    ) && r.height >= 3
+        && r.width >= 6
+    {
+        r.y += 1;
+        r.height -= 1;
+    }
+    r
+}
+
+fn addon_strip(frame: &mut Frame, app: &mut App, hits: &mut HitMap, r: Rect) {
+    let Some(menu) = app.addon_menu() else { return };
+    let style = Style::default().bg(Color::DarkGray).fg(Color::White);
+    let arrow = style.fg(Color::Cyan);
+    let mut x = r.x;
+    let first = app.addon_offset.min(menu.items.len().saturating_sub(1));
+    app.addon_offset = first;
+    let mut draw = |x: u16, width: u16, label: &str, hit: Hit, style: Style| {
+        let area = Rect::new(x, r.y, width, 1);
+        frame.render_widget(Paragraph::new(label).style(style), area);
+        hits.push(area, hit);
+    };
+    if first > 0 {
+        draw(x, 1, "‹", Hit::AddonScroll(false), arrow);
+        x += 1;
+    }
+    for (i, item) in menu.items.iter().enumerate().skip(first) {
+        let label = tr(&item.label);
+        let room = r
+            .right()
+            .saturating_sub(x + u16::from(i + 1 < menu.items.len()));
+        if room < 3 || (i > first && label.width() + 2 > room as usize) {
+            draw(r.right() - 1, 1, "›", Hit::AddonScroll(true), arrow);
+            break;
+        }
+        let text = format!(" {} ", robotou_core::cells::cut(label, room as usize - 2));
+        let width = text.width() as u16;
+        draw(
+            x,
+            width,
+            &text,
+            Hit::AddonAction(item.command.as_str().into()),
+            style,
+        );
+        x += width + 1;
+    }
+}
+
 /// The panes of the open box on screen: each pane's place and the part inside its header. A box
 /// of one pane fills the box, without a header.
 pub fn box_panes(app: &App) -> Vec<(PaneId, Rect, Rect)> {
-    let inner = modal_area(app.screen, app.hint_row()).inner;
+    let inner = modal_content(app);
     let rects = app.box_rects();
     if let [(id, _)] = rects.as_slice() {
         return vec![(*id, inner, inner)];
@@ -110,7 +174,7 @@ fn render_modal(
     }
     let screen = frame.area();
     let body = regions(screen, app.hint_row()).body;
-    let ModalArea { outer, inner } = modal_area(screen, app.hint_row());
+    let ModalArea { outer, inner } = window_area(screen, app);
     hits.push(body, Hit::Backdrop);
     frame.render_widget(Clear, outer);
     let mut title = format!(
@@ -120,27 +184,17 @@ fn render_modal(
         tr("Esc closes")
     );
     if matches!(launcher, crate::app::Launcher::Addon(_))
-        && title.width() + tr("Actions").width() + 7 > outer.width as usize
+        && title.width() + 2 > outer.width as usize
     {
         title = format!(" {} {} ", launcher.symbol(), tr(launcher.word()));
     }
     frame.render_widget(robotou_core::theme::window_block().title(title), outer);
     hits.push(outer, Hit::Pane(focused));
-    if matches!(launcher, crate::app::Launcher::Addon(_)) && outer.width >= 8 {
-        let label = format!(" {} ▾ ", tr("Actions"));
-        let text = if label.width() + tr(launcher.word()).width() + 8 <= outer.width as usize {
-            label.as_str()
-        } else {
-            " ⋯ "
-        };
-        let width = text.width() as u16;
-        let button = Rect::new(outer.right() - width - 1, outer.y, width, 1);
-        frame.render_widget(
-            Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
-            button,
-        );
-        hits.push(button, Hit::AddonActions);
+    let content = modal_content(app);
+    if content.y > inner.y {
+        addon_strip(frame, app, hits, inner);
     }
+    let inner = content;
     let panes = box_panes(app);
     let alone = panes.len() == 1;
     let mut caret = None;

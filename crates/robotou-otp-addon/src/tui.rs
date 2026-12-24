@@ -13,6 +13,7 @@ mod desktop;
 mod export;
 mod qr;
 use qr::Scan;
+pub use qr::Screenshot;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -430,6 +431,7 @@ fn path_exists(path: &Path) -> bool {
 
 /// The OTP tab.
 pub struct OtpPane {
+    pending_image: Option<(Instant, Screenshot)>,
     card: desktop::Card,
     path: Option<PathBuf>,
     cost: Cost,
@@ -498,6 +500,7 @@ impl OtpPane {
             last_key: Instant::now(),
             keyring: Keyring::new(),
             seen: 0,
+            pending_image: None,
             sibling: None,
             discover_sibling: false,
             availability: VaultAvailability::default(),
@@ -661,6 +664,7 @@ impl OtpPane {
     }
 
     fn lock_here(&mut self) {
+        self.pending_image = None;
         if matches!(self.state, State::Open(_) | State::Unlocking(..)) {
             self.state = self.start();
             self.say(t!("locked"));
@@ -2302,7 +2306,7 @@ impl OtpPane {
                     let visible = Self::visible(open);
                     if open.vault.entries.is_empty() {
                         body.push(Line::styled(
-                            tr("No codes yet. Press n to add a URI or choose Scan or Import from Actions."),
+                            tr("No codes yet. Press n to add a URI or choose Scan or Import from the toolbar."),
                             dim,
                         ));
                     } else if visible.is_empty() {
@@ -3399,6 +3403,7 @@ impl Pane for OtpPane {
         }
         dirty |= self.follow_keyring();
         dirty |= self.poll_scan();
+        dirty |= self.poll_screenshot();
         if let Some(open) = self.open_mut() {
             if let Some(Prompt::ImportPath(input, suggestions)) = &mut open.prompt {
                 dirty |= suggestions.poll(&input.text);
@@ -3613,6 +3618,7 @@ impl Pane for OtpPane {
     }
 
     fn request_leave(&mut self, _ctx: &mut Ctx) -> bool {
+        self.pending_image = None;
         let Some(open) = self.open_mut() else {
             return true;
         };

@@ -10,6 +10,16 @@ pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 60;
 /// The longest a command may be given.
 pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
 
+/// Shared by the advertised tool list, pending calls and the app dispatch gate.
+pub fn uses_workspace(name: &str, workspace_commands: bool) -> bool {
+    match name {
+        "run_command" | "job_output" => workspace_commands,
+        "read_file" | "edit_file" | "write_file" | "search_text" | "list_dir"
+        | "open_in_editor" | "get_diagnostics" | "git_status" | "git_diff" | "sql_query" => true,
+        _ => false,
+    }
+}
+
 /// Commands and personal actions cannot inherit a chat-wide approval.
 pub(crate) fn single_use(name: &str) -> bool {
     name == "run_command" || personal_review(name)

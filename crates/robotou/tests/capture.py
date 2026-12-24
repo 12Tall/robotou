@@ -36,6 +36,29 @@ class CaptureTests(unittest.TestCase):
         with patch("shutil.which", return_value="tool"), patch("subprocess.run", capture):
             self.assertEqual(tools["grab"]().size, (72, 64))
 
+    def test_otp_capture_and_saved_image_use_private_channel(self):
+        import io
+        import struct
+        import tempfile
+        root = tools["tk"].Tk()
+        root.withdraw()
+        page = document().crop((0, 0, 200, 160))
+        expected = b"Q" + struct.pack(">II", 200, 160) + page.convert("RGBA").tobytes()
+        overlay = tools["Overlay"](root, page)
+        overlay.image = page
+        overlay.mode = "review"
+        with patch("sys.stdout") as output:
+            output.buffer = io.BytesIO()
+            overlay.copy(b"Q")
+            self.assertEqual(output.buffer.getvalue(), expected)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "screenshot sample.png"
+            page.save(path)
+            with patch.object(tools["filedialog"], "askopenfilename", return_value=str(path)), patch.object(sys, "argv", ["capture","en","file"]), patch("sys.stdout") as output:
+                output.buffer = io.BytesIO()
+                tools["main"]()
+                self.assertEqual(output.buffer.getvalue(), expected)
+
     def test_scroll(self):
         page = document()
         previous = page.crop((0, 0, 520, 500))

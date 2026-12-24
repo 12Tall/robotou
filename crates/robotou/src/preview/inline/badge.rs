@@ -105,7 +105,7 @@ pub(super) fn paint(app: &App, screen: Rect) -> Option<Paint> {
         slot.replace(Some((id, data.clone())));
         Some(data)
     })?;
-    let outer = ui::modal_area(screen, app.hint_row()).outer;
+    let outer = ui::window_area(screen, app).outer;
     Some(Paint {
         data,
         placement: Placement {

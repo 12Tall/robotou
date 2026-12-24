@@ -43,7 +43,6 @@ enum Mode {
     Search(Draft),
     Delete,
     Edit(Box<Form>),
-    Card(qrcode::QrCode),
 }
 #[derive(Clone, Copy)]
 enum Hit {
@@ -61,6 +60,7 @@ struct Book {
     filter: String,
     selected: usize,
     photo: Option<Photo>,
+    qr: Option<qrcode::QrCode>,
     mode: Mode,
     note: String,
     hits: Vec<(Rect, Hit)>,
@@ -116,6 +116,9 @@ impl Book {
     fn choose(&mut self, i: usize) {
         self.selected = i.min(self.visible.len().saturating_sub(1));
         self.offset = 0;
+        self.qr = self
+            .current()
+            .and_then(|p| qrcode::QrCode::new(p.vcard().as_bytes()).ok());
         self.photo = self
             .current()
             .and_then(|p| store::avatar(self.db.as_ref()?, p.id()).ok().flatten())
@@ -227,22 +230,10 @@ impl Book {
                         &self.people,
                     )))
                 }
-                K::Char('q') if id != 0 => {
-                    let card = self.current().unwrap().vcard();
-                    self.mode = Mode::Card(
-                        qrcode::QrCode::new(card.as_bytes())
-                            .context(tr("Contact details too long for QR"))?,
-                    );
-                }
                 K::F(5) => self.refresh(id)?,
                 K::Delete if id != 0 && !ctrl => self.mode = Mode::Delete,
                 _ => return Ok(Handled::No),
             },
-            Mode::Card(_) => {
-                if matches!(code, K::Esc | K::Char('q')) {
-                    self.mode = Mode::Browse
-                }
-            }
             Mode::Search(d) => match code {
                 K::Esc => self.mode = Mode::Browse,
                 K::Enter => {
@@ -333,7 +324,6 @@ impl Pane for Book {
             ],
             Mode::Delete => &[("y", "Delete"), ("Esc", "cancel")],
             Mode::Search(_) => &[("Enter", "Find"), ("Esc", "cancel")],
-            Mode::Card(_) => &[("Esc", "Back")],
         };
         items
             .iter()
@@ -348,12 +338,8 @@ impl Pane for Book {
                         .current()
                         .is_some_and(|p| !p.fields[2].trim().is_empty()) =>
             {
-                &[
-                    ("Write email to contact", "contacts.email"),
-                    ("Contact QR", "contacts.qr"),
-                ]
+                &[("Write email to contact", "contacts.email")]
             }
-            Mode::Browse if self.current().is_some() => &[("Contact QR", "contacts.qr")],
             Mode::Edit(_) => &[
                 ("Add field", "contacts.field"),
                 ("Add relationship", "contacts.relationship"),
@@ -412,7 +398,6 @@ impl Pane for Book {
             return true;
         }
         let action = match (&self.mode, id) {
-            (Mode::Browse, "contacts.qr") => Some(K::Char('q').into()),
             (Mode::Edit(_), "contacts.field") => Some(K::F(3).into()),
             (Mode::Edit(_), "contacts.relationship") => Some(K::F(4).into()),
             (Mode::Edit(_), "contacts.remove") => Some(KeyEvent::new(K::Delete, M::CONTROL)),
@@ -434,10 +419,7 @@ impl Pane for Book {
         true
     }
     fn handle_key(&mut self, k: KeyEvent, _: &mut Ctx) -> Handled {
-        if matches!(k.code, K::F(3 | 4))
-            || (k.code == K::Delete && k.modifiers == M::CONTROL)
-            || (matches!(self.mode, Mode::Browse | Mode::Card(_)) && k.code == K::Char('q'))
-        {
+        if matches!(k.code, K::F(3 | 4)) || (k.code == K::Delete && k.modifiers == M::CONTROL) {
             return Handled::No;
         }
         self.press(k)

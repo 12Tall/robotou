@@ -377,7 +377,8 @@ impl App {
             Some(Hit::AddonLauncher { addon, launcher }) => {
                 self.toggle_addon_launcher(&addon, &launcher);
             }
-            Some(Hit::AddonActions) => self.open_addon_actions((ev.column, ev.row + 1)),
+            Some(Hit::AddonAction(command)) => self.invoke_addon_action(&command),
+            Some(Hit::AddonScroll(next)) => self.scroll_addon(next),
             Some(Hit::Backdrop) => self.close_modal(),
             Some(Hit::MainMenu) => self.open_main_menu((ev.column, ev.row + 1)),
             Some(Hit::Menu(index)) => self.open_menu(index),
@@ -565,7 +566,7 @@ impl App {
     /// there), then opens the pane's right-click menu at the pointer.
     fn mouse_right(&mut self, ev: MouseEvent) {
         let (id, tab) = match self.hitmap.hit(ev.column, ev.row) {
-            Some(Hit::AddonActions) => {
+            Some(Hit::AddonAction(_) | Hit::AddonScroll(_)) => {
                 self.open_addon_actions((ev.column, ev.row + 1));
                 return;
             }
@@ -602,7 +603,24 @@ impl App {
     }
 
     /// The wheel goes to the pane under the pointer, focused or not, when it is inside a border.
+    fn scroll_addon(&mut self, next: bool) {
+        self.addon_offset = if next {
+            self.addon_offset.saturating_add(1)
+        } else {
+            self.addon_offset.saturating_sub(1)
+        };
+    }
     fn mouse_scroll(&mut self, ev: MouseEvent) {
+        if matches!(
+            self.hitmap.hit(ev.column, ev.row),
+            Some(Hit::AddonAction(_) | Hit::AddonScroll(_))
+        ) {
+            self.scroll_addon(matches!(
+                ev.kind,
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+            ));
+            return;
+        }
         let Some(Hit::Pane(id)) = self.hitmap.hit(ev.column, ev.row).cloned() else {
             return;
         };

@@ -361,6 +361,25 @@ fn draw_model_row(
         };
         spans.insert(0, Span::styled(format!("{label} · "), accent()));
     }
+    if pane.host.is_some() {
+        let label = if chat.remote_access {
+            t!("SSH active")
+        } else {
+            t!("SSH off")
+        };
+        spans.insert(0, Span::styled(format!("{label} · "), accent()));
+    }
+    if chat.auto_shell.is_some() {
+        spans.insert(
+            0,
+            Span::styled(
+                format!("{} · ", t!("Auto shell")),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+    }
     if let Some(note) = note.as_ref().filter(|_| !move_note) {
         spans.push(Span::styled(note.as_str(), red));
     }

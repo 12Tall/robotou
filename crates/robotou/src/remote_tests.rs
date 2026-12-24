@@ -7598,6 +7598,9 @@ fn a_marked_file_the_editor_refuses_leaves_the_last_opened_one_in_front() {
 
 /// Runs one agent tool call and ticks until its answer arrives.
 fn agent_call(app: &mut App, tool: &str, input: serde_json::Value) -> (bool, String) {
+    if app.remote.workspace.is_some() {
+        app.execute("agent.remote_on", vec![]).unwrap();
+    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let id = app.ws.alloc_pane_id();
     app.panes.insert(id, Box::new(Recorder(seen.clone())));
@@ -7655,6 +7658,7 @@ fn an_agents_calls_about_one_file_not_here_yet_run_in_order() {
 
 /// Makes several calls at once, as the agent does.
 fn agent_calls_run_in_order(host: &DirFiles, app: &mut App) {
+    app.execute("agent.remote_on", vec![]).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let id = app.ws.alloc_pane_id();
     app.panes.insert(id, Box::new(Recorder(seen.clone())));
@@ -7906,6 +7910,7 @@ mod ssh_review {
     fn ask(app: &mut App, fake: &Fake, calls: Vec<(&str, &str, Value)>) {
         fake.push(tool_reply(calls));
         fake.push(Reply::text(&["finished"]));
+        app.execute("agent.remote_on", vec![]).unwrap();
         app.execute("agent.ask", vec!["change".into()]).unwrap();
     }
 
@@ -7926,6 +7931,51 @@ mod ssh_review {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn revoking_access_during_ssh_review_stops_the_approved_edit_even_after_reenable() {
+        let (host, mut app, fake) = setup("revoke-ssh-edit");
+        ask(&mut app, &fake, vec![edit()]);
+        wait_for_text(&mut app, "[Approve]");
+        host.fetch_started.store(false, Ordering::SeqCst);
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        press(&mut app, KeyCode::Enter);
+        wait_until(&mut app, "approval did not recheck host", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        app.execute("agent.remote_off", vec![]).unwrap();
+        app.execute("agent.remote_on", vec![]).unwrap();
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        wait_until(&mut app, "missing refusal", |_| fake.requests().len() == 2);
+        wait_idle(&mut app);
+        let results = result_text(&fake, 1);
+        assert!(
+            results[0].0 && results[0].1.contains("revoked"),
+            "{results:?}"
+        );
+        assert_eq!(host.stores.load(Ordering::SeqCst), 0);
+        assert!(!app.files_root().join("README.md").exists());
+        assert_eq!(host_text(&host, "README.md"), "remote readme\n");
+    }
+
+    #[test]
+    fn closing_chat_during_read_discards_ssh_bytes_before_caching() {
+        let (host, mut app, fake) = setup("revoke-ssh-read");
+        host.hold_fetches.store(true, Ordering::SeqCst);
+        ask(
+            &mut app,
+            &fake,
+            vec![("read", "read_file", json!({"path":"README.md"}))],
+        );
+        wait_until(&mut app, "no read", |_| {
+            host.fetch_started.load(Ordering::SeqCst)
+        });
+        app.execute("subtab.close", vec![]).unwrap();
+        host.hold_fetches.store(false, Ordering::SeqCst);
+        wait_until(&mut app, "read not released", |app| files_idle(app));
+        assert!(!app.files_root().join("README.md").exists());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
     #[test]
     fn file_review_rejects_a_different_ssh_link_even_at_the_same_generation() {
         let (host, mut app, fake) = setup("review-replace");

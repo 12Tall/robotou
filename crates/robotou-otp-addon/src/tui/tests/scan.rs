@@ -23,9 +23,7 @@ fn synthetic(text: &str) -> (usize, Vec<u8>) {
 
 fn review(p: &mut OtpPane, uri: &str) {
     let (w, pixels) = synthetic(uri);
-    let entries = qr::decode_pixels(w, w, 4, &pixels);
-    assert!(!entries.is_empty());
-    p.open_mut().unwrap().prompt = Some(Prompt::Scan(Scan::Review(entries)));
+    assert!(p.review_screenshot(Screenshot::decode(w, w, &pixels).unwrap()));
 }
 
 #[test]
@@ -193,4 +191,20 @@ fn changed_vault_refuses_the_scan_without_a_phantom_entry() {
     assert_eq!(std::fs::read(path).unwrap(), changed);
     assert_eq!(p.open_mut().unwrap().vault.entries.len(), 2);
     assert!(!text(&p).contains("Studio"));
+}
+
+#[test]
+fn screenshot_review_expires_and_never_replaces_an_open_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = unlocked(dir.path());
+    let (w, pixels) = synthetic(URI);
+    let shot = || Screenshot::decode(w, w, &pixels).unwrap();
+    assert!(Screenshot::decode(w, w, &pixels[..4]).is_none());
+    assert!(p.review_screenshot(shot()));
+    assert!(!p.review_screenshot(shot()));
+    p.lock_on_purpose();
+    assert!(p.review_screenshot(shot()));
+    p.pending_image.as_mut().unwrap().0 -= std::time::Duration::from_secs(61);
+    assert!(p.poll_screenshot());
+    assert!(p.pending_image.is_none());
 }

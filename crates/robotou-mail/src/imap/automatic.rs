@@ -99,3 +99,125 @@ impl Imap {
             .map_err(imap_mutation_err("MOVE"))
     }
 }
+
+// IMAP4rev1 mailbox names use modified UTF-7, including the special literal ampersand.
+fn mailbox_component(text: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    let mut out = String::new();
+    let mut bytes = Vec::new();
+    let flush = |out: &mut String, bytes: &mut Vec<u8>| {
+        if !bytes.is_empty() {
+            out.push('&');
+            out.push_str(&STANDARD_NO_PAD.encode(&*bytes).replace('/', ","));
+            out.push('-');
+            bytes.clear();
+        }
+    };
+    for c in text.chars() {
+        if c.is_ascii() {
+            flush(&mut out, &mut bytes);
+            out.push(c);
+            if c == '&' {
+                out.push('-')
+            }
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                bytes.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+    }
+    flush(&mut out, &mut bytes);
+    out
+}
+
+fn filing_target(folders: &[Folder], shown: &str) -> Result<(String, bool), MailError> {
+    let invalid = || MailError::Imap("unsafe or ambiguous category folder".into());
+    if shown.chars().any(char::is_control)
+        || shown.eq_ignore_ascii_case("INBOX")
+        || shown
+            .split('/')
+            .any(|v| v.trim().is_empty() || matches!(v, "." | ".."))
+    {
+        return Err(invalid());
+    }
+    let mut matches = folders.iter().filter(|f| f.shown == shown);
+    if let Some(f) = matches.next() {
+        if matches.next().is_some()
+            || !matches!(f.role, None | Some(Role::Archive))
+            || f.name.eq_ignore_ascii_case("INBOX")
+        {
+            return Err(invalid());
+        }
+        return Ok((f.name.clone(), false));
+    }
+    let sep = folders
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case("INBOX"))
+        .or_else(|| folders.first())
+        .and_then(|f| f.delimiter.as_deref())
+        .filter(|s| !s.is_empty());
+    if (shown.contains('/') && sep.is_none())
+        || sep.is_some_and(|d| d != "/" && shown.contains(d))
+        || !matches!(role_by_name(shown, shown), None | Some(Role::Archive))
+    {
+        return Err(invalid());
+    }
+    let wire = shown
+        .split('/')
+        .map(mailbox_component)
+        .collect::<Vec<_>>()
+        .join(sep.unwrap_or("/"));
+    Ok((wire, true))
+}
+
+impl Imap {
+    pub(crate) fn ensure_filing_target(&mut self, shown: &str) -> Result<String, MailError> {
+        let (name, missing) = filing_target(&self.folders()?, shown)?;
+        if missing {
+            self.create_folder(&name)?;
+            let (verified, still_missing) = filing_target(&self.folders()?, shown)?;
+            if still_missing || verified != name {
+                return Err(MailError::MailboxChanged);
+            }
+        }
+        Ok(name)
+    }
+}
+
+#[test]
+fn category_folder_resolves_server_names_and_encodes_missing_names() {
+    let folder = Folder {
+        name: "INBOX".into(),
+        shown: "INBOX".into(),
+        delimiter: Some(".".into()),
+        role: None,
+        special_use: false,
+    };
+    let list = &[folder];
+    assert_eq!(
+        filing_target(list, "项目/财务 & A").unwrap(),
+        (
+            format!(
+                "{}.{}",
+                mailbox_component("项目"),
+                mailbox_component("财务 & A")
+            ),
+            true
+        )
+    );
+    assert_eq!(utf7_decode(&mailbox_component("财务 & A")), "财务 & A");
+    for bad in ["INBOX", "Trash", "a//b", "a.b", "a\nb"] {
+        assert!(filing_target(list, bad).is_err())
+    }
+    let folder = Folder {
+        name: "Projects.Work".into(),
+        shown: "Projects/Work".into(),
+        delimiter: Some(".".into()),
+        role: None,
+        special_use: false,
+    };
+    assert_eq!(
+        filing_target(&[folder], "Projects/Work").unwrap(),
+        ("Projects.Work".into(), false)
+    );
+}

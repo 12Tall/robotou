@@ -4,7 +4,7 @@
 
 # robotou
 
-> **正式版** · [下载 v0.10.4 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.4)
+> **正式版** · [下载 v0.10.5 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.5)
 
 [English](README.md) | 简体中文
 

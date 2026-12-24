@@ -152,6 +152,15 @@ impl App {
                 self.answer_agent(tool.chat_id, tool.call_id, false, why);
                 continue;
             }
+            if self.denied_remote_tool(tool.chat_id, &tool.call_id, &tool.name) {
+                self.answer_agent(
+                    tool.chat_id,
+                    tool.call_id,
+                    false,
+                    robotou_core::t!("Remote access revoked. Request the task again."),
+                );
+                continue;
+            }
             self.run_remote_agent_tool(tool.chat_id, tool.call_id, &tool.name, &tool.input);
         }
     }
@@ -169,6 +178,14 @@ impl App {
         tool: CheckedTool,
         result: std::io::Result<()>,
     ) {
+        if self.denied_remote_tool(tool.chat_id, &tool.call_id, &tool.name) {
+            return self.answer_agent(
+                tool.chat_id,
+                tool.call_id,
+                false,
+                robotou_core::t!("Remote access revoked. Request the task again."),
+            );
+        }
         let refused = match result {
             // Offline, only copies made before are worked on.
             Err(error) if !crate::remote_files::connection_lost(error.kind()) => {

@@ -64,6 +64,8 @@ pub enum Request {
         trash: Option<String>,
     },
     Move {
+        /// Resolve a display name and create a missing folder for one confirmed category.
+        ensure_category: bool,
         junk: Option<crate::junk::Classification>,
         batch: Option<u64>,
         folder: String,
@@ -523,6 +525,31 @@ impl State {
                     } = done
                     {
                         mode.keywords = keywords;
+                    }
+                    Reply::Done(done)
+                }),
+            Request::Move {
+                ensure_category: true,
+                folder,
+                uid_validity,
+                uids,
+                to,
+                ..
+            } => self
+                .with_imap_mutation("move message", |i| {
+                    if uids.len() != 1 || uids[0] == 0 || *uid_validity == 0 {
+                        return Err(MailError::MailboxChanged);
+                    }
+                    i.require_uid_validity(folder, *uid_validity)?;
+                    let target = i.ensure_filing_target(to)?;
+                    i.require_uid_validity(folder, *uid_validity)?;
+                    i.move_many(folder, uids, &target)?;
+                    Ok(target)
+                })
+                .map(|target| {
+                    let mut done = request.clone();
+                    if let Request::Move { to, .. } = &mut done {
+                        *to = target;
                     }
                     Reply::Done(done)
                 }),
@@ -1751,6 +1778,7 @@ mod tests {
         };
         let worker = Worker::spawn(account);
         worker.send(Request::Move {
+            ensure_category: false,
             junk: None,
             batch: None,
             folder: "INBOX".into(),
@@ -1801,6 +1829,7 @@ mod tests {
             },
         });
         worker.send(Request::Move {
+            ensure_category: false,
             junk: None,
             batch: None,
             folder: "INBOX".into(),
@@ -1849,6 +1878,7 @@ mod tests {
             },
         });
         worker.send(Request::Move {
+            ensure_category: false,
             junk: None,
             batch: None,
             folder: "INBOX".into(),

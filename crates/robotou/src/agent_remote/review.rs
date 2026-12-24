@@ -98,6 +98,9 @@ impl App {
         saved_after_start: bool,
     ) {
         let checked = (|| {
+            if self.denied_remote_tool(read.chat_id, &read.call_id, &read.name) {
+                return Err(t!("Remote access revoked. Request the task again."));
+            }
             if saved_after_start || self.workspace_generation != read.workspace {
                 return Err(changed());
             }

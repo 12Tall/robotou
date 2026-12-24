@@ -97,7 +97,6 @@ pub(crate) fn common_lines() -> Vec<String> {
             &[
                 ("n", tr("New contact")),
                 ("F2", tr("Edit")),
-                ("q", tr("Contact QR")),
                 ("F3", tr("Add field")),
                 ("F4", tr("Add relationship")),
                 ("Ctrl+Delete", tr("Remove pair")),

@@ -5064,17 +5064,15 @@ fn quick_new_in_mail_actions_opens_the_mail_composer() {
     assert!(!app.tooltip_at(at).unwrap().join(" ").contains("New email"));
     click(&mut app, at.0, at.1);
     draw(&mut app);
-    let button = rect_of(&app, &Hit::AddonActions);
-    click(&mut app, button.x, button.y);
-    let Mode::Context(menu) = &app.mode else {
-        panic!("mail actions")
-    };
-    assert_eq!(menu.items[0].command.as_str(), "mail.new");
-    assert!(menu
+    let button = rect_of(&app, &Hit::AddonAction("mail.new".into()));
+    assert_eq!(button.y, ui::modal_area(app.screen, app.hint_row()).inner.y);
+    assert!(app
+        .addon_menu()
+        .unwrap()
         .items
         .iter()
-        .any(|item| item.command.as_str() == "sync.calendar_setup"));
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        .any(|i| i.command.as_str() == "sync.calendar_setup"));
+    click(&mut app, button.x, button.y);
     assert_eq!(app.focused_id(), reader);
     assert!(screen(&mut app).contains("New message from"));
     assert_eq!(app.boxes[&Launcher::Mail].pane_ids().len(), 2);
@@ -7868,7 +7866,12 @@ fn the_otp_box_screen() {
     // The snapshot always shows a new vault, even when the developer has one.
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_test_otp(dir.path().join("otp/codes.json"));
-    assert_build_snapshot("the_otp_box_screen", screen(&mut app));
+    let name = if cfg!(feature = "desktop") != cfg!(feature = "mail") {
+        "the_otp_box_screen_alternate"
+    } else {
+        "the_otp_box_screen"
+    };
+    assert_build_snapshot(name, screen(&mut app));
 }
 
 fn open_test_otp(path: PathBuf) -> App {
@@ -10564,4 +10567,100 @@ fn unified_planner_shows_one_launcher_and_switches_in_place_both_ways() {
     assert_eq!(app.focused_id(), calendar);
     app.handle_key(KeyCode::Esc.into());
     assert_eq!(app.focused_id(), original);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn narrow_plugin_toolbar_scrolls_both_directions_and_opens_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_test_otp(dir.path().join("otp/codes.json"));
+    draw_sized(&mut app, 42, 18);
+    let next = rect_of(&app, &Hit::AddonScroll(true));
+    click(&mut app, next.x, next.y);
+    draw_sized(&mut app, 42, 18);
+    assert_eq!(app.addon_offset, 1);
+    let prev = rect_of(&app, &Hit::AddonScroll(false));
+    click(&mut app, prev.x, prev.y);
+    draw_sized(&mut app, 42, 18);
+    assert_eq!(app.addon_offset, 0);
+    let first = rect_of(&app, &Hit::AddonAction("screen.otp_clipboard".into()));
+    right_click(&mut app, first.x, first.y);
+    assert!(
+        matches!(&app.mode,Mode::Context(menu) if menu.items.iter().any(|i|i.command.as_str()=="screen.otp_file"))
+    );
+}
+
+#[test]
+fn db_right_click_table_and_result_dispatch_through_the_modal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    robotou_sql::Database::create(&path).unwrap();
+    let db = robotou_sql::Database::open(&path, robotou_sql::OpenMode::ReadWrite).unwrap();
+    for sql in [
+        "CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO products VALUES (1,'raspberry')",
+    ] {
+        db.execute(sql, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .unwrap();
+    }
+    drop(db);
+    let mut app = App::new_default();
+    app.execute("panel.toggle_db", vec![]).unwrap();
+    app.execute("sql.connect", vec![path.display().to_string()])
+        .unwrap();
+    wait_for(&mut app, |a| screen(a).contains("products"));
+    let (x, y) = find_text(&draw(&mut app), "products").unwrap();
+    right_click(&mut app, x, y);
+    let Mode::Context(menu) = &app.mode else {
+        panic!("missing DB menu")
+    };
+    let area = menu.area(app.screen);
+    let (x, y) = find_text_after(&draw(&mut app), "Show table data", area.x, area.y + 1).unwrap();
+    assert!(area.contains((x, y).into()));
+    click(&mut app, x, y);
+    assert_ne!(app.focused_id(), app.docks.db);
+    wait_for(&mut app, |a| screen(a).contains("raspberry"));
+    let console = app.focused_id();
+    assert_eq!(app.panes[&console].title(), "store.db: products");
+    let (x, y) = find_text(&draw(&mut app), "raspberry").unwrap();
+    right_click(&mut app, x, y);
+    assert!(
+        matches!(&app.mode, Mode::Context(menu) if menu.items.iter().any(|i|i.command.as_str()=="sql.copy_cell"))
+    );
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(matches!(&app.mode,Mode::Palette(line) if line.text().contains("export")));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.focused_id(), console);
+    assert_eq!(app.modal, Some(Launcher::Db));
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+#[ignore = "requires a disposable graphical clipboard under Xvfb"]
+fn otp_from_isolated_image_clipboard() {
+    let code =
+        qrcode::QrCode::new(b"otpauth://totp/ClipboardExample?secret=JBSWY3DPEHPK3PXP").unwrap();
+    let modules = code.width() + 8;
+    let side = modules * 5;
+    let mut image = vec![255; side * side * 4];
+    for y in 20..side - 20 {
+        for x in 20..side - 20 {
+            if code[(x / 5 - 4, y / 5 - 4)] == qrcode::Color::Dark {
+                let start = (y * side + x) * 4;
+                image[start..start + 3].fill(0);
+            }
+        }
+    }
+    let (_dir, mut app, path) = app_with_synthetic_otp();
+    let original = std::fs::read(&path).unwrap();
+    assert!(robotou_core::clipboard::Clipboard::new().set_image(side, side, &image));
+    draw(&mut app);
+    let button = rect_of(&app, &Hit::AddonAction("screen.otp_clipboard".into()));
+    click(&mut app, button.x, button.y);
+    wait_for(&mut app, |a| screen(a).contains("ClipboardExample"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    let (vault, _) = robotou_otp::Vault::open(&path, "long passphrase").unwrap();
+    assert_eq!(vault.entries.len(), 2);
+    assert_eq!(vault.entries[1].label(), "ClipboardExample");
 }

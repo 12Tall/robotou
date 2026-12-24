@@ -2344,3 +2344,31 @@ fn sticky_database_and_table_jump_without_collapsing() {
     assert_eq!(pane.tree.selected, table);
     assert!(draw(&mut pane).iter().any(|line| line.contains("▾ many")));
 }
+
+#[test]
+fn db_tree_context_targets_right_clicked_table_and_routes_to_console() {
+    let f = Fixture::new();
+    let _db = people(&f);
+    let mut p = SqlPane::panel(&Value::Null);
+    p.command("sql.connect", &[f.path().display().to_string()])
+        .unwrap();
+    wait(&mut p);
+    let rows = tree_rows(&mut p);
+    let row = rows.iter().position(|s| s.ends_with("people")).unwrap();
+    let area = p.tree.area;
+    mouse_at(
+        &mut p,
+        MouseEventKind::Down(MouseButton::Right),
+        area.x + 2,
+        area.y + row as u16,
+        false,
+    );
+    let menu = p.context_menu();
+    assert_eq!(menu[0].command.as_str(), "sql.panel_open");
+    assert!(!menu.iter().any(|m| m.command.as_str() == "sql.execute"));
+    let mut ctx = Ctx::new();
+    assert!(p.run_command(menu[0].command.as_str(), &[], &mut ctx));
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Run{command,args}] if command.as_str()=="sql.open_console" && args[1]=="people")
+    );
+}

@@ -435,3 +435,38 @@ fn deleting_a_category_forgets_only_its_examples_and_checks_the_revision() {
         .categories("INBOX", c.as_bytes(), Some(change(&updated, delete())))
         .is_none());
 }
+
+#[test]
+fn filing_prefers_the_first_active_matching_category_move() {
+    let f = Fixture::new();
+    let l = f.local("one");
+    train(&l, &mail("invoice tax", "payment"), "Finance");
+    train(&l, &mail("weekly standup", "sprint"), "Work");
+    let s = mail("invoice payment", "tax notice");
+    assert_eq!(view(&l, &s).filing_folder(), Some("Finance"));
+    edit(
+        &l,
+        &s,
+        Edit::Save {
+            rule: rule(MatchField::Subject, "invoice", false),
+        },
+    );
+    assert_eq!(view(&l, &s).filing_folder(), Some("Finance"));
+    let panel = edit(
+        &l,
+        &s,
+        Edit::Save {
+            rule: rule(MatchField::Category, "Finance", false),
+        },
+    );
+    assert_eq!(panel.filing_folder(), Some("Research"));
+    let panel = edit(
+        &l,
+        &s,
+        Edit::Pause {
+            index: 1,
+            paused: true,
+        },
+    );
+    assert_eq!(panel.filing_folder(), Some("Finance"));
+}

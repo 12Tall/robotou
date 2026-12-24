@@ -2431,6 +2431,7 @@ impl MailPane {
             let uid_validity = keys[0].uid_validity;
             let uids = keys.iter().map(|key| key.uid).collect();
             if b.worker.send(Request::Move {
+                ensure_category: false,
                 junk: spam.map(robotou_mail::junk::Classification::new),
                 batch,
                 folder,
@@ -4309,6 +4310,7 @@ impl MailPane {
                     });
                 }
                 Request::Move {
+                    ensure_category,
                     junk,
                     folder,
                     uid_validity,
@@ -4319,6 +4321,9 @@ impl MailPane {
                         b.messages.retain(|m| !uids.contains(&m.uid));
                         b.total = b.total.saturating_sub(uids.len() as u32);
                         b.cursor.clamp(b.messages.len());
+                    }
+                    if ensure_category {
+                        b.worker.send(Request::Folders);
                     }
                     self.say(match junk {
                         Some(mode) if mode.keywords => t!("Moved and updated the Junk keyword."),

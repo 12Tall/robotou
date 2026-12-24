@@ -95,6 +95,14 @@ jobs:
         run: |
           cargo test --locked -p robotou-agent --lib -- in_a_remote_workspace_the_prompt_names_the_host_and_its_shell
           cargo test --locked -p robotou --bin robotou -- agent_target_selection_keeps_files_on_the_workspace agent_commands_default_to_an_explicit_local_folder command_review_rejects_a_different_ssh_link clock_completion_changes_only_the_current_slot weather_completion_is_optional_and_escape_preserves_input
+      - name: Test chat permissions, plugin actions and QR imports
+        run: |
+          cargo test --locked -p robotou-agent --lib -- compare_opens_a_chat_for_each_buildable_provider
+          cargo test --locked -p robotou --bin robotou -- auto_shell_requires_consent revoking_access_during_ssh_review closing_chat_during_read db_right_click_table db_tree_context narrow_plugin_toolbar contact_form_persistence
+          cargo test --locked -p robotou-otp-addon --lib -- tests::scan::
+          cargo test --locked -p robotou-mail --lib -- filing_prefers category_folder_resolves
+          cargo test --locked -p robotou-mail-addon --lib -- confirm_category_creates_folder
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a cargo test --locked -p robotou --bin robotou -- --ignored otp_from_isolated_image_clipboard; fi
       - name: Test desktop controls and editor handoff
         run: |
           cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag autostart:: desk::lifecycle:: live:: key_prefix:: collab_accepts

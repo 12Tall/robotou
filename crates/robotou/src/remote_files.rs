@@ -2488,6 +2488,15 @@ impl App {
             input,
         } = purpose
         {
+            if self.denied_remote_tool(chat_id, &call_id, &tool) {
+                self.answer_agent(
+                    chat_id,
+                    call_id,
+                    false,
+                    t!("Remote access revoked. Request the task again."),
+                );
+                return false;
+            }
             let missing = result
                 .as_ref()
                 .is_err_and(|error| error.kind == std::io::ErrorKind::NotFound);

@@ -65,7 +65,7 @@ command = "keys.prefix"
 | Action where available | Key |
 | --- | --- |
 | New list item or message / open or edit / cancel | n / Enter / Esc |
-| Start an email, event or task | Open its window and choose **Actions** in the upper right |
+| Start an email, event or task | Open its window and use the toolbar below the title |
 | Search or filter / next or previous match | Ctrl+F / F3 or Shift+F3 |
 | Mark / select all / copy / save | Space / Ctrl+A / Ctrl+C / Ctrl+S |
 | Save a new task or event and start another with the same date or start time | Shift+Enter or click **Save and add** when space permits |
@@ -401,8 +401,8 @@ again closes it, and what it showed is kept for the next time (`launcher toggle 
 first. DB and Mail open their boxes the same way (see [SQL](#sql-sqlite) and [Mail](#mail)). When the row is narrow, the launchers keep only
 their symbols. Panel labels also shrink when needed.
 
-Open **Mail**, **Calendar** or **Todo** and click **Actions** in the window title.
-On small screens the button reads **⋯**. The window owns its commands and settings.
+Plugin actions appear below the window title. Use the arrows or mouse wheel to scroll the toolbar in a narrow window.
+Right-click for the context menu.
 Alt+A searches actions for the open add-on. Existing shortcuts and command lines remain available.
 
 | Action | Command | Starting point |
@@ -2744,6 +2744,14 @@ Review the diff or exact command before approving. `agent log` shows the current
 
 ### Choose where Agent commands run
 
+SSH workspace access starts **off** in each Agent chat. Choose **Allow remote access for this chat**
+or run `agent remote-on` to share workspace references and enable remote tools. Use `agent remote-off`
+to revoke access. Closing the chat or changing workspaces clears the grant.
+Revocation discards pending remote reads and blocks edits still waiting for review. Already started commands may keep running.
+Previous messages remain in the chat.
+The command target is separate. Selecting the workspace alone grants no access.
+This controls built-in workspace tools. Local shell commands can still use the network.
+
 In an SSH workspace, the model row shows **Shell: local** or **Shell: workspace**.
 The choice applies to Agent chats in this workspace session. A new SSH workspace starts in local mode.
 
@@ -2756,10 +2764,15 @@ The choice applies to Agent chats in this workspace session. A new SSH workspace
 - After changing the machine or folder, review the updated command card before approving.
   `job_output` uses the selected machine. Switch back to read a job started on the other machine.
 
-The file, search, Git and diagnostics tools keep using the workspace. Local commands do not sync your
+When enabled, file, search, Git and diagnostics tools use the workspace. Local commands do not sync your
 project. A local workspace uses its own folder directly. Terminal sessions and plugin jobs keep their own targets.
 
 ### Review commands
+
+Manual approval is the default. Run `agent auto` and confirm the host and folder to allow all pending
+and future shell commands in this chat, including writes, deletion and network access.
+Use `agent manual` to stop. Changing the target or closing the chat clears automatic approval.
+File editing and external tools keep their own approval rules.
 
 The [command card](architecture/desktop-agent-command-review.png) identifies the local or SSH host,
 shell invocation, actual working directory and timeout. The default is 60 seconds. The allowed range is 1 to 600 seconds.
@@ -2767,7 +2780,7 @@ Check every line before approving. A single request can contain several shell co
 
 - With the prompt empty, press **d** or right-click **Command details** for a read-only copy.
   Click back in Agent to return. Use **Page Up** to scroll through a long card.
-- Press **Enter** or click **Run once**. Each request needs its own approval, even for an identical command.
+- Press **Enter** or click **Run once**. In manual mode each request needs its own approval, even for an identical command.
   Press **Esc** to reject it or **r** to give a reason. A disconnected SSH workspace needs a new review after reconnecting.
 - Right-click **Action history** in Agent or run `agent log` to see the [most recent decisions](architecture/desktop-agent-command-history.png)
   first. Each command entry summarizes the request, target, timeout and result. Elapsed time starts at approval.
@@ -2862,6 +2875,9 @@ click / `v` copies it, and a click drops it.
 Chats and attached context are saved in sessions; treat session files as potentially sensitive.
 
 ## SQL (SQLite)
+
+Right-click the table you want to inspect. The menu targets that row.
+Console actions depend on the connection, query, transaction and result selection.
 
 Database file completion and relative open and create paths start in the active workspace.
 SQL works in the **DB box**: the **⛁ DB** launcher of the second toolbar (`db` in the palette, Alt+8 in
@@ -3278,19 +3294,23 @@ imports it with the same passphrase (import, choosing an Ente Auth encrypted exp
 | --- | --- |
 | ↑↓, PgUp/PgDn | Choose |
 | Ctrl+C or double-click an entry | Copy the current code without spaces. Single-click selects the row. HOTP counters stay unchanged. |
-| Actions → Edit groups | Edit the selected entry's groups |
+| Toolbar → Edit groups | Edit the selected entry's groups |
 | Tab / Shift+Tab | Move among group filters |
 | F2 on a named group or right-click its sidebar row | Set an icon or short label. Ctrl+S saves. Esc cancels. |
-| Actions → Note / Edit note | View / edit the selected entry's password-gated note |
+| Toolbar → Note / Edit note | View / edit the selected entry's password-gated note |
 | Ctrl+F | Filter by name or group (Esc clears) |
 | n | Add one `otpauth://` URI (paste it) |
-| Actions → Scan QR | Select one OTP QR code on the local screen |
-| Actions → Import | Import a file |
+| Toolbar → Scan QR | Select one OTP QR code on the local screen |
+| Toolbar → Import | Import a file |
 | Delete | Delete, after `y` |
-| Actions → Next (HOTP) | Next code of a counter (HOTP) entry |
+| Toolbar → Next (HOTP) | Next code of a counter (HOTP) entry |
 | `L` | Lock |
 
-**Scan a QR code.** Unlock OTP and choose **Actions → Scan QR**, then drag around one visible QR code,
+On the desktop, choose **OTP** after selecting a screenshot, or use **OTP from clipboard image**
+(`otp clipboard`) or **OTP from screenshot file** (`otp image`). Images are decoded locally.
+If locked, unlock within 60 seconds. Check the account before confirming the import.
+
+**Scan a QR code.** Unlock OTP and choose **Toolbar → Scan QR**, then drag around one visible QR code,
 including its white border. Check the account label: `y` adds that code, `n` skips it,
 and Esc stops without adding the remaining entries. Each accepted entry is saved
 immediately. For Google Authenticator migration codes, press Enter between entries to
@@ -3316,7 +3336,7 @@ Esc to leave; changed candidates require explicit discard confirmation. An empty
 valid and places the entry in **Untagged**. Editing groups never reveals a note or asks for another
 passphrase after the vault is already unlocked.
 
-**Actions → Import** imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
+**Toolbar → Import** imports either of Ente Auth's exports (its data export, encrypted or plain): the encrypted one
 asks for its export password, the plain text one is a list of `otpauth://` URIs, which most
 other authenticator apps export too. Tab completes the file's path as a shell does (`~` is your
 home folder; several matches are listed). Codes already in the vault are skipped, and lines that
@@ -3446,7 +3466,7 @@ The panel's title row has two buttons: `✎` writes a message from the selected 
 and `⟳` reads the folders again (as F5); they are dimmed while the vault is locked.
 
 After a successful Microsoft mailbox sign-in, choose **Set up Outlook Calendar sync**.
-Existing accounts can open **Actions → Set up Outlook Calendar sync** in Mail or Calendar.
+Existing accounts can open **Toolbar → Set up Outlook Calendar sync** in Mail or Calendar.
 Review the account and grant Calendar permission separately. If a calendar is already
 linked, check it before syncing. Use **S Settings** to enable Calendar and the periodic
 timer in Automatic sync.
@@ -3469,20 +3489,20 @@ In the mail pane:
 | n | Write a new message |
 | `h` in the desktop reader | Switch between HTML and plain text |
 | `o` in the desktop reader | Open HTML in a workspace tab |
-| Actions → Reply / Reply All | Reply, reply to all (without your own address) |
-| Actions → Forward message | Forward |
+| Toolbar → Reply / Reply All | Reply, reply to all (without your own address) |
+| Toolbar → Forward message | Forward |
 | Delete twice | Review and confirm. The second press can also be `y`. Esc cancels |
-| Actions → Bayesian categories | Open Bayesian categories for the current message |
-| Actions → Move | Move to another folder, after `y` |
-| Actions → Spam / Not spam | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
+| Toolbar → Bayesian categories | Open Bayesian categories for the current message |
+| Toolbar → Move | Move to another folder, after `y` |
+| Toolbar → Spam / Not spam | Preview Spam or Not spam from the list or reader. Press `y` to confirm |
 | `F`, then `J` | Select an existing folder and confirm its use as Junk for this account |
 | `U` in the reader | Preview a mailto unsubscribe draft |
-| Actions → Mark read / unread | Read / unread |
-| Actions → Add star / Remove star | Star |
+| Toolbar → Mark read / unread | Read / unread |
+| Toolbar → Add star / Remove star | Star |
 | F5 | Refresh |
 | `M` | Load or retry up to 50 older messages in the current folder |
 | Ctrl+F | Search the live folder on the server |
-| Actions → Offline mail | From the list, open read-only offline mail for this account |
+| Toolbar → Offline mail | From the list, open read-only offline mail for this account |
 | `P` | While reading, keep this message including attachments offline |
 | `U` | From the list, open local recovery drafts for this account |
 | `F3` | While composing, open templates for the sending account |
@@ -3572,7 +3592,7 @@ Mail. The active workspace uses one signed-in IMAP connection per account.
   cancels pending actions and requests dismissal where supported. The OS
   may retain a notification or silently suppress it.
 
-**Offline mail.** Choose **Actions → Offline mail** in the message list and confirm with `y` to enable
+**Offline mail.** Choose **Toolbar → Offline mail** in the message list and confirm with `y` to enable
 caching for this account. After unlocking, a recent snapshot can appear while
 the live list refreshes. Cached rows show the last sync time and can be stale.
 Offline reading leaves server flags unchanged and never queues actions.
@@ -3619,10 +3639,14 @@ local date in YYYY-MM-DD format. A missing name stays visible as `{{name}}`.
 
 **Bayesian categories.** Click **▾ Bayesian categories** in the reader.
 It applies to the displayed message. Right-click a message
-or choose **Actions → Bayesian categories** for the full training and rule controls. Click Work, Personal, Travel or a previous category
+or choose **Toolbar → Bayesian categories** for the full training and rule controls. Click Work, Personal, Travel or a previous category
 to label the message. Click another category to correct it. **Forget this label** undoes
 the manual label. **New category** lets you type your own name and click **Label this message**.
 Only manual labels train this account.
+
+In Bayesian categories, check the destination and click **Confirm and move** or press **m**.
+Mail uses the first matching active category move rule, falling back to the category name.
+It creates a missing folder and moves only the displayed message. If the move fails, the label remains.
 
 Try labeling an invoice **Finance** and a booking confirmation **Travel**.
 After examples in at least two categories, open a different message. Mail
@@ -4135,7 +4159,7 @@ In a memo preview, choose **Linked tasks and events**. The list shows current da
 Click a row or use the arrow keys and Enter to open the item, even after completion or rescheduling.
 Press Esc or click the list heading to return to the memo.
 
-Choose **Actions → Add memo ID to Agent draft** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
+Choose **Toolbar → Add memo ID to Agent draft** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
 The request contains the memo ID and leaves the title and body out. Review the entire draft before pressing
 **Enter** to send it. The Agent needs separate approval to read the body. Press **Esc** to deny that request.
 
@@ -4540,7 +4564,7 @@ this machine for that server.
 
 The agent shows a plugin or MCP tool's name, provider and arguments before approval.
 **Approve all** can allow later calls to that tool within the chat. Shell commands requested via
-`run_command` always need their own approval. Plugins and servers with a command run on this machine, also in a remote
+`run_command` need individual approval unless you enable `agent auto`. Plugins and servers with a command run on this machine, also in a remote
 workspace. `plugin list` lists the MCP servers, whether they run, their tools and their logs
 (`logs/plugins/mcp-<name>.log`); one that ends is started again on its next tool call, with the same
 back-off as plugins.
@@ -4566,7 +4590,8 @@ If several contacts share the address, select one and choose **Prefer this conta
 The choice survives a restart. Use **Clear preferred sender contact** to see all matches again.
 Changing the preferred contact's email or deleting the contact clears the choice.
 
-Choose **Contact QR** to show a vCard QR code. It includes the name, phone, email, organization,
+Selecting a contact shows a vCard QR code beside or below the details.
+Enlarge the window if the code cannot fit. It includes the name, phone, email, organization,
 job title and address. Custom fields, relationships and photos stay private.
 The plugin stores contacts in the local profile’s SQLite database without encryption.
 

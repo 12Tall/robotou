@@ -143,6 +143,8 @@ pub struct PendingCall {
     pub sent: bool,
     /// The pane has already asked the app for the preview of the card.
     pub previewed: bool,
+    /// Revoking a grant also invalidates unfinished calls if access is later re-enabled.
+    pub(crate) revoked: bool,
     pub review: Option<robotou_core::pane::AgentFileReview>,
     approved_at: Option<std::time::Instant>,
 }
@@ -291,6 +293,11 @@ pub struct Chat {
     pub run: Run,
     /// Tools the user approved for the whole chat (`a` on a card).
     pub approve_all: BTreeSet<String>,
+
+    pub(crate) remote_access: bool,
+    pub(crate) restrict_workspace: bool,
+    pub(crate) restrict_shell: bool,
+    pub(crate) auto_shell: Option<[u8; 32]>,
     /// What the tools did, oldest first.
     pub log: Vec<LogEntry>,
     pub(crate) changes: Vec<robotou_core::pane::AgentFileChange>,
@@ -319,6 +326,10 @@ impl Chat {
             served_by: None,
             run: Run::default(),
             approve_all: BTreeSet::new(),
+            auto_shell: None,
+            remote_access: false,
+            restrict_workspace: false,
+            restrict_shell: false,
             log: Vec::new(),
             changes: Vec::new(),
             restoring: 0,
@@ -537,6 +548,24 @@ impl Chat {
         calls
     }
 
+    pub(crate) fn revoke_remote_access(&mut self, workspace_commands: bool) {
+        if self.remote_access {
+            for call in &mut self.run.calls {
+                if call.result.is_none() && tools::uses_workspace(&call.name, workspace_commands) {
+                    call.revoked = true;
+                }
+            }
+        }
+        self.remote_access = false;
+        self.auto_shell = None;
+        self.approve_all.remove("edit_file");
+        self.approve_all.remove("write_file");
+    }
+
+    pub(crate) fn blocks_remote_tool(&self, name: &str) -> bool {
+        self.restrict_workspace && tools::uses_workspace(name, self.restrict_shell)
+    }
+
     /// Makes a pending call for each tool call of the turn. Read-only calls are allowed; write and
     /// command calls wait for approval. Commands never inherit standing approvals. Invalid calls
     /// get their error result at once and never run.
@@ -553,10 +582,15 @@ impl Chat {
                 result: None,
                 sent: false,
                 previewed: false,
+                revoked: false,
                 approved_at: None,
                 review: None,
             };
-            let invalid = if input.is_null() {
+            let invalid = if self.blocks_remote_tool(&name) {
+                Some(t!(
+                    "Remote access is off. Enable it for this chat in Agent."
+                ))
+            } else if input.is_null() {
                 Some(INVALID_JSON.to_string())
             } else {
                 match def {
@@ -738,8 +772,12 @@ impl Chat {
         if self.run.calls[index].result.is_some() {
             return false;
         }
-        let content = tools::truncate_result(&content);
         let call = &mut self.run.calls[index];
+        let (ok, content) = if call.revoked {
+            (false, t!("Remote access revoked. Request the task again."))
+        } else {
+            (ok, tools::truncate_result(&content))
+        };
         call.result = Some((ok, content.clone()));
         let decision = call.decision.map_or("pending", Decision::label);
         let command = CommandLog::from_call(call, &self.view, ok, &content);

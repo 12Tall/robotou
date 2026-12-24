@@ -46,7 +46,19 @@ fn contact_form_persistence_and_scannable_card() -> Result<()> {
         b.handle_key(K::Char('q').into(), &mut Ctx::new()),
         Handled::No
     );
-    assert!(b.run_command("contacts.qr", &[], &mut Ctx::new()));
+    assert!(!b.run_command("contacts.qr", &[], &mut Ctx::new()));
+    let minimum = b.qr.as_ref().unwrap().width() as u16 + 8;
+    for (width, height) in [(3, 3), (37, 11), (minimum, 48), (88, 47), (135, 47)] {
+        let rect = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(rect);
+        b.draw(rect, &mut buf);
+        if height >= 47 {
+            assert!(buf
+                .content
+                .iter()
+                .any(|c| matches!(c.symbol(), "█" | "▀" | "▄")));
+        }
+    }
     let a = Rect::new(0, 0, 88, 47);
     let mut buf = Buffer::empty(a);
     b.draw(a, &mut buf);

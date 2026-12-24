@@ -369,6 +369,7 @@ pub struct App {
     application_focused: bool,
     /// The box open over the screen, if any; its pane has the focus.
     pub modal: Option<Launcher>,
+    pub(crate) addon_offset: usize,
     /// Each launcher's box, kept while it is closed.
     pub boxes: HashMap<Launcher, BoxArea>,
     /// Boxes with unknown names, retained only for session round-tripping.
@@ -695,6 +696,7 @@ impl App {
             focus: Focus::Center,
             application_focused: true,
             modal: None,
+            addon_offset: 0,
             boxes: HashMap::new(),
             unresolved_boxes: Vec::new(),
             preserved_box_records: HashMap::new(),
@@ -949,7 +951,7 @@ impl App {
         let Some(area) = self.modal.and_then(|launcher| self.boxes.get(&launcher)) else {
             return Vec::new();
         };
-        let inner = ui::modal_area(self.screen, self.hint_row()).inner;
+        let inner = ui::modal_content(self);
         area.layout.rects(inner)
     }
 
@@ -1070,6 +1072,9 @@ impl App {
         self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
+        }
+        if self.modal != Some(launcher) {
+            self.addon_offset = 0;
         }
         self.modal = Some(launcher);
         self.focus = Focus::Modal;
@@ -1540,13 +1545,15 @@ impl App {
                     t!("Screenshot"),
                     "Screenshot",
                 ),
-                Ok(message) if !message.is_empty() => self.record_notice_from(
-                    message,
-                    false,
-                    "capture".into(),
-                    t!("Screenshot"),
-                    "Screenshot",
-                ),
+                Ok(crate::capture::Output::Otp(image)) => self.review_capture(image),
+                Ok(crate::capture::Output::Message(message)) if !message.is_empty() => self
+                    .record_notice_from(
+                        message,
+                        false,
+                        "capture".into(),
+                        t!("Screenshot"),
+                        "Screenshot",
+                    ),
                 _ => {}
             }
             dirty = true;
@@ -2283,6 +2290,15 @@ impl App {
                     input,
                     review,
                 } => {
+                    if self.denied_remote_tool(chat_id, &call_id, &name) {
+                        self.answer_agent(
+                            chat_id,
+                            call_id,
+                            false,
+                            t!("Remote access is off. Enable it for this chat in Agent."),
+                        );
+                        continue;
+                    }
                     if name == "run_command" {
                         self.run_reviewed_command(chat_id, call_id, &input, review);
                         continue;
@@ -2323,6 +2339,18 @@ impl App {
                     name,
                     input,
                 } => {
+                    if self.denied_remote_tool(chat_id, &call_id, &name) {
+                        let why = t!("Remote access is off. Enable it for this chat in Agent.");
+                        self.broadcast(&PaneEvent::AgentPreview {
+                            review: Some(robotou_core::pane::AgentFileReview::Unavailable(
+                                why.clone(),
+                            )),
+                            chat_id,
+                            call_id,
+                            lines: vec![why],
+                        });
+                        continue;
+                    }
                     if self.remote.workspace.is_some()
                         && matches!(name.as_str(), "edit_file" | "write_file")
                     {
@@ -2343,9 +2371,12 @@ impl App {
                     self.broadcast(&PaneEvent::AgentPreview {
                         review,
                         chat_id,
-                        call_id,
+                        call_id: call_id.clone(),
                         lines,
                     });
+                    if name == "run_command" {
+                        self.check_auto_shell(chat_id, &call_id);
+                    }
                 }
             }
         }
@@ -3262,6 +3293,8 @@ impl App {
                 id,
                 "cmdline.prefill"
                     | "screen.capture"
+                    | "screen.otp_clipboard"
+                    | "screen.otp_file"
                     | "menu.bar"
                     | "cmdline.open"
                     | "palette.open"
@@ -4198,7 +4231,11 @@ impl App {
                 self.quit = true;
             }
             #[cfg(feature = "desktop")]
-            "screen.capture" => self.capture.start()?,
+            "screen.capture" => self.capture.start(crate::capture::Source::Screen)?,
+            #[cfg(feature = "desktop")]
+            "screen.otp_clipboard" => self.capture.start(crate::capture::Source::Clipboard)?,
+            #[cfg(feature = "desktop")]
+            "screen.otp_file" => self.capture.start(crate::capture::Source::File)?,
             "keys.show" => self.show_keys(),
             "lsp.jump" => {
                 let path = args
@@ -5064,6 +5101,12 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.new_chat", "New agent chat")
             .slash("agent new")
             .args("[provider]"),
+        CommandSpec::new("agent.remote_on", "Allow remote access for this chat")
+            .slash("agent remote-on"),
+        CommandSpec::new("agent.remote_off", "Disable remote access for this chat")
+            .slash("agent remote-off"),
+        CommandSpec::new("agent.auto", "Auto-run shell commands…").slash("agent auto"),
+        CommandSpec::new("agent.manual", "Require shell confirmation").slash("agent manual"),
         CommandSpec::new("agent.local", "Agent: run commands locally")
             .slash("agent local")
             .args("[folder]"),
@@ -5406,6 +5449,10 @@ fn build_registry() -> CommandRegistry {
         #[cfg(feature = "desktop")]
         CommandSpec::new("screen.capture", "Screenshot, scrolling capture and OCR")
             .slash("screenshot"),
+        #[cfg(feature = "desktop")]
+        CommandSpec::new("screen.otp_clipboard", "OTP from clipboard image").slash("otp clipboard"),
+        #[cfg(feature = "desktop")]
+        CommandSpec::new("screen.otp_file", "OTP from screenshot file").slash("otp image"),
         CommandSpec::new("keys.show", "Show all keys").slash("keys"),
         CommandSpec::new("git.commit", "Git commit")
             .slash("git commit")

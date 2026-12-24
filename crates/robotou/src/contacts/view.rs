@@ -127,10 +127,6 @@ impl Book {
                 }
                 f.choices.render(body, field, (a.x, a.y), b);
             }
-            Mode::Card(code) => {
-                button("Back", K::Esc.into());
-                qr(code, body, b);
-            }
             Mode::Search(d) => {
                 button("Find", K::Enter.into());
                 button("Cancel", K::Esc.into());
@@ -150,12 +146,26 @@ impl Book {
                 button("Find", KeyEvent::new(K::Char('f'), M::CONTROL));
                 if !self.visible.is_empty() {
                     button("Edit", K::F(2).into());
-                    button("Contact QR", K::Char('q').into());
                     button("Delete", K::Delete.into());
                 }
-                let wide = a.width >= 55;
-                let list = if wide { (a.width / 3).min(38) } else { a.width };
-                let count = if wide { h } else { (h / 3).max(1) };
+                let mut list = (a.width / 3).min(38);
+                if graphics::cell_size().is_none() {
+                    if let Some(code) = &self.qr {
+                        let modules = code.width() as u16 + 8;
+                        if a.width >= modules && body.height >= modules.div_ceil(2) + 3 {
+                            list = list.min(a.width.saturating_sub(modules + 1));
+                        }
+                    }
+                }
+                let wide = a.width >= 55 && list >= 14;
+                if !wide {
+                    list = a.width;
+                }
+                let count = if wide {
+                    h
+                } else {
+                    (h / 4).clamp(1, 5).min(self.visible.len().max(1))
+                };
                 let first = self
                     .selected
                     .saturating_sub(count / 2)
@@ -200,6 +210,56 @@ impl Book {
                         )
                     };
                     let p = &self.people[self.visible[self.selected]];
+                    if wide {
+                        for y in body.y..body.bottom() {
+                            b.set_string(a.x + list, y, "│", Style::default().fg(Color::DarkGray));
+                        }
+                    }
+                    if let Some(code) = &self.qr {
+                        let modules = code.width() as u16 + 8;
+                        let (w, h) = if let Some((cw, ch)) = graphics::cell_size() {
+                            let scale = (u32::from(cw) * 22 / u32::from(modules)).clamp(2, 6);
+                            let side = u32::from(modules) * scale;
+                            (
+                                side.div_ceil(u32::from(cw)) as u16,
+                                side.div_ceil(u32::from(ch)) as u16,
+                            )
+                        } else {
+                            (modules, modules.div_ceil(2))
+                        };
+                        if detail.width >= w + 23 && detail.height >= h {
+                            let area = Rect::new(detail.right() - w, detail.y, w, h);
+                            detail.width -= w + 1;
+                            qr(code, area, b);
+                        } else if detail.width >= w && detail.height >= h + 3 {
+                            let area = Rect::new(
+                                detail.x + (detail.width - w) / 2,
+                                detail.bottom() - h,
+                                w,
+                                h,
+                            );
+                            detail.height -= h;
+                            qr(code, area, b);
+                        } else if detail.height >= 3 {
+                            detail.height -= 1;
+                            b.set_stringn(
+                                detail.x,
+                                detail.bottom(),
+                                tr("Resize for QR code"),
+                                detail.width as usize,
+                                Style::default().fg(Color::Yellow),
+                            );
+                        }
+                    } else if detail.height >= 3 {
+                        detail.height -= 1;
+                        b.set_stringn(
+                            detail.x,
+                            detail.bottom(),
+                            tr("Contact details too long for QR"),
+                            detail.width as usize,
+                            Style::default().fg(Color::Yellow),
+                        );
+                    }
                     if detail.height >= 6 {
                         if let Some(photo) = self
                             .photo
@@ -211,7 +271,13 @@ impl Book {
                             detail.height -= 4;
                         }
                     }
-                    let mut lines = vec![p.label()];
+                    if detail.height == 0 {
+                        return;
+                    }
+                    b.set_stringn(detail.x, detail.y, p.label(), detail.width as usize, accent);
+                    detail.y += 1;
+                    detail.height -= 1;
+                    let mut lines = Vec::new();
                     for (label, v) in LABELS.iter().zip(&p.fields).skip(1) {
                         if !v.is_empty() {
                             lines.push(format!("{}  {v}", tr(label)));
@@ -250,14 +316,16 @@ impl Book {
                 }
                 Mode::Edit(_) => t!("Tab next · Ctrl+S save · Esc cancel"),
                 Mode::Browse => format!(
-                    "{}  {}  {}",
+                    "{}  {}  {}  {}",
                     self.visible.len(),
                     tr("Address book"),
-                    self.filter
+                    self.filter,
+                    if self.current().is_some() {
+                        tr("vCard · Excludes notes, avatar, custom fields and relationships")
+                    } else {
+                        ""
+                    }
                 ),
-                Mode::Card(_) => {
-                    t!("vCard · Excludes notes, avatar, custom fields and relationships")
-                }
                 _ => String::new(),
             }
         };

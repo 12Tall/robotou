@@ -4,7 +4,7 @@
 mod versions;
 pub(crate) use versions::DraftBatch;
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use robotou_core::t;
 use robotou_core::{
     AgentDraftReference, Ctx, LspPos, PageSnapshot, PaneEvent, Severity, SqlSnapshot,
@@ -24,6 +24,45 @@ pub(crate) struct CommandTarget {
 }
 
 impl App {
+    pub(crate) fn denied_remote_tool(&mut self, id: u64, call_id: &str, name: &str) -> bool {
+        if id >= crate::plugin_requests::PLUGIN_CHAT {
+            return false;
+        }
+        let remote = self.remote.workspace.is_some()
+            && robotou_agent::tools::uses_workspace(name, self.agent_commands.workspace);
+        match self.shell_pane() {
+            Some(pane) => pane.call_revoked(id, call_id) || (remote && !pane.remote_allowed(id)),
+            None => remote,
+        }
+    }
+    fn shell_pane(&mut self) -> Option<&mut robotou_agent::AgentPane> {
+        let pane = self.panes.get_mut(&self.docks.agent)?;
+        (pane.as_mut() as &mut dyn std::any::Any).downcast_mut()
+    }
+    pub(crate) fn enable_auto_shell(&mut self, id: u64, scope: [u8; 32]) {
+        if self.shell_scope().ok().map(|s| s.0) != Some(scope)
+            || self.shell_pane().map(|p| p.shell_chat()) != Some(id)
+        {
+            self.alert(t!("Command or workspace changed. Request a fresh review."));
+            return;
+        }
+        let mut ctx = Ctx::new();
+        if let Some(p) = self.shell_pane() {
+            p.set_auto_shell(Some(scope), &mut ctx);
+        }
+        self.process_pane_requests(self.docks.agent, ctx.take_requests());
+    }
+    pub(crate) fn check_auto_shell(&mut self, id: u64, call: &str) {
+        let mut ctx = Ctx::new();
+        let scope = self.shell_scope().ok().map(|s| s.0);
+        if let Some(p) = self.shell_pane() {
+            p.check_auto_shell(id, call, scope, &mut ctx);
+        }
+        let requests = ctx.take_requests();
+        if !requests.is_empty() {
+            self.process_pane_requests(self.docks.agent, requests);
+        }
+    }
     pub(crate) fn agent_needs_local_folder(&self) -> bool {
         self.remote.workspace.is_some()
             && !self.agent_commands.workspace
@@ -156,6 +195,21 @@ impl App {
     /// Sends a message of the agent. Its mentions are expanded first; a mention that cannot be
     /// read is reported and nothing is sent. Otherwise the agent pane gets the expanded message.
     pub(crate) fn send_to_agent(&mut self, text: String, references: Vec<AgentDraftReference>) {
+        if self.remote.workspace.is_some()
+            && (!references.is_empty()
+                || text.split_whitespace().any(|word| {
+                    matches!(
+                        word,
+                        "@file" | "@selection" | "@problems" | "@terminal" | "@sql" | "@page"
+                    )
+                }))
+            && !self.shell_pane().is_some_and(|p| p.remote_access())
+        {
+            self.notify(t!(
+                "Remote access is off. Enable it for this chat in Agent."
+            ));
+            return;
+        }
         let mut attachments = match mentions::expand(&text, &AppSources { app: &*self }) {
             Ok(attachments) => attachments,
             Err(message) => {
@@ -480,6 +534,29 @@ impl App {
     /// "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         match id {
+            "agent.remote_on" | "agent.remote_off" if self.remote.workspace.is_none() => {
+                bail!(t!("Choose an SSH workspace first"));
+            }
+            "agent.auto" => {
+                if self.agent_needs_local_folder() {
+                    self.pick_agent_folder();
+                    return Ok(());
+                }
+                let (scope, host, folder) = self.shell_scope().map_err(anyhow::Error::msg)?;
+                let chat = self.shell_pane().context("Agent unavailable")?.shell_chat();
+                self.ask_then(robotou_core::Confirm{
+                    title:t!("Auto-run shell commands?"),
+                    message:t!("This chat can run pending and future commands without asking, including writes, deletion and network access. Use agent manual to stop."),
+                    items:vec![host,folder],yes:t!("Enable auto shell"),command:id.into(),args:vec![]
+                },crate::confirm::Then::AutoShell(chat,scope));
+                return Ok(());
+            }
+            "agent.manual" => {
+                if let Some(p) = self.shell_pane() {
+                    p.set_auto_shell(None, &mut Ctx::new());
+                }
+                return Ok(());
+            }
             "agent.local" | "agent.workspace" => {
                 return self.select_agent_target(id == "agent.workspace", &args)
             }

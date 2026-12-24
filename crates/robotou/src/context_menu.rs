@@ -268,19 +268,22 @@ impl App {
         });
     }
 
-    pub(crate) fn open_addon_actions(&mut self, at: (u16, u16)) {
+    pub(crate) fn addon_menu(&self) -> Option<ContextMenu> {
+        if self.modal == Some(crate::app::Launcher::Db) {
+            let items = self.panes.get(&self.focused_id())?.context_menu();
+            return Some(ContextMenu {
+                items,
+                question: Some("DB".into()),
+                ..Default::default()
+            });
+        }
         let Some(crate::app::Launcher::Addon(alias)) = self.modal else {
-            return;
+            return None;
         };
-        let Some((owner, launcher)) = crate::addons::launcher_for_alias(alias) else {
-            return;
-        };
-        let Some(addon) = crate::addons::descriptors()
+        let (owner, launcher) = crate::addons::launcher_for_alias(alias)?;
+        let addon = crate::addons::descriptors()
             .into_iter()
-            .find(|a| a.id == owner)
-        else {
-            return;
-        };
+            .find(|a| a.id == owner)?;
         let mut items = Vec::new();
         let mut push = |label: &str, command: &str| {
             items.push(MenuItem {
@@ -297,6 +300,12 @@ impl App {
         }
         if alias == "mail" {
             push("Agent settings", "settings.agent");
+        }
+        #[cfg(feature = "desktop")]
+        if alias == "otp" {
+            push("OTP from clipboard image", "screen.otp_clipboard");
+            push("OTP from screenshot file", "screen.otp_file");
+            push("Screenshot", "screen.capture");
         }
         for setting in addon.settings.iter().filter(|s| s.launcher == launcher.id) {
             push(
@@ -316,13 +325,28 @@ impl App {
                 }
             }
         }
-        if !items.is_empty() {
-            self.mode = Mode::Context(ContextMenu {
-                at,
-                items,
-                question: Some(tr(launcher.title).into()),
-                ..Default::default()
-            });
+        (!items.is_empty()).then(|| ContextMenu {
+            items,
+            question: Some(tr(launcher.title).into()),
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn open_addon_actions(&mut self, at: (u16, u16)) {
+        if let Some(mut menu) = self.addon_menu() {
+            menu.at = at;
+            self.mode = Mode::Context(menu);
+        }
+    }
+    pub(crate) fn invoke_addon_action(&mut self, command: &str) {
+        if let Some(menu) = self.addon_menu() {
+            if let Some(i) = menu
+                .items
+                .iter()
+                .position(|item| item.command.as_str() == command)
+            {
+                self.run_context_entry(&menu, i);
+            }
         }
     }
 

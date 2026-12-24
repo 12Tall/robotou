@@ -1380,6 +1380,15 @@ fn compare_opens_a_chat_for_each_buildable_provider() {
     let mut pane = AgentPane::with_factory(fake.factory(&["openai"]));
     let mut ctx = Ctx::new();
     assert!(pane.run_command(
+        "agent.remote_mode",
+        &["dev:/private".into(), "unix".into()],
+        &mut ctx
+    ));
+    assert!(pane.run_command("agent.remote_on", &[], &mut ctx));
+    for _ in 0..4 {
+        fake.push(Reply::text(&["ok"]));
+    }
+    assert!(pane.run_command(
         "agent.compare",
         &["explain".into(), "this".into()],
         &mut ctx
@@ -1400,6 +1409,14 @@ fn compare_opens_a_chat_for_each_buildable_provider() {
         .view
         .iter()
         .any(|i| matches!(i, ViewItem::User { text, .. } if text == "explain this"))));
+    wait_until(&mut pane, "all compared requests finish", |p| {
+        p.chats().iter().all(|chat| !chat.is_busy())
+    });
+    assert_eq!(fake.requests().len(), 4);
+    for req in fake.requests() {
+        assert!(!req.system.contains("dev:/private"));
+        assert!(!req.tools.iter().any(|t| t.name == "read_file"));
+    }
     let mut ctx = Ctx::new();
     assert!(pane.run_command("agent.compare", &[], &mut ctx));
     assert!(matches!(ctx.take_requests()[0], Request::Notify(ref m) if m.contains("usage")));
@@ -1679,6 +1696,12 @@ fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
     assert!(fake.requests()[0]
         .system
         .contains("run_command and job_output use the local machine"));
+    assert!(!fake.requests()[0].system.contains("dev:/"));
+    assert!(!fake.requests()[0]
+        .tools
+        .iter()
+        .any(|t| t.name == "read_file"));
+    assert!(pane.run_command("agent.remote_on", &[], &mut ctx));
     assert!(pane.run_command("agent.command_mode", &["workspace".into()], &mut ctx));
     fake.push(reply());
     send(&mut pane, "where now");
@@ -1693,12 +1716,47 @@ fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
         "{system}"
     );
 
+    fake.push(reply());
+    send(&mut pane, "next task");
+    wait_idle(&mut pane);
+    assert!(fake.requests()[2]
+        .tools
+        .iter()
+        .any(|t| t.name == "read_file"));
+    pane.new_chat(None).unwrap();
+    assert!(!pane.remote_access());
+    fake.push(reply());
+    send(&mut pane, "new chat");
+    wait_idle(&mut pane);
+    assert!(!fake.requests()[3]
+        .tools
+        .iter()
+        .any(|t| matches!(t.name.as_str(), "read_file" | "run_command")));
+    assert!(!fake.requests()[3].system.contains("dev:/"));
+    pane.handle_event(&PaneEvent::SubTab(-1), &mut ctx);
+    assert!(pane.remote_access());
+    let granted = pane.shell_chat();
+    pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+    assert!(!pane.remote_allowed(granted));
+    assert!(!pane.remote_access());
+    assert!(pane.run_command("agent.remote_on", &[], &mut ctx));
+    assert!(pane.run_command("agent.remote_off", &[], &mut ctx));
+    assert!(!pane.remote_access());
+    fake.push(tool_turn(vec![(
+        "unexpected",
+        "read_file",
+        json!({"path":"README.md"}),
+    )]));
+    fake.push(reply());
+    send(&mut pane, "blocked read");
+    wait_idle(&mut pane);
+    assert_eq!(fake.requests().len(), 6);
     // Closed: this machine again.
     assert!(pane.run_command("agent.remote_mode", &[], &mut ctx));
     fake.push(reply());
     send(&mut pane, "and now");
     wait_idle(&mut pane);
-    let system = fake.requests()[2].system.clone();
+    let system = fake.requests()[6].system.clone();
     assert!(!system.contains("remote workspace"), "{system}");
     assert!(
         system.contains(&format!("Operating system: {}.", std::env::consts::OS)),

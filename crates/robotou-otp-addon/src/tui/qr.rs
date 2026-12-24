@@ -59,7 +59,54 @@ pub(super) fn decode_pixels(
     entries.into()
 }
 
+/// Opaque, in-memory candidates. Only the vault review flow can add them.
+pub struct Screenshot(Candidates);
+impl Screenshot {
+    pub fn decode(width: usize, height: usize, pixels: &[u8]) -> Option<Self> {
+        let count = width.checked_mul(height)?;
+        if count > 25_000_000 || count * 4 != pixels.len() {
+            return None;
+        }
+        let items = decode_pixels(width, height, 4, pixels);
+        (!items.is_empty()).then_some(Self(items))
+    }
+}
+
 impl OtpPane {
+    pub fn review_screenshot(&mut self, image: Screenshot) -> bool {
+        self.follow_keyring();
+        if self.pending_image.is_some() {
+            return false;
+        }
+        if let Some(o) = self.open_mut() {
+            if o.prompt.is_some() || o.importing.is_some() || o.verifying.is_some() {
+                return false;
+            }
+            o.clear_revealed();
+            o.prompt = Some(Prompt::Scan(Scan::Review(image.0)));
+        } else {
+            self.pending_image = Some((Instant::now(), image));
+            self.say(t!("Unlock OTP within 60 seconds to review the screenshot."));
+        }
+        true
+    }
+
+    pub(super) fn poll_screenshot(&mut self) -> bool {
+        let Some((since, _)) = &self.pending_image else {
+            return false;
+        };
+        if since.elapsed().as_secs() >= 60 {
+            self.pending_image = None;
+            self.say(t!("cancelled"));
+            return true;
+        }
+        if matches!(self.state, State::Open(_)) {
+            let (_, image) = self.pending_image.take().unwrap();
+            return self.review_screenshot(image);
+        }
+        false
+    }
+
     pub(super) fn start_scan(&mut self) {
         if self.follow_keyring() {
             return;

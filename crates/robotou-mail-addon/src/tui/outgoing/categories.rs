@@ -507,6 +507,13 @@ impl Categories {
                 if !self.dropdown() {
                     lines.push(Line::raw(tr("Click a category to apply or change it.")));
                 }
+                if let Some(target) = p.filing_folder() {
+                    actions.push((lines.len(), KeyCode::Char('m'), None));
+                    lines.push(Line::styled(
+                        format!("[ m · {} → {target} ]", tr("Confirm and move")),
+                        Style::default().fg(Color::Green),
+                    ));
+                }
                 for (key, label) in [
                     (KeyCode::Esc, "Back"),
                     (KeyCode::Char('n'), "New category"),
@@ -813,7 +820,23 @@ impl Categories {
             self.select();
             return Some(false);
         }
+        let filing = matches!(self.mode, Mode::Labels)
+            && code == KeyCode::Char('m')
+            && k.modifiers.is_empty();
+        if filing
+            && (k.kind != ratatui::crossterm::event::KeyEventKind::Press
+                || self.panel.filing_folder().is_none()
+                || open
+                    .pending_mutations
+                    .iter()
+                    .any(|m| m.account_index == index && m.action_kind == "move messages"))
+        {
+            return Some(false);
+        }
         let edit = match (&mut self.mode, code) {
+            (Mode::Labels, _) if filing => Edit::Label {
+                name: self.panel.category()?.to_owned(),
+            },
             (Mode::Rules, KeyCode::Char('a')) if !self.panel.rules.is_empty() => {
                 if !self.panel.automation.enabled.contains(&self.at) {
                     if !self.panel.rules.get(self.at)?.rule.paused {
@@ -994,6 +1017,9 @@ impl Categories {
         };
         let earlier = matches!(edit, Edit::Earlier { .. });
         let saved = matches!(edit, Edit::Save { .. });
+        let destination = filing
+            .then(|| self.panel.filing_folder().map(str::to_owned))
+            .flatten();
         self.panel = local.categories_for(
             &self.message,
             &r.raw,
@@ -1009,6 +1035,29 @@ impl Categories {
         r.layout.category = badge(&self.panel);
         r.layout.width = 0;
         r.layout.category_hit = None;
+        if let Some(to) = destination {
+            if mailbox
+                .folders
+                .iter()
+                .any(|f| f.name == r.folder && f.shown == to)
+            {
+                return Some(true);
+            }
+            if !mailbox.worker.send(Request::Move {
+                ensure_category: true,
+                junk: None,
+                batch: None,
+                folder: r.folder.clone(),
+                uid_validity: r.uid_validity,
+                uids: vec![r.uid],
+                to,
+            }) {
+                return None;
+            }
+            MailPane::track_mutation(open, index, "move messages");
+            open.view = View::List;
+            return Some(true);
+        }
         if close {
             return Some(true);
         }

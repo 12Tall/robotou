@@ -11,6 +11,7 @@ struct Proposal {
     place: CommandPlace,
     generation: u64,
     review: Review,
+    scope: [u8; 32],
     target: String,
 }
 
@@ -66,16 +67,23 @@ impl App {
             &place.root,
             place.windows,
             place.link.instance_id(),
-            generation,
-            input,
+            (!place.local).then_some(generation),
         ))
         .map_err(|_| changed())?;
+        let scope = Sha256::digest(bytes).into();
+        let bytes = serde_json::to_vec(&(scope, generation, input)).map_err(|_| changed())?;
         Ok(Proposal {
+            scope,
             place,
             generation,
             review: Review::Command(Sha256::digest(bytes).into()),
             target,
         })
+    }
+
+    pub(crate) fn shell_scope(&self) -> Result<([u8; 32], String, String), String> {
+        let p = self.command_proposal(&serde_json::json!({"command":"scope"}))?;
+        Ok((p.scope, p.target, p.place.root))
     }
 
     pub(crate) fn command_review(&self, input: &Value) -> (Vec<String>, Option<Review>) {
