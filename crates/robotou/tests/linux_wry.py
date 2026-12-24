@@ -25,6 +25,7 @@ def live(env, source, checks):
             if header == b"\n":
                 return {}, b""
             info = json.loads(header)
+            frame.resume = info.get("resume")
             assert (info["width"], info["height"]) == (1024, 680), info
             pixels = child.stdout.read(1024 * 680 * 4)
             assert len(pixels) == 1024 * 680 * 4
@@ -76,6 +77,63 @@ def interactive(env):
             raise AssertionError("static document kept emitting pixels")
 
     live(env, source, checks)
+
+    form = """<style>body{margin:0;height:2600px}input{display:block;height:64px;box-sizing:border-box;margin:0}button{height:46px}</style>
+        <input id="topic"><input type="password"><input autocomplete="off">
+        <input type="checkbox"><button onclick="if(topic.value==='abc测试' &&
+          document.querySelector('[type=checkbox]').checked && !window.changed)
+          this.id='restored'">check</button>
+        <script>oninput=()=>window.changed=true</script>""".encode()
+    saved = None
+
+    def edit(frame, click):
+        nonlocal saved
+        frame()
+        for y, text in [(30, "abc测试"), (95, "private"), (165, "excluded")]:
+            click(12, y)
+            frame([{"t":"paste", "text":text}])
+        click(6, 224)
+        frame([{"t":"jump","y":450}])
+        saved = frame.resume
+        assert "private" not in saved and "excluded" not in saved
+        assert json.loads(saved)[1] == 450 and len(json.loads(saved)[2]) == 2
+
+    def reopen(frame, click):
+        frame()
+        assert frame.resume is None
+        frame([{"t":"restore","saved":saved}])
+        assert json.loads(frame.resume) == json.loads(saved)
+        frame([{"t":"jump","y":0}])
+        assert 'restored' in click(16, 277)[0]
+
+    live(env, form, edit)
+    live(env, form, reopen)
+
+    panel = b"""<style>body{margin:0}section{overflow:auto;width:260px;height:140px}
+        div{height:800px;width:720px}</style><main id="page">
+        <section id="pane"><div></div></section></main>"""
+
+    def scroll_panel(frame, click):
+        nonlocal saved
+        frame()
+        frame([{"t":"wheel","x":64,"y":60,"dy":240,"dx":120}])
+        saved = frame.resume
+        assert json.loads(saved)[3] == [["pane", ["SECTION", "page", ""], 120, 240]]
+
+    def restore_panel(frame, click):
+        frame()
+        frame([{"t":"restore","saved":saved}])
+        assert json.loads(frame.resume) == json.loads(saved)
+
+    def changed_panel(frame, click):
+        frame()
+        frame([{"t":"restore","saved":saved}])
+        assert not json.loads(frame.resume)[3]
+
+    live(env, panel, scroll_panel)
+    live(env, panel, restore_panel)
+    live(env, panel.replace(b'page', b'changed'), changed_panel)
+    live(env, panel + b'<div id="pane"></div>', changed_panel)
 
     # Probe the real prototype without hard-coding the browser's font metrics.
     prototype = (ROOT / "docs/architecture/workspace-ux.html").read_bytes()

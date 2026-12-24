@@ -276,8 +276,15 @@ pub(super) fn write_header(
     width: usize,
     height: usize,
 ) -> Result<()> {
-    let (mut links, positions, pages): (Vec<serde_json::Value>, Vec<(String, u32)>, u32) =
-        serde_json::from_str(metrics)?;
+    #[derive(serde::Deserialize)]
+    struct Metrics(
+        Vec<serde_json::Value>,
+        Vec<(String, u32)>,
+        u32,
+        #[serde(default)] Option<String>,
+    );
+    let Metrics(mut links, positions, pages, resume) = serde_json::from_str(metrics)?;
+    let resume = resume.filter(|s| s.len() <= 8192);
     let mut anchors: BTreeMap<_, _> = positions
         .into_iter()
         .take(256)
@@ -287,7 +294,7 @@ pub(super) fn write_header(
     links.retain(|l| l["href"].as_str().is_some_and(|s| s.len() <= 8192));
     loop {
         let header = serde_json::to_vec(
-            &json!({"width":width,"height":height,"pages":pages,"links":links,"anchors":anchors}),
+            &json!({"width":width,"height":height,"pages":pages,"links":links,"anchors":anchors,"resume":resume}),
         )?;
         if header.len() < 256 * 1024 {
             out.write_all(&header)?;

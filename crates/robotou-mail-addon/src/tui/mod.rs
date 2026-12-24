@@ -267,6 +267,7 @@ enum Part {
 pub enum Go {
     /// Resolve the sender when the vault opens.
     New,
+    Contact(String),
     Folder {
         account: String,
         folder: String,
@@ -1222,7 +1223,15 @@ impl MailPane {
 
     /// Shows what was asked for, now or once the vault is open. A message being written stays.
     fn go(&mut self, go: Go) {
-        let go = if go == Go::New {
+        let mut recipient = String::new();
+        let go = if matches!(go, Go::New | Go::Contact(_)) {
+            if let Go::Contact(address) = &go {
+                if !matches!(self.state, State::Open(_)) {
+                    self.go = Some(go);
+                    return;
+                }
+                recipient = address.clone();
+            }
             // Reopening a draft must not replace even an empty reply, dismiss a
             // confirmation, or interrupt another form.
             if let State::Open(open) = &self.state {
@@ -1315,8 +1324,15 @@ impl MailPane {
                 });
                 self.say(t!("opening…"));
             }
-            Go::Compose { .. } => self.compose(index, Draft::default(), None),
-            Go::AddAccount | Go::New => {}
+            Go::Compose { .. } => self.compose(
+                index,
+                Draft {
+                    to: recipient,
+                    ..Draft::default()
+                },
+                None,
+            ),
+            Go::AddAccount | Go::New | Go::Contact(_) => {}
         }
     }
 
@@ -1347,6 +1363,29 @@ impl MailPane {
 
     fn ask(&mut self, command: &str, args: Vec<String>) {
         self.asks.push((command.to_string(), args));
+    }
+
+    // Only the parsed From mailbox of the active reader. Display strings,
+    // Reply-To and a neighbouring list selection are not identity evidence.
+    fn sender_address(&self) -> Option<&str> {
+        if self.part != Part::Whole
+            || self.region != MailRegion::Content
+            || !self.pane_actions_available()
+        {
+            return None;
+        }
+        let [sender] = self.current_reading()?.message.from.as_slice() else {
+            return None;
+        };
+        let address = sender.address.trim();
+        let (user, domain) = address.split_once('@')?;
+        (!user.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && address.len() <= 320
+            && !address.contains([',', ';', '<', '>', ':'])
+            && !address.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .then_some(address)
     }
 
     fn pane_actions_available(&self) -> bool {
@@ -6397,6 +6436,13 @@ impl Pane for MailPane {
                 };
                 dest.push(item("", &format!("mail.export {count}"), &label));
             }
+            if self.sender_address().is_some() {
+                more.push(item(
+                    "",
+                    "mail.sender_contact",
+                    "Open sender in address book",
+                ));
+            }
             main.extend(delete);
         }
         if matches!(open.view, View::List) {
@@ -7286,6 +7332,22 @@ impl Pane for MailPane {
             && !matches!(id, "mail.lock" | "mail.paste")
         {
             return false;
+        }
+        if id == "mail.sender_contact" && args.is_empty() {
+            if self.keyring.touch_generation(self.seen) {
+                if let Some(address) = self.sender_address() {
+                    ctx.run("personal.sender_contact", vec![address.to_owned()]);
+                }
+            }
+            return true;
+        }
+        if id == "personal.contact_mail" && self.part == Part::Whole {
+            let [address] = args else { return false };
+            self.follow_keyring();
+            self.last_key = Instant::now();
+            self.keyring.touch();
+            self.go(Go::Contact(address.clone()));
+            return true;
         }
         if id == "mail.export" && args.len() == 1 {
             return args[0]

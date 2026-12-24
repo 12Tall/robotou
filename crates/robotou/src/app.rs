@@ -559,6 +559,13 @@ pub struct App {
     pub(crate) browser_config: String,
     /// Validated file-preview commands from the user's `config.toml`.
     #[cfg(feature = "desktop")]
+    #[cfg(target_os = "linux")]
+    pub(crate) markdown_parent: Option<u32>,
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    pub(crate) markdown_pointer: (u16, u16),
+    #[cfg(feature = "desktop")]
+    pub(crate) markdown_window: std::sync::Weak<winit::window::Window>,
+    #[cfg(feature = "desktop")]
     pub(crate) markdown_edits: Vec<crate::webview::editor::MarkdownEdit>,
     pub(crate) preview_settings: crate::preview::Settings,
     /// App-thread bridge for isolated web preview/editor sessions.
@@ -782,6 +789,13 @@ impl App {
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
+            #[cfg(feature = "desktop")]
+            #[cfg(target_os = "linux")]
+            markdown_parent: None,
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            markdown_pointer: (0, 0),
+            #[cfg(feature = "desktop")]
+            markdown_window: Default::default(),
             #[cfg(feature = "desktop")]
             markdown_edits: Vec::new(),
             preview_settings: crate::preview::Settings::default(),
@@ -2075,7 +2089,7 @@ impl App {
     }
 
     pub(crate) fn process_requests(&mut self, requests: Vec<Request>) {
-        self.process_requests_from(None, requests);
+        self.process_requests_from(None, None, requests);
     }
 
     pub(crate) fn process_pane_requests(&mut self, pane_id: PaneId, requests: Vec<Request>) {
@@ -2095,16 +2109,68 @@ impl App {
                 let module = pane.map_or("Workspace", |p| crate::notices::pane_module(&p.kind()));
                 (pane_id, key, label, module)
             });
-        self.process_requests_from(source, requests);
+        self.process_requests_from(Some(pane_id), source, requests);
     }
 
     fn process_requests_from(
         &mut self,
+        origin: Option<PaneId>,
         source: Option<(PaneId, String, String, &'static str)>,
         requests: Vec<Request>,
     ) {
         for request in requests {
             match request {
+                // Only the visible source pane can hand off a draft. Do not route
+                // contact addresses or memo titles through command history.
+                Request::Run { command, args }
+                    if matches!(
+                        command.as_str(),
+                        "personal.open_task"
+                            | "personal.open_event"
+                            | "personal.sender_contact"
+                            | "personal.memo_event"
+                            | "personal.memo_task"
+                            | "personal.contact_mail"
+                            | "personal.event_source"
+                            | "personal.task_source"
+                    ) =>
+                {
+                    let (source, target) = match command.as_str() {
+                        "personal.sender_contact" => ("mail", "contacts"),
+                        "personal.memo_event" | "personal.open_event" => ("memo", "calendar"),
+                        "personal.memo_task" | "personal.open_task" => ("memo", "todo"),
+                        "personal.event_source" => ("calendar", "memo"),
+                        "personal.task_source" => ("todo", "memo"),
+                        _ => ("contacts", "mail"),
+                    };
+                    let count = if source == "memo" { 2 } else { 1 };
+                    if args.len() == count
+                        && origin.is_some()
+                        && self.modal_pane() == origin
+                        && self.addon_launcher_open(source, source)
+                        && crate::addons::is_enabled(source)
+                    {
+                        if !crate::addons::is_enabled(target) {
+                            self.notify(t!("The {addon} add-on is disabled.", addon = target));
+                            continue;
+                        }
+                        if let (Some(addon), Some(descriptor), Some(host)) = (
+                            crate::addons::id(target),
+                            crate::addons::launcher(target, target),
+                            Self::host_addon_launcher(target, target),
+                        ) {
+                            self.open_modal(host);
+                            if let Err(error) = self.open_addon_main(
+                                &addon,
+                                &descriptor.id,
+                                command.as_str(),
+                                &args,
+                            ) {
+                                self.alert(error.to_string());
+                            }
+                        }
+                    }
+                }
                 Request::Run { command, args } => self.run_command(command.as_str(), args),
                 Request::Confirm(confirm) => self.ask(confirm),
                 Request::Job(job) => self.add_job(job),

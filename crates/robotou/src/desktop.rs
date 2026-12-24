@@ -208,6 +208,7 @@ impl View {
                 .draw(|f| ui::render_window(f, app, titlebar.as_mut()))
         });
         let grid = result?.buffer;
+        app.position_markdown(&self.window, cell, padding as u16);
         let cursor = caret.get().map(|pos| compose.layout(pos, cols));
         if let Some(layout) = &cursor {
             let c = layout.anchor;
@@ -235,6 +236,8 @@ impl View {
         if let (Some(bar), Some(title)) = (&mut self.bar, titlebar) {
             bar.paint(&mut frame, cell, title.drag);
         }
+        #[cfg(target_os = "linux")]
+        app.paint_markdown(&mut frame, w.get() as usize);
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))?;
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
@@ -275,6 +278,9 @@ impl Desktop<'_> {
         }
         self.hidden = false;
         if let Some(view) = &self.window {
+            if self.app.markdown_window.upgrade().is_some() {
+                view.window.set_visible(true);
+            }
             view.window.set_minimized(false);
             view.window.focus_window();
             view.window.request_redraw();
@@ -302,6 +308,17 @@ impl Desktop<'_> {
             {
                 pane.set_preview_visible(false);
             }
+        }
+        if self.desk.has_markdown_window(self.app) && !self.app.markdown_wayland() {
+            if let Some(view) = &self.window {
+                view.window.set_visible(false);
+            }
+            self.hidden = true;
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.app.markdown_parent = None;
         }
         if let Some(view) = self.window.take() {
             let size = view.window.inner_size();
@@ -332,6 +349,11 @@ impl Desktop<'_> {
         }
     }
     fn send(&mut self, events: &ActiveEventLoop, event: Option<Event>) {
+        #[cfg(target_os = "linux")]
+        if event.as_ref().is_some_and(|e| self.app.markdown_input(e)) {
+            self.invalidate();
+            return;
+        }
         match run::advance(self.app, self.desk, event) {
             Step::Exit => events.exit(),
             Step::Switch => {
@@ -488,6 +510,10 @@ impl ApplicationHandler for Desktop<'_> {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.app.markdown_pointer = (position.x as u16, position.y as u16);
+                }
                 let Some((cw, ch)) = graphics::cell_size() else {
                     return;
                 };
@@ -567,6 +593,17 @@ impl ApplicationHandler for Desktop<'_> {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if Instant::now() >= self.next {
+            // WebKit queues asynchronous destruction after the last editor
+            // closes. Pump once per desktop tick, even with no open views.
+            #[cfg(target_os = "linux")]
+            if gtk::is_initialized_main_thread() {
+                for _ in 0..32 {
+                    if !gtk::events_pending() {
+                        break;
+                    }
+                    gtk::main_iteration_do(false);
+                }
+            }
             self.send(events, None);
             if events.exiting() {
                 return;

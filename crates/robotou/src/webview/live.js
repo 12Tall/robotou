@@ -4,6 +4,10 @@ events => {
   const doc = document;
   const state = globalThis.__robotouPreviewState ||= { dirty: true };
   if (!state.observer) {
+    state.edits = new WeakSet();
+    const edited = e => { state.edits.add(e.target); state.dirty = true; };
+    doc.addEventListener('input', edited, true);
+    doc.addEventListener('change', edited, true);
     const changed = () => { state.dirty = true; };
     state.observer = new MutationObserver(changed);
     state.observer.observe(doc, {subtree:true, childList:true, attributes:true, characterData:true});
@@ -118,9 +122,87 @@ events => {
     }
     fire(n,KeyboardEvent,'keyup',key);
   }
+  // Retain only edited ordinary controls from this document. Never replay
+  // events, scripts or submissions. Match both position and field identity.
+  function field(n, index) {
+    if (!n || !['text','search','textarea','checkbox','radio','range','select-one'].includes(n.type)
+        || n.disabled || n.readOnly || n.closest('[hidden], [inert]')
+        || n.form?.autocomplete === 'off' || (n.autocomplete && n.autocomplete !== 'on')
+        || /password|passwd|secret|token|pin|otp|credit|card|cvv/i.test(n.id+' '+n.name)
+        || n.id.length + n.name.length > 128) return null;
+    return JSON.stringify([index,n.type,n.id,n.name]);
+  }
+  const checked = n => n.type==='checkbox' || n.type==='radio';
+  // Only uniquely named containers can survive a rebuild. A sibling index
+  // would silently apply the offset to another panel after a layout change.
+  function panels() {
+    const byId = new Map(), nodes = doc.querySelectorAll('[id]');
+    if (nodes.length>4096) return byId;
+    for (const n of nodes) {
+      if (!n.id || n.id.length>128) continue;
+      byId.set(n.id,byId.has(n.id)?null:n);
+    }
+    return byId;
+  }
+  function panelKey(n) {
+    if (!n || n===doc.scrollingElement || !(n instanceof HTMLElement) ||
+        n.matches('input,textarea,select') || n.isContentEditable ||
+        n.closest('[hidden],[inert]')) return null;
+    const css=getComputedStyle(n);
+    if (!/^(auto|scroll)$/.test(css.overflowX) && !/^(auto|scroll)$/.test(css.overflowY)) return null;
+    return [n.tagName,n.parentElement?.id||'',n.getAttribute('role')||''];
+  }
+  function capture() {
+    const rows = [], nodes = doc.querySelectorAll('input,textarea,select');
+    let remaining = 7500;
+    for (let i=0; i<Math.min(nodes.length,512) && rows.length<64; ++i) {
+      const n=nodes[i];
+      if (!state.edits.has(n)) continue;
+      const key=field(n,i);
+      if (!key) continue;
+      const value=checked(n)?n.checked:n.value;
+      if (value.length>2048) continue;
+      const row = [i,key,value], size = new TextEncoder().encode(JSON.stringify(row)).length;
+      if (size>remaining) continue;
+      remaining-=size;
+      rows.push(row);
+    }
+    const offsets=[];
+    for (const [id,n] of panels()) {
+      if (!n || (!n.scrollTop && !n.scrollLeft)) continue;
+      const key=panelKey(n);
+      if (!key) continue;
+      const entry=[id,key,n.scrollLeft,n.scrollTop];
+      const size=new TextEncoder().encode(JSON.stringify(entry)).length;
+      if (size>remaining) continue;
+      offsets.push(entry);
+      remaining-=size;
+      if (offsets.length===32) break;
+    }
+    return JSON.stringify([scrollX,scrollY,rows,offsets]);
+  }
+  function restore(saved) {
+    const [x,y,rows,offsets=[]]=JSON.parse(saved), nodes=doc.querySelectorAll('input,textarea,select');
+    for (const [i,key,value] of rows) {
+      const n=nodes[i];
+      if (!key || field(n,i)!==key) continue;
+      if (checked(n)) n.checked=value;
+      else n.value=value;
+      state.edits.add(n);
+    }
+    const current=panels();
+    for (const [id,key,left,top] of offsets) {
+      const n=current.get(id), actual=panelKey(n);
+      if (actual && JSON.stringify(actual)===JSON.stringify(key) &&
+          Number.isFinite(left) && Number.isFinite(top)) n.scrollTo({left,top,behavior:'instant'});
+    }
+    window.scrollTo({left:x,top:y,behavior:'instant'});
+  }
+  if (events.length) state.interacted=true;
   for (const e of events) {
     try {
-      if (e.t==='blur') { doc.activeElement?.blur(); state.down=null; }
+      if (e.t==='restore') restore(e.saved);
+      else if (e.t==='blur') { doc.activeElement?.blur(); state.down=null; }
       else if (e.t==='jump') window.scrollTo(0,e.y);
       else if (e.t==='key'||e.t==='paste') keyboard(e);
       else pointer(e);
@@ -143,5 +225,5 @@ events => {
       if(links.length===256) break outer;
     }
   }
-  return JSON.stringify([links,anchors,0]);
+  return JSON.stringify([links,anchors,0,state.interacted?capture():null]);
 }

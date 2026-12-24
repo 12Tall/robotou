@@ -476,6 +476,14 @@ pub(crate) struct Desk {
 
 impl Desk {
     #[cfg(feature = "desktop")]
+    pub(crate) fn has_markdown_window(&self, app: &App) -> bool {
+        self.parked
+            .iter()
+            .chain([app])
+            .any(|a| !a.markdown_edits.is_empty())
+    }
+
+    #[cfg(feature = "desktop")]
     pub(crate) fn tray_notices<'a>(
         &'a self,
         app: &'a App,

@@ -210,8 +210,12 @@ You can also run `screenshot` or rebind `screen.capture` in the keymap. Requires
 On the desktop, opening Markdown, HTML, PDF or a supported image previews it in the editor area.
 Choose **Edit source** in the Files menu for Markdown or HTML.
 For Markdown, choose **Edit Markdown visually** or press **v** in a Markdown preview.
-The desktop editing window uses the same toolbar as memos. **Ctrl+M** toggles source.
-**Ctrl+S** applies the draft to the original editor tab. Save there to write the local file or sync over SSH.
+On the desktop, visual editing opens inside the original editor pane. **Esc** exits visual editing.
+Close the visual editor before closing its tab. Unsaved edits prompt for confirmation.
+Memos keep their own window.
+The toolbar is shared with memos. **Ctrl+M** toggles source.
+**Ctrl+S** saves through the original editor tab. It checks the file on disk before writing.
+For SSH, the first confirmation covers the workspace copy. Check the main window for the host sync result.
 Keep that tab selected and unchanged. If it changes, copy your draft and compare it with the current source.
 Visual editing accepts up to 1 MiB. Documents that cannot round-trip stay in source mode.
 
@@ -452,6 +456,11 @@ The bottom of the screen holds keyboard hints and the **status bar**, with click
 
 The second status row monitors the active workspace host. Click its readings to open **Host monitor**.
 F5 refreshes the sample. Tab switches actions, Enter runs the selected action and Esc closes the card.
+In an SSH workspace the card and tooltip show the server version, protocol and metrics capability
+from the existing connection. An offline connection and a missing sensor are reported separately.
+When space allows, **CPU trend** and **Memory trend** show up to 24 samples, oldest on the left.
+The range is the minimum and maximum shown. A dot means no reading. A trend needs two valid readings.
+The card reuses existing samples in memory. Changing workspace roots or SSH connections clears the history.
 
 - **Disk** shows the share of the workspace filesystem in use. The card shows used, total and available space.
   The read and write rates cover the whole host. Free space reserved by the filesystem may be unavailable to your account.
@@ -1425,6 +1434,13 @@ Press **j** or click **Disable scripts** or **Run scripts** to change this for t
 Robotou supplies explicitly linked assets, including local `.js` and `.mjs` files.
 Page scripts cannot fetch network resources or read files directly.
 The [preview](architecture/desktop-workspace-ux-preview.png) supports buttons, form input, pointer drags and scrolling.
+When you resize a pane or return to a tab, the scripted preview restores the last rendered
+page scroll position and edits to ordinary text fields, checkboxes, radio buttons, sliders and single selects.
+This is a temporary snapshot in tab memory (up to 8 KiB, 64 edits among the first 512 controls).
+Password and file inputs and fields with autocomplete disabled are excluded. Refreshing, toggling
+scripts or closing the tab clears it. Page scripts restart. Custom JavaScript state is lost.
+Up to 32 nested scrolling containers share the snapshot budget. Restoration requires a unique
+element ID and a matching tag, role and parent ID. Pages with over 4,096 IDs skip this step.
 Press **Esc** after typing to restore the preview shortcuts. Embedded scripts receive synthetic events.
 Native browser dialogs, downloads and actions that require trusted browser input remain unavailable.
 Markdown, memos and mail keep page scripts disabled.
@@ -4088,6 +4104,18 @@ Relative memo images load automatically only in local workspaces.
 Memo previews never fetch network images or read SSH workspace files. Embedded images work offline.
 Without a desktop renderer, the full memo remains scrollable as basic Markdown with formula source.
 
+With Tasks or Calendar enabled, open the memo actions menu and choose **Create task from memo title**
+or **Create event from memo title**. Only the title goes into the new form. Check the date and time,
+then press **Ctrl+S** to save or **Esc** to leave. Existing forms keep their edits.
+Saving a new task or event also records the source memo ID in the local planner database.
+With Memos enabled, select the saved item and choose **Open source memo** in the actions menu.
+Renaming the memo preserves the link. If the memo was deleted, the action reports it as unavailable.
+Deleting the task or event removes the link. Existing tasks and events are not matched by title.
+
+In a memo preview, choose **Linked tasks and events**. The list shows current dates and task status.
+Click a row or use the arrow keys and Enter to open the item, even after completion or rescheduling.
+Press Esc or click the list heading to return to the memo.
+
 Choose **Actions → Add memo ID to Agent draft** to append a summary request to the [active Agent draft](architecture/desktop-memo-agent.png).
 The request contains the memo ID and leaves the title and body out. Review the entire draft before pressing
 **Enter** to send it. The Agent needs separate approval to read the body. Press **Esc** to deny that request.
@@ -4095,9 +4123,15 @@ The request contains the memo ID and leaves the title and body out. Review the e
 The [Linux editor](architecture/desktop-memo.png) opens on demand in a separate local window.
 Use **Image** or **File** in either Markdown editor to insert a path or HTTP(S) URL and an optional label.
 Paths in files start at the document directory. Memo paths start at the workspace root.
-The editor loads existing PNG, JPEG, WebP and GIF references when opened (up to 16 references and 2 MiB).
-New image paths show a label until you reopen or preview. Use **File** for a clickable link to a remote image.
-Paste a PNG, JPEG, GIF or WebP up to 700 KiB to embed it in the Markdown, including a memo's SQLite body.
+Choose **Browse** to list files under the document directory in local and SSH workspaces.
+Local memos use the workspace root. The list follows project ignore rules and scans up to 4,096 entries.
+Type to filter, then press Down and Enter to pick a path. You can also enter a path manually.
+The picker shows up to 100 results and caches the list until the editor closes.
+The editor loads existing and newly inserted PNG, JPEG, WebP and GIF references in the background.
+Each request allows 16 paths and 2 MiB. Each editor window allows 128 file reads and 32 MiB in total.
+Use **File** for a clickable link to a remote image. A memo in an SSH workspace never lists or fetches remote files automatically.
+Paste an image up to 700 KiB to embed it in Markdown or a memo’s SQLite body.
+WebViews that deliver dropped image files can also insert them by drag and drop.
 
 Use the toolbar for headings, bold, italic, lists and code. Type `$x^2$` for inline math or
 `$$x^2$$` on a separate line for display math. Click a formula to [edit its LaTeX](architecture/desktop-memo-formula.png).
@@ -4500,6 +4534,18 @@ The name is required. Use a local JPEG or PNG for the avatar. For a company or r
 press **Ctrl+Space**, select with arrows, then press **Tab** to accept.
 Use **Add field** for a custom field such as QQ or a license plate, **Add relationship** for a relationship,
 and **Remove pair** to remove the selected pair. **Ctrl+S** saves and **Esc** returns.
+
+With Mail enabled, select a contact with an email address and choose **Write email to contact**.
+The composer uses the current account. Unlock Mail if prompted. Only the recipient is filled in.
+An existing draft stays open with its original recipients. Review the address before sending.
+
+While reading a message, choose **More → Open sender in address book**.
+This uses a single From address. Display names and Reply-To addresses are ignored.
+An unknown address opens a new contact form. Save it only if you want to keep the contact.
+
+If several contacts share the address, select one and choose **Prefer this contact for this email address**.
+The choice survives a restart. Use **Clear preferred sender contact** to see all matches again.
+Changing the preferred contact's email or deleting the contact clears the choice.
 
 Choose **Contact QR** to show a vCard QR code. It includes the name, phone, email, organization,
 job title and address. Custom fields, relationships and photos stay private.

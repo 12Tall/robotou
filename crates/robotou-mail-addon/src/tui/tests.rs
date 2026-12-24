@@ -6345,3 +6345,53 @@ fn reader_click_opens_the_whole_wrapped_url_once_and_skips_headers() {
     pane.handle_mouse(click, &mut ctx);
     assert_eq!(*OPENED.lock().unwrap(), [url]);
 }
+
+#[test]
+fn contact_mail_only_prefills_recipient_and_preserves_existing_draft() {
+    let mut pane = MailPane::reading_for_test("original".into());
+    let mut ctx = Ctx::new();
+    for address in ["one@example.org", "two@example.org"] {
+        assert!(pane.run_command("personal.contact_mail", &[address.into()], &mut ctx));
+        let View::Compose(c) = &pane.open_mut().unwrap().view else {
+            panic!("no compose form")
+        };
+        assert_eq!(c.form.get(TO), "one@example.org");
+        assert_eq!(c.form.get(SUBJECT), "");
+        assert!(!c.sending);
+    }
+    assert!(ctx.take_requests().is_empty());
+}
+
+#[test]
+fn sender_contact_uses_only_the_current_reader_single_from_address() {
+    let (_dir, mut pane) = reading_pane("private message text");
+    let sender = message::Mailbox {
+        name: "Display name".into(),
+        address: "sender@example.org".into(),
+    };
+    let View::Read(r) = &mut pane.open_mut().unwrap().view else {
+        panic!()
+    };
+    r.message.from.push(sender.clone());
+    r.message.reply_to.push(message::Mailbox {
+        name: String::new(),
+        address: "reply@example.net".into(),
+    });
+    let mut ctx = Ctx::new();
+    assert!(pane
+        .context_menu()
+        .iter()
+        .any(|m| m.command.as_str() == "mail.sender_contact"));
+    assert!(pane.run_command("mail.sender_contact", &[], &mut ctx));
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::Request::Run{command,args}] if command.as_str()=="personal.sender_contact" && args==&["sender@example.org"])
+    );
+    pane.region = MailRegion::List;
+    assert!(pane.sender_address().is_none());
+    pane.region = MailRegion::Content;
+    let View::Read(r) = &mut pane.open_mut().unwrap().view else {
+        panic!()
+    };
+    r.message.from.push(sender);
+    assert!(pane.sender_address().is_none());
+}

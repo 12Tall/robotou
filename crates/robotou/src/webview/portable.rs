@@ -86,6 +86,7 @@ enum Event {
     Loaded,
     Input(Option<String>),
     Message(String),
+    Script(String),
     Measured(String),
     Image(Option<Vec<u8>>),
 }
@@ -238,6 +239,12 @@ impl App {
                     web.evaluate_script("window.requestMemoClose()")?;
                     return Ok(false);
                 }
+                let sender = self.proxy.clone();
+                if editor::resource_request(&message, move |script| {
+                    let _ = sender.send_event(Event::Script(script));
+                }) {
+                    return Ok(false);
+                }
                 let reply = editor::save_request(&message).unwrap_or_else(|_| {
                     (
                         false,
@@ -264,6 +271,7 @@ impl App {
                     serde_json::json!(reply)
                 ))?;
             }
+            Event::Script(script) => web.evaluate_script(&script)?,
             Event::Measured(value) => {
                 let View::Preview { width, .. } = self.view else {
                     anyhow::bail!("not a preview")

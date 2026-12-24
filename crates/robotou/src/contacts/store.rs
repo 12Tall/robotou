@@ -12,6 +12,9 @@ pub(super) const SCHEMA: &str = "PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS people(
  id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL DEFAULT 1,
  fields TEXT NOT NULL, extras TEXT NOT NULL, avatar BLOB);
+CREATE TABLE IF NOT EXISTS sender_defaults(
+ address TEXT COLLATE NOCASE PRIMARY KEY NOT NULL,
+ person INTEGER UNIQUE NOT NULL REFERENCES people ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS links(
  owner INTEGER REFERENCES people ON DELETE CASCADE,
  peer INTEGER REFERENCES people ON DELETE CASCADE,
@@ -196,6 +199,10 @@ pub(super) fn save(db: &Connection, p: &Person, replace: bool) -> Result<i64> {
     if replace {
         tx.execute("UPDATE people SET avatar=? WHERE id=?", params![photo, id])?;
     }
+    tx.execute(
+        "DELETE FROM sender_defaults WHERE person=? AND address<>?",
+        params![id, p.fields[2].trim()],
+    )?;
     tx.execute("DELETE FROM links WHERE owner=?", [id])?;
     for (peer, name) in &p.links {
         tx.execute("INSERT INTO links VALUES(?,?,?)", params![id, peer, name])?;
@@ -208,4 +215,31 @@ pub(super) fn delete(db: &Connection, Key(id, rev): Key) -> Result<()> {
         "DELETE FROM people WHERE id=? AND revision=?",
         params![id, rev],
     )?)
+}
+
+pub(super) fn defaults(db: &Connection) -> Result<std::collections::HashMap<String, i64>> {
+    let mut query = db.prepare("SELECT address,person FROM sender_defaults")?;
+    let pairs = query.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?.to_ascii_lowercase(), r.get(1)?))
+    })?;
+    Ok(pairs.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn prefer(db: &Connection, p: &Person, clear: bool) -> Result<()> {
+    let Key(id, rev) = p.key.context("Missing contact")?;
+    let address = p.fields[2].trim();
+    let count = if clear {
+        db.execute(
+            "DELETE FROM sender_defaults WHERE address=? AND person=?",
+            params![address, id],
+        )?
+    } else {
+        db.execute(
+            "INSERT INTO sender_defaults(address,person)
+            SELECT ?,id FROM people WHERE id=? AND revision=?
+            ON CONFLICT(address) DO UPDATE SET person=excluded.person",
+            params![address, id, rev],
+        )?
+    };
+    personal::changed(count)
 }

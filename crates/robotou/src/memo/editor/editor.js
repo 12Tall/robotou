@@ -63,6 +63,7 @@ main{flex:1;min-height:0;display:flex}.stage{flex:1;min-width:0;overflow:auto}
 .tiptap ul[data-type=taskList]{list-style:none;padding-left:6px}
 .tiptap li[data-type=taskItem]{display:flex;gap:8px}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;max-width:90vw}
+dialog small{color:var(--dim);padding:0 6px}dialog select{display:block;max-width:70vw;width:100%;background:var(--bg);color:var(--text);margin:6px 0}dialog select[hidden]{display:none}
 dialog input{display:block;padding:6px;background:var(--bg);border:1px solid var(--line);width:min(420px,70vw);margin:4px 0 12px}
 .lnk{color:#86caff;text-decoration:underline}::selection{background:#77aeff66}
 .tiptap-mathematics-render{cursor:pointer;border-radius:4px;padding:0 3px;white-space:normal}.tiptap-mathematics-render:hover,.ProseMirror-selectednode{background:#31516c}
@@ -124,7 +125,45 @@ const ImageRef = Node.create({
       ? ['img', {src, alt}]
       : ['span',{class:'lnk',title:src},'▧ ' + (alt || src)];
   },
+  addNodeView: () => ({node}) => {
+    const dom = el('span');
+    imageViews.set(dom, node.attrs); paintImage(dom, node.attrs);
+    return { dom, ignoreMutation: m => m.type !== 'selection', destroy: () => imageViews.delete(dom) };
+  },
 });
+// Repaint image views only: no transaction, undo step or Markdown change.
+const imageViews = new Map(), asked = new Set();
+let asking = null, inserted = '';
+function paintImage(dom, {src, alt}) {
+  const data = images.get(src) || src;
+  dom.replaceChildren(/^data:image\/(png|jpeg|gif|webp);base64,/i.test(data)
+    ? el('img', {src:data, alt})
+    : el('span', {className:'lnk', title:src, textContent:'▧ ' + (alt || src)}));
+}
+function requestImages() {
+  if (!editor || source || asking || asked.size >= 128) return;
+  const want = new Set();
+  editor.state.doc.descendants(node => {
+    const src = node.type.name === 'image' ? node.attrs.src : '';
+    if (src && want.size < 16 && src.length <= 2048 && !/^(data|https?):/i.test(src)
+      && !images.has(src) && !asked.has(src)) want.add(src);
+  });
+  if (!want.size) return;
+  asking = [...want]; asking.forEach(src => asked.add(src));
+  window.ipc.postMessage(JSON.stringify({images:asking}));
+}
+window.memoImages = found => {
+  const sent = asking || []; asking = null;
+  for (const src of sent) if (Object.hasOwn(found, src)) images.set(src, found[src]);
+  for (const [dom, attrs] of imageViews) if (sent.includes(attrs.src)) paintImage(dom, attrs);
+  if (sent.includes(inserted)) {
+    if (!images.has(inserted)) note(zh ? '图片无法显示：须在当前工作区内，PNG/JPEG/GIF/WebP，不超过 2 MiB'
+      : 'Image unavailable: use a workspace PNG/JPEG/GIF/WebP up to 2 MiB', true);
+    inserted = '';
+  }
+  if(waitingToSave){waitingToSave=false;sendPending();}
+  requestImages();
+};
 
 function insertReference(md) {
   if (source) {
@@ -146,6 +185,12 @@ function insertReference(md) {
     }).run();
   }
 }
+let canBrowse=false, paths=null, listing=false, showPaths=null;
+window.memoPaths = result => {
+  paths=Array.isArray(result)?result:[];
+  listing=false;
+  showPaths?.();
+};
 function referenceDialog(image) {
   if (!applyFormula()) return;
   const dialog=el('dialog');
@@ -155,10 +200,41 @@ function referenceDialog(image) {
   const cancel=el('button',{type:'button',textContent:T.cancel});
   const form=el('form',{},el('label',{},zh?'工作区路径或网址':'Workspace path or URL',path),
     el('label',{},zh?'显示文字':'Label',name),submit,cancel);
+  const browse=el('button',{type:'button',textContent:zh?'选择文件…':'Browse…'});
+  const picks=el('select',{size:5,hidden:true});
+  picks.setAttribute('aria-label',zh?'文件列表':'Files');
+  const summary=el('small',{role:'status'});
+  const filter=()=>{
+    if(!paths || !dialog.open || picks.hidden)return;
+    const term=path.value.toLowerCase();
+    const names=paths.filter(p=>(!image||/\.(png|jpe?g|webp|gif)$/i.test(p))&&p.toLowerCase().includes(term)).slice(0,100);
+    picks.replaceChildren(...names.map(p=>el('option',{textContent:p,value:p})));
+    picks.selectedIndex=-1;
+    summary.textContent=names.length?(zh?'输入路径筛选，回车选择':'Filter by path and press Enter to choose'):(zh?'无匹配，请输入路径':'No match. Type a path instead.');
+  };
+  if(canBrowse){
+    form.firstChild.after(browse,summary,picks);
+    browse.onclick=()=>{
+      picks.hidden=false;showPaths=filter;
+      if(paths)filter();
+      else if(!listing){listing=true;window.ipc.postMessage(JSON.stringify({browse:{}}));}
+      if(listing)summary.textContent=zh?'正在读取…':'Loading…';
+      path.focus();
+    };
+    const choose=()=>{
+      if(!picks.value)return;
+      if(!name.value)name.value=picks.value.split('/').pop();
+      path.value=picks.value.replace(/[%?#]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
+      path.setCustomValidity('');picks.hidden=true;summary.textContent='';name.focus();
+    };
+    path.onkeydown=e=>{if(e.key==='ArrowDown'&&!picks.hidden&&picks.options.length){e.preventDefault();picks.focus();picks.selectedIndex=0;}};
+    picks.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();choose();}};
+    picks.onclick=choose;
+  }
   dialog.append(form); document.body.append(dialog);
-  dialog.onclose=()=>{dialog.remove(); if(source) area.focus(); else editor.commands.focus();};
+  dialog.onclose=()=>{if(showPaths===filter)showPaths=null;dialog.remove(); if(source) area.focus(); else editor.commands.focus();};
   cancel.onclick=()=>dialog.close();
-  path.oninput=()=>path.setCustomValidity('');
+  path.oninput=()=>{path.setCustomValidity('');filter();};
   form.onsubmit=e=>{
     e.preventDefault();
     const dest=path.value.trim().replace(/\\/g,'/');
@@ -169,19 +245,29 @@ function referenceDialog(image) {
     const label=(name.value.trim()||dest.split('/').pop()||dest).replace(/[\\[\]]/g,'\\$&');
     const href=dest.replace(/[\s()<>"\[\]]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
     dialog.close();
+    if(image){asked.delete(href);inserted=href;}
     insertReference((image?'!':'')+'['+label+']('+href+')');
   };
   dialog.showModal();path.focus();
 }
-window.addEventListener('paste', e=>{
-  if (!editor || !(stage.contains(e.target)||e.target===area)) return;
-  const file=[...e.clipboardData.files].find(f=>/^image\/(png|jpeg|gif|webp)$/.test(f.type));
-  if(!file)return;
-  e.preventDefault();e.stopPropagation();
+function insertImageFile(file) {
   if(file.size>700*1024){note(zh?'图片过大，请使用图片路径':'Image too large. Insert an image path instead.',true);return;}
   const reader=new FileReader(), target=editor, raw=source;
   reader.onload=()=>{if(target===editor&&raw===source)insertReference('![image]('+reader.result+')');};
+  reader.onerror=()=>note(zh?'无法读取图片':'Could not read image',true);
   reader.readAsDataURL(file);
+}
+for(const type of ['paste','drop'])window.addEventListener(type, e=>{
+  if (!editor || !(stage.contains(e.target)||e.target===area)) return;
+  const file=[...(e.clipboardData||e.dataTransfer).files].find(f=>/^image\/(png|jpeg|gif|webp)$/.test(f.type));
+  if(!file)return;
+  e.preventDefault();e.stopImmediatePropagation();
+  if(type==='drop'&&!source){
+    const hit=editor.view.posAtCoords({left:e.clientX,top:e.clientY});
+    if(hit)editor.commands.setTextSelection(hit.pos);
+  }
+  if(!source&&editor.isActive('codeBlock')){note(T.unsafe,true);return;}
+  insertImageFile(file);
 },true);
 
 const InlineFormula = InlineMath.extend({
@@ -263,7 +349,7 @@ function loadVisual(text) {
   const src = text.replace(/\r\n?/g, '\n');
   const make = content => new Editor({ element: stage, extensions: extensions(), content, contentType: 'markdown',
     editorProps: { attributes: { 'data-placeholder': T.body, 'aria-label': T.body, spellcheck: 'false' }, clipboardTextParser: pasteMarkdown },
-    onUpdate: ({ editor: e }) => { if (e === editor) refresh(); },
+    onUpdate: ({ editor: e }) => { if (e === editor) { refresh(); requestImages(); } },
     onTransaction: ({ editor: e, transaction: tr }) => {
       if (e !== editor) return;
       if (formula?.pos != null && tr.docChanged) { const r = tr.mapping.mapResult(formula.pos); if (r.deleted) closeFormula(); else formula.pos = r.pos; }
@@ -345,8 +431,9 @@ function toggleSource() {
   if (!source) { fill(text); source = valid = true; }
   else if (valid && text === srcText) source = false;
   else { valid = loadVisual(text); source = !valid; if (!valid) note(T.unsafe, true); }
-  refresh(); if (source) area.focus(); else editor.commands.focus();
+  refresh(); requestImages(); if (source) area.focus(); else editor.commands.focus();
 }
+let waitingToSave=false;
 function save() {
   if (!editor || !applyFormula()) return;
   if (pending) { again = true; return; }
@@ -355,6 +442,10 @@ function save() {
     return;
   }
   note(); pending = snapshot(); refresh();
+  if(asking){waitingToSave=true;note(zh?'图片加载后将保存…':'Saving after images load…');return;}
+  sendPending();
+}
+function sendPending() {
   try {
     const message = JSON.stringify(pending);
     window.ipc.postMessage(message);
@@ -370,15 +461,25 @@ window.savedMemo = (ok, message) => {
   if (retry && window.memoDirty) save();
 };
 window.startMemo = data => {
+  // Only the embedded file editor receives tab navigation bindings.
+  if (data.file && data.tabKeys?.length) window.addEventListener('keydown', e => {
+    if (e.isComposing || e.metaKey || e.getModifierState('AltGraph') || document.querySelector('dialog[open]')) return;
+    const entry=data.tabKeys.find(([,key,alt,ctrl,shift]) =>
+      e.key.toLowerCase()===key && e.altKey===alt && e.ctrlKey===ctrl && e.shiftKey===shift);
+    if (!entry) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) window.ipc.postMessage('tab:'+entry[0]);
+  }, true);
   // Use the file preview stylesheet for the writing surface. Keep the toolbar and source view independent.
   const sheet = data.markdownCss.replace(/^body /m, '.stage ').replace(/^article /m, '.tiptap ');
   document.head.append(el('style', { textContent: sheet }));
+  canBrowse=!!data.browse;paths=null;listing=false;showPaths=null;
   images = new Map(Object.entries(data.images || {}));
   zh = !!data?.zh; T = zh ? TEXT.zh : TEXT.en; document.documentElement.lang = zh ? 'zh-CN' : 'en';
   if (data.file) {
     title.readOnly=true;
-    T={...T,save:zh?'应用到编辑器':'Apply to editor',clean:zh?'已同步到编辑器':'In editor',
-      keys:zh?'Ctrl+S 应用到编辑器 · 在主窗口保存文件':'Ctrl+S applies edits · Save the file in the main window'};
+    T={...T,keys:zh?'Ctrl+S 保存文件 · Ctrl+M 切换源码 · Esc 关闭':'Ctrl+S save file · Ctrl+M source · Esc close'};
   }
   title.placeholder = T.title; title.setAttribute('aria-label', T.title); area.setAttribute('aria-label', T.source); field.placeholder = T.field;
   saveButton.textContent = T.save; applyButton.textContent = T.apply; cancelButton.textContent = T.cancel; removeButton.textContent = T.remove; keys.textContent = T.keys;
@@ -391,6 +492,8 @@ window.startMemo = data => {
   const text = String(data?.body ?? ''); crlf = text.includes('\r\n');
   valid = loadVisual(text); source = !valid; fill(text);
   if (!valid) note(T.unsafe, true);
+  asked.clear(); asking = null; inserted = '';
+  editor.state.doc.descendants(node => { if (node.type.name === 'image' && asked.size<16 && node.attrs.src.length<=2048) asked.add(node.attrs.src); });
   saved = snapshot(); refresh();
   if (!titleRaw) title.focus(); else if (source) area.focus(); else editor.commands.focus('start');
 };
@@ -425,7 +528,7 @@ window.addEventListener('keydown', e => {
 
 // The native window close button and Escape share the same draft guard.
 window.requestMemoClose = () => {
-  if (pending || document.querySelector('dialog[open]')) return;
+  if (pending || waitingToSave || document.querySelector('dialog[open]')) return;
   const discard = () => window.ipc.postMessage('discard');
   if (!window.memoDirty) return discard();
   const prompt = el('dialog', {});

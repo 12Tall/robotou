@@ -10560,7 +10560,18 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
         },
     ];
     let rehearsed = Instant::now();
+    // Keep both short interruptions in each isolated run. By default also
+    // exercise both long outages in sequence on the very same workspace.
+    let selected = std::env::var("ROBOTOU_TEST_LONG_OUTAGE").ok();
+    assert!(matches!(
+        selected.as_deref(),
+        None | Some("long-cut" | "long-frozen")
+    ));
+    let mut completed = 0;
     for cycle in cycles {
+        if cycle.long && selected.as_deref().is_some_and(|name| name != cycle.name) {
+            continue;
+        }
         let saved = format!("{}-saved\n", cycle.name);
         let unsaved = format!("{}-unsaved\n", cycle.name);
         let refused_before = fixture.relay.refused_accepts();
@@ -10806,6 +10817,7 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
             relay_baseline,
             &mut times,
         );
+        completed += 1;
         eprintln!(
             "outage rehearsal {}: outage {:.1?}, recovery {:.1?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}, relay {} -> {}",
             cycle.name,
@@ -10939,7 +10951,7 @@ fn cut_and_frozen_connections_to_our_own_sshd_keep_the_remote_workspace() {
     fixture.relay.cut();
     fixture.relay.mend();
     eprintln!(
-        "outage rehearsal: four cycles and a moved address in {:.1?}; max app.tick {:?} over {} ticks; max key {:?} ({}) over {} real keys; quit {quit_took:?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
+        "outage rehearsal: {completed} cycles and a moved address in {:.1?}; max app.tick {:?} over {} ticks; max key {:?} ({}) over {} real keys; quit {quit_took:?}; fds {} -> {}, threads {} -> {}, ssh {} -> {}, bridges {} -> {}",
         rehearsed.elapsed(),
         times.tick,
         times.ticks,
@@ -12605,7 +12617,8 @@ fn visual_markdown_uses_scoped_host_images_and_ignores_external_urls() {
     std::fs::write(host.root.join("src/photo 1.png"), "PNG").unwrap();
     std::fs::write(host.root.join("src/doc.md"), "body").unwrap();
     let path = app.files_root().join("src/doc.md");
-    let images=app.editor_images(&path).unwrap()("![a](photo%201.png) ![b](https://invalid.example/image.png) ![c](../../outside.png) [d](other.png)");
+    let refs=crate::preview::linked::document_images("![a](photo%201.png) ![b](https://invalid.example/image.png) ![c](../../outside.png) [d](other.png)");
+    let images = app.editor_images(&path).unwrap()(refs);
     assert_eq!(images.len(), 1);
     assert_eq!(images["photo%201.png"], "data:image/png;base64,UE5H");
     assert!(
@@ -15480,6 +15493,10 @@ fn connected_workspace_draws_server_disk_and_does_not_reuse_it_after_a_root_chan
         snapshot.metrics.workspace_disk
     };
     assert!(poll(&mut app, &host.root).is_some_and(|d| d.total > 0 && d.used <= d.total));
+    assert!(app
+        .metrics_tooltip_lines()
+        .iter()
+        .any(|s| s.contains("robotou-server") && s.contains(env!("CARGO_PKG_VERSION"))));
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let row = (0..80)
@@ -15489,6 +15506,23 @@ fn connected_workspace_draws_server_disk_and_does_not_reuse_it_after_a_root_chan
         row.contains("♨") && row.contains("▤") && !row.contains("▤ —"),
         "{row}"
     );
+    // A new HostLink starts again at generation one on the same path.
+    let (_second_daemon, replacement) = crate::agent_remote::server_for_tests();
+    replacement.client().unwrap();
+    let old = host
+        .link
+        .lock()
+        .unwrap()
+        .replace(replacement.clone())
+        .unwrap();
+    assert_eq!(old.generation(), replacement.generation());
+    assert!(app.poll_host_metrics());
+    assert!(app.metrics.snapshot.is_none());
+    assert!(poll(&mut app, &host.root).is_some());
+    *host.link.lock().unwrap() = None;
+    assert!(app.poll_host_metrics());
+    assert!(app.metrics.snapshot.is_none());
+    *host.link.lock().unwrap() = Some(replacement);
     assert!(poll(&mut app, &host.root.join("missing")).is_none());
 }
 

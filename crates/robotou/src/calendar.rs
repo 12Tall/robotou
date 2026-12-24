@@ -557,7 +557,27 @@ pub(crate) fn data_root(id: &str) -> Option<PathBuf> {
         .map(|r| r.path)
 }
 
+pub(crate) fn linked_event_label(spec: &str) -> Result<String> {
+    let event = Event::parse(spec)?;
+    Ok(format!("{}  {}", event.local_date(), event.title))
+}
+impl Event {
+    fn local_date(&self) -> NaiveDate {
+        if self.all_day {
+            self.start.date_naive()
+        } else {
+            self.start.with_timezone(&Local).date_naive()
+        }
+    }
+}
+
 impl Board for Calendar {
+    fn reveal_link(&mut self, db: &Connection, source: i64, id: i64) -> Result<()> {
+        let spec:String=db.query_row("SELECT e.spec FROM events e JOIN memo_sources s ON s.item=e.id WHERE s.memo=? AND e.id=?",[source,id],|r|r.get(0))?;
+        self.date = Event::parse(&spec)?.local_date();
+        self.view = 2;
+        Ok(())
+    }
     const ID: &'static str = "calendar";
     const TITLE: &'static str = "Calendar";
     const ICON: &'static str = "▦";
@@ -584,7 +604,10 @@ impl Board for Calendar {
     ];
     const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
-        spec TEXT NOT NULL,last_alert INTEGER)";
+        spec TEXT NOT NULL,last_alert INTEGER);
+        CREATE TABLE IF NOT EXISTS memo_sources(item INTEGER PRIMARY KEY,memo INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS clear_memo_source AFTER DELETE ON events
+        BEGIN DELETE FROM memo_sources WHERE item=OLD.id; END;";
     fn view(&self) -> usize {
         self.view
     }

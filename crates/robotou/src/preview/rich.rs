@@ -91,6 +91,7 @@ impl Picture {
 }
 
 struct Picture {
+    resume: Option<String>,
     anchors: std::collections::HashMap<String, u32>,
     links: Vec<Link>,
     width: u32,
@@ -194,6 +195,7 @@ pub(crate) struct RichPane {
     data: Option<Arc<[u8]>>,
     snapshot: Option<Snapshot>,
     live: Option<live::Live>,
+    live_resume: Option<String>,
     picture: Option<Picture>,
     rendered_request: Option<RenderRequest>,
     resize: Option<(RenderRequest, Instant)>,
@@ -270,6 +272,7 @@ impl RichPane {
             data: None,
             snapshot: None,
             live: None,
+            live_resume: None,
             picture: None,
             rendered_request: None,
             resize: None,
@@ -396,6 +399,9 @@ impl RichPane {
             };
             let events = (kind == Kind::ScriptedHtml).then(|| {
                 let (live, events) = live::Live::new();
+                if let Some(saved) = &self.live_resume {
+                    live.send(serde_json::json!({"t":"restore","saved":saved}));
+                }
                 self.live = Some(live);
                 events
             });
@@ -421,6 +427,7 @@ impl RichPane {
     }
 
     fn invalidate(&mut self) {
+        self.live_resume = None;
         self.discard_pixels();
         self.error = None;
         self.scroll = 0;
@@ -1046,7 +1053,12 @@ impl Pane for RichPane {
             .as_ref()
             .map(|snapshot| (snapshot.request, snapshot.rx.try_recv()));
         match rendered {
-            Some((request, Ok(Ok(picture)))) => {
+            Some((request, Ok(Ok(mut picture)))) => {
+                // The first frame precedes the queued restore event. A resize
+                // during startup must not replace the last interactive frame.
+                if self.live.is_some() && picture.resume.is_some() {
+                    self.live_resume = picture.resume.take();
+                }
                 if self.live.is_none()
                     || self.selected_link.is_some_and(|i| {
                         self.picture
@@ -1285,6 +1297,7 @@ fn rasterize(
                         image::imageops::FilterType::Triangle,
                     );
                     return Ok(Picture {
+                        resume: None,
                         anchors: Default::default(),
                         links: Vec::new(),
                         width: request.0,
@@ -1343,6 +1356,10 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Picture, String> {
     let mut rgba = vec![0; len];
     reader.read_exact(&mut rgba).map_err(|_| invalid())?;
     Ok(Picture {
+        resume: header["resume"]
+            .as_str()
+            .filter(|s| s.len() <= 8192)
+            .map(str::to_owned),
         anchors: serde_json::from_value(header["anchors"].clone()).unwrap_or_default(),
         links: serde_json::from_value(header["links"].clone()).unwrap_or_default(),
         width,
@@ -1573,6 +1590,7 @@ mod tests {
         let mut pane = RichPane::html("document".into(), "".into());
         pane.kind = Kind::Pdf;
         pane.picture = Some(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 1,
@@ -1598,6 +1616,7 @@ mod tests {
             pane.kind = Kind::Pdf;
             pane.page_count = 2;
             pane.picture = Some(Picture {
+                resume: None,
                 anchors: Default::default(),
                 links: Vec::new(),
                 width: 1,
@@ -1638,6 +1657,7 @@ mod tests {
         let mut pane = RichPane::html("mail".into(), "<p>sample</p>".into());
         pane.mail_generation = Some(u64::MAX);
         pane.picture = Some(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 1,
@@ -1673,6 +1693,7 @@ mod tests {
         pane.scroll = 20;
         pane.rendered_request = Some((64, 64, 2));
         pane.picture = Some(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 64,
@@ -1696,6 +1717,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         tx.send(Ok(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 1024,
@@ -1730,6 +1752,7 @@ mod tests {
     fn ready_page() -> RichPane {
         let mut pane = RichPane::html("sample".into(), "<p>same message</p>".into());
         pane.picture = Some(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 800,
@@ -1763,7 +1786,11 @@ mod tests {
         assert!(!pane.scripts_disabled);
         assert_eq!(pane.popup_key(KeyCode::Esc.into(), &mut ctx), Handled::Yes);
         assert!(!pane.wants_esc());
+        pane.live_resume = Some("[0,10,[]]".into());
         pane.set_preview_visible(false);
+        assert_eq!(pane.live_resume.as_deref(), Some("[0,10,[]]"));
+        pane.invalidate();
+        assert!(pane.live_resume.is_none());
         assert!(pane.picture.is_none() && pane.live.is_none() && pane.rendered_request.is_none());
         assert_eq!(inputs.into_iter().count(), 2);
     }
@@ -1891,6 +1918,7 @@ mod tests {
         pane.kind = Kind::Pdf;
         pane.rendered_request = Some((800, 64, 1));
         pane.picture = Some(Picture {
+            resume: None,
             anchors: Default::default(),
             links: Vec::new(),
             width: 1,

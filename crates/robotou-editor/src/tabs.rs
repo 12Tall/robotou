@@ -76,6 +76,13 @@ impl EditorPane {
         if indices.is_empty() {
             return;
         }
+        if indices
+            .iter()
+            .any(|&i| self.visual_edits.contains(&self.buffers[i].identity()))
+        {
+            ctx.notify(t!("Close the visual editor with Esc first."));
+            return;
+        }
         let mut expected = vec![scope.clone(), target.clone()];
         let mut dirty = 0;
         let mut items = Vec::new();

@@ -83,6 +83,7 @@ pub struct EditorPane {
     buffers: Vec<Buffer>,
     // Stable identities survive tab reorder. A read-only placeholder owns the tab until
     // the source is loaded. On an existing buffer only the view changes.
+    visual_edits: std::collections::HashSet<u64>,
     previews: HashMap<u64, (PathBuf, Box<dyn Pane>)>,
     dirty_path_hook: Option<robotou_core::DirtyPathHook>,
     active: usize,
@@ -171,6 +172,7 @@ impl EditorPane {
         EditorPane {
             embedded: false,
             buffers: Vec::new(),
+            visual_edits: Default::default(),
             previews: HashMap::new(),
             dirty_path_hook: None,
             active: 0,
@@ -822,6 +824,15 @@ impl EditorPane {
         self.clipboard.set(text)
     }
 
+    /// Pin the source tab until its external visual editor releases it.
+    pub fn set_visual_edit(&mut self, id: u64, active: bool) {
+        if active {
+            self.visual_edits.insert(id);
+        } else {
+            self.visual_edits.remove(&id);
+        }
+    }
+
     /// The active buffer, if any file is open.
     pub fn active_buffer(&self) -> Option<&Buffer> {
         self.buffers.get(self.active)
@@ -1062,6 +1073,10 @@ impl EditorPane {
         let Some(buf) = self.buffers.get(index) else {
             return;
         };
+        if self.visual_edits.contains(&buf.identity()) {
+            ctx.notify(t!("Close the visual editor with Esc first."));
+            return;
+        }
         if buf.dirty() && !confirmed {
             let item = buf
                 .path
@@ -2402,7 +2417,7 @@ impl Pane for EditorPane {
     fn unsaved_files(&self) -> Vec<String> {
         self.buffers
             .iter()
-            .filter(|b| b.dirty())
+            .filter(|b| b.dirty() || self.visual_edits.contains(&b.identity()))
             .map(Buffer::name)
             .collect()
     }
@@ -2943,6 +2958,26 @@ mod tests {
         assert!(pane.status().unwrap().contains("2 cursors"));
         assert!(pane.run_command("editor.complete", &[], &mut ctx));
         assert!(ctx.take_requests().is_empty());
+    }
+
+    #[test]
+    fn visual_editor_guards_single_and_group_close_until_released() {
+        let mut pane = EditorPane::new();
+        let mut ctx = Ctx::new();
+        pane.handle_event(&PaneEvent::NewSubTab, &mut ctx);
+        let id = pane.active_buffer().unwrap().identity();
+        pane.set_visual_edit(id, true);
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        pane.run_command(
+            "editor.close_files",
+            &["all".into(), id.to_string()],
+            &mut ctx,
+        );
+        assert_eq!(pane.unsaved_files().len(), 1);
+        assert_eq!(pane.buffers().len(), 1);
+        pane.set_visual_edit(id, false);
+        pane.handle_event(&PaneEvent::CloseSubTab, &mut ctx);
+        assert!(pane.buffers().is_empty());
     }
 
     #[test]

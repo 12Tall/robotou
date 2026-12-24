@@ -212,6 +212,7 @@ pub trait Board: Default + 'static {
     fn completed_view(&self) -> bool {
         false
     }
+    fn reveal_link(&mut self, db: &Connection, source: i64, id: i64) -> Result<()>;
     fn view(&self) -> usize;
     fn filter(&mut self) -> Option<&mut String> {
         None
@@ -384,6 +385,7 @@ pub fn exercise<B: Board>(suffix: &str) -> Result<()> {
 // Both halves end at a UTF-8 boundary. Neither editing nor scrolling uses
 // byte offsets as screen columns.
 pub struct Draft {
+    memo_source: Option<i64>,
     destination: Option<crate::calendar::destination::Destination>,
     form: Form,
     left: String,
@@ -394,6 +396,7 @@ pub struct Draft {
 impl Draft {
     pub fn new(left: String) -> Self {
         Self {
+            memo_source: None,
             destination: None,
             form: Form::Main,
             left,
@@ -534,8 +537,27 @@ impl<B: Board> Planner<B> {
         pane.refresh();
         pane
     }
-    // The shared planner switches views through the normal launcher so that each
-    // store keeps its own sync settings, draft, filters and activation refresh.
+    fn memo_source(&self) -> Option<i64> {
+        if !matches!(self.mode, Mode::Browse)
+            || !self.marked.is_empty()
+            || self.picker.is_some()
+            || self.sync_panel.is_some()
+            || !crate::addons::is_enabled("memo")
+        {
+            return None;
+        }
+        let key = self.rows.get(self.selected)?.key?;
+        self.db
+            .as_ref()?
+            .query_row(
+                "SELECT memo FROM memo_sources WHERE item=?",
+                [key.0],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    // The shared planner keeps each store’s sync settings and draft.
     fn sibling(&self) -> Option<(&'static str, &'static str)> {
         if self.day_popup || !self.marked.is_empty() {
             return None;
@@ -808,11 +830,20 @@ impl<B: Board> Planner<B> {
                 match text.form {
                     Form::LinkedTask(key) => link::save(self.root.as_deref(), key, line.trim())?,
                     _ => {
-                        if let Some(destination) = text.destination {
+                        if text.destination.is_some() || text.memo_source.is_some() {
                             let tx = db.unchecked_transaction()?;
                             self.board.save_form(&tx, *id, line.trim(), &text.form)?;
                             let event_id = id.map_or_else(|| tx.last_insert_rowid(), |key| key.0);
-                            destination.apply(&tx, event_id)?;
+                            if let Some(destination) = text.destination {
+                                destination.apply(&tx, event_id)?;
+                            }
+                            if let Some(source) = text.memo_source {
+                                ensure!(id.is_none(), Stale);
+                                tx.execute(
+                                    "INSERT INTO memo_sources(item,memo) VALUES(?,?)",
+                                    [event_id, source],
+                                )?;
+                            }
                             tx.commit()?;
                             if id.is_none() {
                                 follow = Some(event_id);
@@ -824,7 +855,9 @@ impl<B: Board> Planner<B> {
                         // on the same day. Follow the inserted ID, not the old cursor.
                         if B::BATCH || (self.slot.is_some() && id.is_none()) {
                             follow = Some(match (*id, &text.form) {
-                                (None, _) | (_, Form::Child) => db.last_insert_rowid(),
+                                (None, _) | (_, Form::Child) => {
+                                    follow.unwrap_or_else(|| db.last_insert_rowid())
+                                }
                                 (Some(k), _) => k.0,
                             });
                         }
@@ -1201,6 +1234,10 @@ impl<B: Board> Pane for Planner<B> {
         };
         std::iter::once((label, command))
             .chain(self.sibling())
+            .chain(
+                self.memo_source()
+                    .map(|_| ("Open source memo", "planner.source_memo")),
+            )
             .map(|(label, command)| robotou_core::MenuItem {
                 key: String::new(),
                 label: robotou_core::i18n::tr(label).into(),
@@ -1208,7 +1245,62 @@ impl<B: Board> Pane for Planner<B> {
             })
             .collect()
     }
-    fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(
+            (B::ID, id),
+            ("calendar", "personal.open_event") | ("todo", "personal.open_task")
+        ) {
+            if !matches!(self.mode, Mode::Browse)
+                || self.picker.is_some()
+                || self.sync_panel.is_some()
+                || !self.marked.is_empty()
+            {
+                self.message = tr("Finish the current form before opening a linked item.").into();
+                return true;
+            }
+            let found = (|| -> Result<i64> {
+                let [source, item] = args else {
+                    anyhow::bail!("Invalid link")
+                };
+                let item = item.parse()?;
+                self.board.reveal_link(
+                    self.db.as_ref().context("No local profile")?,
+                    source.parse()?,
+                    item,
+                )?;
+                Ok(item)
+            })();
+            if let Ok(item) = found {
+                self.refresh_following(Some(item));
+                if self
+                    .rows
+                    .get(self.selected)
+                    .and_then(|r| r.key)
+                    .is_some_and(|k| k.0 == item)
+                {
+                    return true;
+                }
+            }
+            self.message = tr("Linked item unavailable").into();
+            return true;
+        }
+        if id == "planner.source_memo" {
+            if let Some(source) = self.memo_source() {
+                ctx.run(
+                    if B::ID == "calendar" {
+                        "personal.event_source"
+                    } else {
+                        "personal.task_source"
+                    },
+                    vec![source.to_string()],
+                );
+            }
+            return true;
+        }
+        let from_memo = matches!(
+            (B::ID, id),
+            ("calendar", "personal.memo_event") | ("todo", "personal.memo_task")
+        ) && (1..=2).contains(&args.len());
         if matches!(id, "planner.more" | "planner.toggle_marked")
             && Pane::menu(self)
                 .iter()
@@ -1222,7 +1314,7 @@ impl<B: Board> Pane for Planner<B> {
             return true;
         }
         let setup = id == "sync.calendar_setup" && B::ID == "calendar";
-        if id == B::NEW || setup {
+        if id == B::NEW || setup || from_memo {
             if matches!(self.mode, Mode::Browse)
                 && self.sync_panel.is_none()
                 && self.picker.is_none()
@@ -1235,7 +1327,19 @@ impl<B: Board> Pane for Planner<B> {
                     }
                 } else {
                     self.dispatch_action(KeyCode::Char('n'));
+                    if from_memo {
+                        if let Mode::Edit(None, draft) = &mut self.mode {
+                            draft.memo_source =
+                                args.get(1).and_then(|s| s.parse().ok()).filter(|n| *n > 0);
+                            // A pipe in a memo title must never populate another form field.
+                            if let Err(error) = draft.insert(&args[0].replace('|', "｜")) {
+                                self.message = error.to_string();
+                            }
+                        }
+                    }
                 }
+            } else if from_memo {
+                self.message = tr("Finish the current form before creating another draft.").into();
             }
             return true;
         }
@@ -1483,6 +1587,11 @@ impl<B: Board> Pane for Planner<B> {
 
 #[cfg(test)]
 mod interactions;
+
+#[cfg(test)]
+pub(crate) fn test_planner<B: Board>(root: Option<PathBuf>) -> Box<dyn Pane> {
+    Box::new(Planner::<B>::new(root))
+}
 
 #[cfg(test)]
 pub(super) mod tests {

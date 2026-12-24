@@ -22,8 +22,9 @@ def verify(exe, home):
         button{background:#ad2277}
         </style>
         <button onclick="document.body.style.background='#33bb77'">Go</button>
-        <input oninput="if(this.value==='eij')document.body.style.background='#db9944'">
-        <script>onscroll=()=>document.body.style.background='#aa7788'</script>""")
+        <input oninput="window.typed=true;if(this.value==='eij')document.body.style.background='#db9944'">
+        <script>onscroll=()=>document.body.style.background=
+            document.querySelector('input').value==='eij' && !window.typed?'#8844aa':'#aa7788'</script>""")
     env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
                                      "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR") if k in os.environ}
     env.update(HOME=str(home), ROBOTOU_HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
@@ -70,13 +71,20 @@ def verify(exe, home):
         x11.wait_for(lambda: contains((219, 153, 68)), "preview shortcuts consumed input")
         click(x + 180, y, 5)
         x11.wait_for(lambda: contains((170, 119, 136)), "wheel failed")
+        win.configure(width=940, height=760)
+        screen.sync()
+        x11.wait_for(lambda: contains((136, 68, 170)), "resize lost scroll or typed text")
+        x11.key("t", "Alt_L")
+        x11.wait_for(lambda: not contains((136, 68, 170)), "new tab did not hide preview")
+        x11.key("Left", "Alt_L")
+        x11.wait_for(lambda: contains((136, 68, 170)), "tab switch lost scroll or typed text")
         x11.key("Escape")
         x11.key("j")
         x11.wait_for(lambda: contains((69, 119, 171)), "script toggle did not reset page")
         click(x, y)
         time.sleep(.4)
         assert not contains((51, 187, 119)), "script ran in static preview"
-        print("Live HTML button, text input, wheel, Esc and static mode passed")
+        print("Live HTML button, text input, wheel, resize, tab switch, Esc and static mode passed")
     finally:
         if len(sys.argv) > 2 and app.poll() is None:
             frame().save(sys.argv[2])

@@ -252,6 +252,12 @@ impl Board for Tasks {
         (KeyCode::Char('a'), "All"),
     ];
     const FIELDS: &'static [Field] = &[Field::Title, Field::Due, Field::Priority, Field::Tags];
+    fn reveal_link(&mut self, db: &Connection, source: i64, id: i64) -> Result<()> {
+        let done:bool=db.query_row("SELECT t.done FROM tasks t JOIN memo_sources s ON s.item=t.id WHERE s.memo=? AND t.id=?",[source,id],|r|r.get(0))?;
+        self.view = if done { 3 } else { 0 };
+        self.filter.clear();
+        Ok(())
+    }
     fn view(&self) -> usize {
         self.view
     }
@@ -277,6 +283,9 @@ impl Board for Tasks {
         id INTEGER PRIMARY KEY AUTOINCREMENT,revision INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,due TEXT,priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 3),
         tags TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS memo_sources(item INTEGER PRIMARY KEY,memo INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS clear_memo_source AFTER DELETE ON tasks
+        BEGIN DELETE FROM memo_sources WHERE item=OLD.id; END;
         CREATE TABLE IF NOT EXISTS task_info(
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
             list_name TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',

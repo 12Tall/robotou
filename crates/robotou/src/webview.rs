@@ -1,5 +1,5 @@
-//! Desktop WebViews run on the main thread of a disposable process. Neither
-//! GTK's event loop nor a browser child widget participates in pane layout.
+//! Untrusted document previews run in disposable processes. Only the bundled
+//! Markdown editor can attach to the desktop window and request buffer saves.
 pub(crate) mod editor;
 #[cfg(target_os = "linux")]
 mod pdf;

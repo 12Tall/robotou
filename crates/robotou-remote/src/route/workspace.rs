@@ -24,6 +24,16 @@ struct Entry {
 
 const FILE: &str = "workspaces.json";
 
+// A concurrent fork can briefly hold another descriptor for the same open
+// file. Release the advisory lock explicitly on success and on early returns.
+struct WorkspaceLock(File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn read(dir: &Path) -> io::Result<Vec<Entry>> {
     let bytes = match fs::read(dir.join(FILE)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -102,6 +112,7 @@ impl Workspace {
             .write(true)
             .open(dir.join("workspaces.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
+        let _guard = WorkspaceLock(lock);
         let mut entries = read(dir)?;
         let mut ids = self.ids.clone();
         entries.retain(|e| {
@@ -168,6 +179,25 @@ mod tests {
         assert_eq!(route(&one), ["vpn0"]);
         assert_eq!(route(&two), ["wg0"]);
         assert_eq!(read_policy(d).unwrap(), ["vpn0"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_duplicate_descriptor_cannot_extend_a_completed_save_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = File::create(temp.path().join("workspaces.lock")).unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        let guard = WorkspaceLock(file);
+        let scope = Workspace::new("server", "server", "/src");
+        assert_eq!(
+            scope.save_at(temp.path(), &[]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(guard);
+        scope.save_at(temp.path(), &["vpn0".into()]).unwrap();
+        drop(inherited);
+        assert_eq!(scope.load_at(temp.path()).unwrap().unwrap(), ["vpn0"]);
     }
 
     #[test]

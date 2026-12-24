@@ -3,6 +3,7 @@
 mod browse;
 mod organize;
 mod preview;
+mod related;
 mod tree;
 use crate::personal::{self, Key};
 use anyhow::{ensure, Context, Result};
@@ -122,6 +123,7 @@ impl Input {
 }
 
 enum Mode {
+    Related(related::Related),
     Browse,
     Find(Input),
     Delete(Key),
@@ -382,7 +384,7 @@ impl Notebook {
                 K::Esc | K::Char('n') => self.mode = Mode::Browse,
                 _ => (),
             },
-            Mode::Organize(_) => unreachable!(),
+            Mode::Related(_) | Mode::Organize(_) => unreachable!(),
             Mode::Source(key, input) => match k {
                 K::F(9) => self.raw = !self.raw,
                 K::F(10) => {
@@ -466,12 +468,24 @@ impl Pane for Notebook {
         [
             ("Enter", "Edit memo", "memo.edit"),
             ("Space", "Toggle memo preview", "memo.preview"),
+            ("", "Linked tasks and events", "memo.related"),
+            ("", "Create task from memo title", "memo.task"),
+            ("", "Create event from memo title", "memo.event"),
             ("", "Add memo ID to Agent draft", "memo.draft"),
             ("", "Organize memo", "memo.assign"),
             ("", "Manage folders", "memo.folders"),
         ]
         .into_iter()
-        .filter(|(_, _, command)| self.preview.is_some() || *command == "memo.folders")
+        .filter(|(_, _, command)| match *command {
+            "memo.folders" => true,
+            "memo.related" => {
+                self.preview.is_some()
+                    && (crate::addons::is_enabled("todo") || crate::addons::is_enabled("calendar"))
+            }
+            "memo.task" => self.preview.is_some() && crate::addons::is_enabled("todo"),
+            "memo.event" => self.preview.is_some() && crate::addons::is_enabled("calendar"),
+            _ => self.preview.is_some(),
+        })
         .map(|(key, label, command)| robotou_core::MenuItem {
             key: key.into(),
             label: tr(label).into(),
@@ -490,6 +504,7 @@ impl Pane for Notebook {
                 ("F5", "refresh"),
                 ("Delete", "Delete"),
             ],
+            Mode::Related(_) => &[("Enter", "Open"), ("Esc", "cancel")],
             Mode::Delete(_) => &[("y", "Delete"), ("Esc", "cancel")],
             Mode::Organize(_) => &[("Enter", "apply"), ("Esc", "cancel")],
             Mode::Source(..) => &[("Ctrl+S", "Save"), ("Esc", "cancel")],
@@ -510,6 +525,9 @@ impl Pane for Notebook {
         }
         if k.kind == KeyEventKind::Release {
             return Handled::No;
+        }
+        if matches!(self.mode, Mode::Related(_)) {
+            return self.related_key(k, ctx);
         }
         if k.code == K::Char('m')
             && k.modifiers == M::CONTROL
@@ -585,13 +603,59 @@ impl Pane for Notebook {
         }
         Handled::Yes
     }
-    fn run_command(&mut self, id: &str, _: &[String], ctx: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(id, "personal.event_source" | "personal.task_source") {
+            if !matches!(self.mode, Mode::Browse) || self.editor.is_some() {
+                self.note = tr("Finish editing the open memo first.").into();
+                return true;
+            }
+            let source = args.first().and_then(|s| s.parse::<i64>().ok());
+            self.filter.clear();
+            self.folder = None;
+            self.tag.clear();
+            self.refresh();
+            if let Some(idx) = self.rows.iter().position(|r| Some(r.0 .0) == source) {
+                self.selected = idx;
+                self.tree.closed.remove(&self.tree.parents[idx]);
+                self.tree.heading = None;
+                self.rebuild_tree();
+                self.load_preview();
+            } else {
+                self.rich.clear();
+                self.preview = None;
+                self.wrapped = None;
+                self.tree.heading = self.tree.parents.get(self.selected).copied();
+                if self.note.is_empty() {
+                    self.note = tr("Source memo unavailable").into();
+                }
+            }
+            return true;
+        }
         if matches!(self.mode, Mode::Browse) && id == "memo.folders" {
             self.press(K::F(4));
             return true;
         }
         if matches!(self.mode, Mode::Browse) && self.preview.is_some() {
             match id {
+                "memo.related" => {
+                    self.related();
+                    return true;
+                }
+                "memo.task" | "memo.event" => {
+                    if let Some((key, title, _)) = self.rows.get(self.selected) {
+                        if self.preview.as_ref().is_some_and(|(shown, _)| shown == key) {
+                            ctx.run(
+                                if id == "memo.task" {
+                                    "personal.memo_task"
+                                } else {
+                                    "personal.memo_event"
+                                },
+                                vec![title.clone(), key.0.to_string()],
+                            );
+                        }
+                    }
+                    return true;
+                }
                 "memo.assign" => {
                     self.press(K::F(3));
                     return true;
@@ -681,6 +745,9 @@ impl Pane for Notebook {
         changed
     }
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if matches!(self.mode, Mode::Related(_)) {
+            return self.related_mouse(ev, ctx);
+        }
         self.pointer(ev, ctx)
     }
     fn render(&mut self, area: Rect, buf: &mut Buffer, _: bool, _: &mut Vec<ScrollbarRegion>) {
@@ -694,6 +761,7 @@ impl Pane for Notebook {
             accent,
         )];
         let actions: &[(K, &str)] = match &mut self.mode {
+            Mode::Related(list) => return list.draw(area, buf),
             Mode::Browse => return self.browse(area, buf),
             Mode::Organize(p) => return p.draw(area, buf, &mut self.hits, &self.note),
             Mode::Delete(_) => &[(K::Char('y'), "Delete"), (K::Esc, "Cancel")],
@@ -761,7 +829,7 @@ impl Pane for Notebook {
                 lines.push(Line::raw(t!("Delete memo “{title}”?", title)));
             }
             Mode::Find(i) => lines.push(Line::raw(format!("{}   {}", tr("Find"), i.shown()))),
-            Mode::Browse | Mode::Organize(_) => unreachable!(),
+            Mode::Related(_) | Mode::Browse | Mode::Organize(_) => unreachable!(),
         }
         Paragraph::new(lines).render(area, buf);
     }
@@ -797,6 +865,154 @@ mod tests {
         assert!(p.rows.is_empty());
         assert!(p.preview.is_none());
         p.press(K::Esc);
+    }
+
+    #[test]
+    fn memo_title_handoff_opens_calendar_and_todo_without_body_or_automatic_save() -> Result<()> {
+        use crate::{app::App, calendar::Calendar, personal::test_planner, todo::Tasks};
+        let mut app = App::new_default();
+        for id in ["memo", "calendar", "todo"] {
+            crate::addons::set_runtime_enabled(id, true).unwrap();
+        }
+        let profile = tempfile::tempdir()?;
+        let mut book = Notebook::new(Some(profile.path().join("memo")));
+        let original = save(book.db()?, None, "Review | followup", "secret memo text")?;
+        let db = Connection::open(book.root.as_ref().unwrap().join("local.sqlite3"))?;
+        book.refresh();
+        let memo = app.ws.alloc_pane_id();
+        app.panes.insert(memo, Box::new(book));
+        for (id, cmd) in [("calendar", "memo.event"), ("todo", "memo.task")] {
+            let dest = app.ws.alloc_pane_id();
+            let dir = profile.path().join(id);
+            let root = Some(dir.clone());
+            let pane: Box<dyn Pane> = if id == "calendar" {
+                test_planner::<Calendar>(root)
+            } else {
+                test_planner::<Tasks>(root)
+            };
+            app.panes.insert(dest, pane);
+            app.execute("memo.open", vec![])?;
+            assert_eq!(app.focused_id(), memo);
+            assert!(app.panes[&memo]
+                .menu()
+                .iter()
+                .any(|m| m.command.as_str() == cmd));
+            app.execute(cmd, vec![])?;
+            assert_eq!(app.focused_id(), dest);
+            let text = crate::tests::screen(&mut app);
+            assert!(
+                text.contains("Review ｜ followup") && !text.contains("secret memo text"),
+                "{text}"
+            );
+            app.handle_key(K::Esc.into());
+            assert!(!app.panes[&dest].wants_esc());
+            let planner_db = Connection::open(dir.join("local.sqlite3"))?;
+            let count = || {
+                planner_db.query_row("SELECT count(*) FROM memo_sources", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            };
+            assert_eq!(count()?, 0);
+            app.close_modal();
+            app.execute("memo.open", vec![])?;
+            app.execute(cmd, vec![])?;
+            app.handle_key(KeyEvent::new(K::Char('s'), M::CONTROL));
+            assert_eq!(count()?, 1, "{}", crate::tests::screen(&mut app));
+            assert!(app.panes[&dest]
+                .menu()
+                .iter()
+                .any(|m| m.command.as_str() == "planner.source_memo"));
+            db.execute(
+                "UPDATE memos SET title='renamed',revision=revision+1 WHERE id=?",
+                [original],
+            )?;
+            let other = save(&db, None, "Review | followup", "different")?;
+            app.execute("planner.source_memo", vec![])?;
+            assert_eq!(app.focused_id(), memo);
+            let book = (app.panes.get_mut(&memo).unwrap().as_mut() as &mut dyn std::any::Any)
+                .downcast_mut::<Notebook>()
+                .unwrap();
+            assert_eq!(book.preview.as_ref().unwrap().0 .0, original);
+            db.execute("DELETE FROM memos WHERE id=?", [other])?;
+            db.execute(
+                "UPDATE memos SET title='Review | followup',revision=revision+1 WHERE id=?",
+                [original],
+            )?;
+            book.refresh();
+            if id == "todo" {
+                planner_db.execute("UPDATE tasks SET done=1,title='completed link'", [])?;
+            } else {
+                planner_db.execute(
+                    "UPDATE events SET spec='2038-06-02 10:00 | moved event'",
+                    [],
+                )?;
+            }
+            book.related();
+            let area = Rect::new(7, 4, 12, 2);
+            book.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+            let click = |row| MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 1,
+                row,
+                modifiers: M::NONE,
+            };
+            let mut ctx = Ctx::new();
+            assert_eq!(book.handle_mouse(click(0), &mut ctx), Handled::Yes);
+            assert!(matches!(book.mode, Mode::Browse));
+            book.related();
+            assert_eq!(book.handle_mouse(click(1), &mut ctx), Handled::Yes);
+            assert!(matches!(book.mode, Mode::Browse));
+            app.execute("memo.related", vec![])?;
+            let expected = if id == "todo" {
+                "completed link"
+            } else {
+                "moved event"
+            };
+            let text = crate::tests::screen(&mut app);
+            assert!(text.contains(expected), "{text}");
+            app.handle_key(K::Esc.into());
+            assert_eq!(app.focused_id(), memo);
+            app.execute("memo.related", vec![])?;
+            app.handle_key(KeyEvent::new(K::Enter, M::CONTROL));
+            assert_ne!(app.focused_id(), dest);
+            app.handle_key(K::Enter.into());
+            assert_eq!(app.focused_id(), dest);
+            let text = crate::tests::screen(&mut app);
+            assert!(text.contains(expected), "{text}");
+            assert!(app.panes[&dest]
+                .menu()
+                .iter()
+                .any(|m| m.command.as_str() == "planner.source_memo"));
+            planner_db.execute(
+                if id == "todo" {
+                    "DELETE FROM tasks"
+                } else {
+                    "DELETE FROM events"
+                },
+                [],
+            )?;
+            assert_eq!(count()?, 0);
+            app.close_modal();
+        }
+        Ok(())
+    }
+    #[test]
+    fn removed_source_never_opens_another_memo_with_the_same_title() -> Result<()> {
+        let mut book = notebook();
+        let old = save(book.db()?, None, "same", "first")?;
+        book.db()?.execute("DELETE FROM memos WHERE id=?", [old])?;
+        let other = save(book.db()?, None, "same", "second")?;
+        assert_ne!(old, other);
+        book.refresh();
+        let mut ctx = Ctx::new();
+        assert!(book.run_command("personal.task_source", &[old.to_string()], &mut ctx));
+        assert!(book.preview.is_none());
+        assert_eq!(book.note, tr("Source memo unavailable"));
+        book.filter = "unrelated".into();
+        book.refresh();
+        assert!(book.run_command("personal.event_source", &[other.to_string()], &mut ctx));
+        assert_eq!(book.preview.as_ref().unwrap().0 .0, other);
+        Ok(())
     }
 
     #[test]

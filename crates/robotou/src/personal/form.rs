@@ -334,6 +334,7 @@ impl Draft {
             let value = fields.get(index).copied().unwrap_or_default().trim();
             let field = if index == focus && !self.destination.is_some_and(|d| d.focused) {
                 let active = Draft {
+                    memo_source: None,
                     destination: None,
                     suggested_due: None,
                     form: super::Form::Main,

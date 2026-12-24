@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux 预览版** · [下载 v0.10.3-linux.1 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.3-linux.1)
+> **正式版** · [下载 v0.10.3 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.3)
 
 [English](README.md) | 简体中文
 

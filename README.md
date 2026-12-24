@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux preview** · [Download v0.10.3-linux.1 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.3-linux.1)
+> **Stable release** · [Download v0.10.3 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.3)
 
 English | [简体中文](README.zh-CN.md)
 

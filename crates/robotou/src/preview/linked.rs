@@ -13,7 +13,7 @@ type Reader = Arc<dyn Fn(&ScopedPath, usize) -> Option<Vec<u8>> + Send + Sync>;
 type DocumentAssets = (Option<std::path::PathBuf>, EndpointPlatform, String, Reader);
 #[cfg(feature = "desktop")]
 pub(crate) type EditorImages =
-    Box<dyn FnOnce(&str) -> std::collections::BTreeMap<String, String> + Send>;
+    Box<dyn FnMut(Vec<String>) -> std::collections::BTreeMap<String, String> + Send>;
 
 #[cfg(feature = "desktop")]
 pub(crate) fn memo_images(root: Option<std::path::PathBuf>) -> EditorImages {
@@ -21,8 +21,20 @@ pub(crate) fn memo_images(root: Option<std::path::PathBuf>) -> EditorImages {
     editor_images(root, platform, base, fetch)
 }
 
-// Resolve only document references on the parent worker. The editing process
-// receives no read capability and never sends a filename back to the host.
+#[cfg(feature = "desktop")]
+pub(crate) fn document_images(text: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new(text)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        })
+        .take(16)
+        .collect()
+}
+
+// Resolve references on the parent worker. The editing process may name an
+// image, but scope, type, size and the per-window quota are enforced here.
 #[cfg(feature = "desktop")]
 fn editor_images(
     root: Option<std::path::PathBuf>,
@@ -30,18 +42,12 @@ fn editor_images(
     base: String,
     fetch: Reader,
 ) -> EditorImages {
-    Box::new(move |text| {
-        use pulldown_cmark::{Event, Parser, Tag};
+    let (mut reads, mut quota) = (128usize, 32usize << 20);
+    Box::new(move |urls| {
         let mut map = std::collections::BTreeMap::new();
-        let mut remaining = 2 << 20;
-        for url in Parser::new(text)
-            .filter_map(|event| match event {
-                Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url),
-                _ => None,
-            })
-            .take(16)
-        {
-            if url.len() > 2048 || map.contains_key(url.as_ref()) {
+        let mut remaining = quota.min(2 << 20);
+        for url in urls.into_iter().take(16) {
+            if url.len() > 2048 || map.contains_key(&url) {
                 continue;
             }
             let Some(name) = document_path(root.as_deref(), &base, &url) else {
@@ -57,10 +63,15 @@ fn editor_images(
             let Ok(path) = ScopedPath::parse(Path::new(&name), platform) else {
                 continue;
             };
+            if reads == 0 || remaining == 0 {
+                break;
+            }
+            reads -= 1;
             if let Some(bytes) = fetch(&path, remaining) {
-                remaining -= bytes.len();
+                remaining = remaining.saturating_sub(bytes.len());
+                quota = quota.saturating_sub(bytes.len());
                 map.insert(
-                    url.into_string(),
+                    url,
                     format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
                 );
                 if remaining == 0 {

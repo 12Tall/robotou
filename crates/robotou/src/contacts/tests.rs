@@ -93,3 +93,70 @@ fn contact_form_persistence_and_scannable_card() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn handoff_only_passes_one_contact_address() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut book = Book::new(Some(root.path().into()));
+    let mut person = Person::default();
+    person.fields[0] = "Example".into();
+    person.fields[2] = "person@example.org".into();
+    person.fields[6] = "private notes".into();
+    let id = store::save(book.db.as_ref().unwrap(), &person, false)?;
+    book.refresh(id)?;
+    let mut ctx = Ctx::new();
+    assert!(book.run_command("contacts.email", &[], &mut ctx));
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[robotou_core::pane::Request::Run{command,args}] if command.as_str()=="personal.contact_mail" && args==&["person@example.org"])
+    );
+    book.people[0].fields[2] = "one@example.org,two@example.org".into();
+    assert!(book.run_command("contacts.email", &[], &mut ctx));
+    assert!(ctx.take_requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn sender_matches_only_the_email_field_and_never_replaces_a_draft() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut b = Book::new(Some(root.path().into()));
+    let address = "sender@example.org";
+    let mut person = Person::default();
+    person.fields[0] = "Alias".into();
+    person.fields[6] = address.into();
+    let db = b.db.as_ref().unwrap();
+    store::save(db, &person, false)?;
+    b.open_sender(address)?;
+    assert!(matches!(&b.mode,Mode::Edit(form) if form.fields[2].value()==address));
+    b.open_sender("other@example.org")?;
+    assert!(matches!(&b.mode,Mode::Edit(form) if form.fields[2].value()==address));
+    b.press(K::Esc.into());
+    b.refresh(0)?;
+    assert_eq!(b.people.len(), 1);
+    person.fields[2] = address.into();
+    let id = store::save(b.db.as_ref().unwrap(), &person, false)?;
+    b.open_sender("sender@EXAMPLE.org")?;
+    assert_eq!(b.current().unwrap().id(), id);
+    person.fields[0] = "Second".into();
+    store::save(b.db.as_ref().unwrap(), &person, false)?;
+    b.open_sender(address)?;
+    assert_eq!(b.visible.len(), 2);
+    assert_eq!(b.filter, address);
+    b.choose(1);
+    let selected = b.current().unwrap().id();
+    let mut ctx = Ctx::new();
+    assert!(b.run_command("contacts.prefer_sender", &[], &mut ctx));
+    let mut b = Book::new(Some(root.path().into()));
+    b.open_sender(address)?;
+    assert_eq!(b.current().unwrap().id(), selected);
+    assert!(b.filter.is_empty());
+    assert!(b.run_command("contacts.clear_sender", &[], &mut ctx));
+    b.open_sender(address)?;
+    assert_eq!(b.visible.len(), 2);
+    b.run_command("contacts.prefer_sender", &[], &mut ctx);
+    let mut person = b.current().unwrap().clone();
+    person.fields[2] = "new@example.org".into();
+    store::save(b.db.as_ref().unwrap(), &person, false)?;
+    b.refresh(0)?;
+    assert!(b.defaults.is_empty());
+    Ok(())
+}

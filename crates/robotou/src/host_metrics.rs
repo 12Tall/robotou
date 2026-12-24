@@ -1,6 +1,7 @@
 //! Live target-host telemetry for the second row of the status bar, its tooltip breakdown,
 //! and the upward Host Monitor detail card.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use crate::modes::Mode;
 pub const MIN_INTERVAL_SECS: u64 = 1;
 pub const MAX_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_INTERVAL_SECS: u64 = 2;
+const TREND_HISTORY_CAP: usize = 24;
 
 /// User configuration for status bar telemetry (`[ui] status_metrics*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,12 +98,28 @@ pub struct MetricsPoll {
     pub support: MetricsSupport,
     target_key: String,
     workspace_root: std::path::PathBuf,
-    link_generation: u64,
+    link_generation: (u64, u64),
+    remote_workers: Vec<std::sync::Weak<()>>,
     asking: Option<(String, Receiver<PollOutcome>)>,
     asked: Option<Instant>,
     local_sampler: Arc<Mutex<Option<MetricsSampler>>>,
     legacy_probe: Option<Instant>,
     addresses_checked: Option<Instant>,
+    trend_history: VecDeque<(Option<u8>, Option<u8>)>,
+}
+
+impl MetricsPoll {
+    // Dropping a receiver cannot interrupt a blocking RPC. Leave room for
+    // one replacement while the old connection drains, even across rapid switches.
+    fn reserve_remote_worker(&mut self) -> Option<Arc<()>> {
+        self.remote_workers.retain(|w| w.strong_count() != 0);
+        if self.remote_workers.len() >= 2 {
+            return None;
+        }
+        let worker = Arc::new(());
+        self.remote_workers.push(Arc::downgrade(&worker));
+        Some(worker)
+    }
 }
 
 impl Default for MetricsPoll {
@@ -112,12 +130,14 @@ impl Default for MetricsPoll {
             support: MetricsSupport::Unknown,
             target_key: String::from("local"),
             workspace_root: Default::default(),
-            link_generation: 0,
+            link_generation: (0, 0),
+            remote_workers: Vec::new(),
             asking: None,
             asked: None,
             local_sampler: Arc::new(Mutex::new(None)),
             legacy_probe: None,
             addresses_checked: None,
+            trend_history: VecDeque::with_capacity(TREND_HISTORY_CAP),
         }
     }
 }
@@ -315,22 +335,35 @@ fn reading_style(base: Style, value: i32, warning: i32, high: i32) -> Style {
 }
 
 impl App {
-    /// Target key and current link generation for telemetry invalidation.
-    fn metrics_target(&self) -> (String, bool, u64) {
+    fn metrics_link(&self) -> Option<Arc<robotou_remote::HostLink>> {
+        self.remote
+            .workspace
+            .as_ref()?
+            .host_link()
+            .or_else(|| self.remote.connection.as_ref().and_then(|c| c.link()))
+    }
+
+    // A replacement SSH link can have the same destination, root and generation.
+    fn metrics_target(
+        &self,
+        link: Option<&robotou_remote::HostLink>,
+    ) -> (String, bool, (u64, u64)) {
         if let Some(ws) = &self.remote.workspace {
-            let gen = ws
-                .host_link()
-                .map(|l| l.generation())
-                .or_else(|| self.remote.connection.as_ref().map(|c| c.generation()))
-                .unwrap_or(0);
-            (ws.destination.clone(), true, gen)
+            let identity = link.map_or_else(
+                || {
+                    (
+                        0,
+                        self.remote
+                            .connection
+                            .as_ref()
+                            .map_or(0, |c| c.generation()),
+                    )
+                },
+                |l| (l.instance_id(), l.generation()),
+            );
+            (ws.destination.clone(), true, identity)
         } else {
-            let gen = self
-                .local_link
-                .as_ref()
-                .map(|l| l.generation())
-                .unwrap_or(0);
-            (String::from("local"), false, gen)
+            (String::from("local"), false, (0, 0))
         }
     }
 
@@ -363,6 +396,8 @@ impl App {
         if !config.enabled {
             self.metrics.asking = None;
             self.metrics.asked = None;
+            self.metrics.snapshot = None;
+            self.metrics.trend_history.clear();
         } else if changed {
             self.metrics.asked = None;
         }
@@ -385,7 +420,8 @@ impl App {
     /// Polls target-host telemetry without blocking the UI thread.
     /// Returns `true` when telemetry state changed and the screen should redraw.
     pub(crate) fn poll_host_metrics(&mut self) -> bool {
-        let (target_key, is_remote, generation) = self.metrics_target();
+        let link = self.metrics_link();
+        let (target_key, is_remote, generation) = self.metrics_target(link.as_deref());
         let root = self.remote.workspace.as_ref().map_or_else(
             || self.files_root(),
             |ws| std::path::PathBuf::from(&ws.root),
@@ -410,6 +446,7 @@ impl App {
             self.metrics.support = MetricsSupport::Unknown;
             self.metrics.asking = None;
             self.metrics.asked = None;
+            self.metrics.trend_history.clear();
             dirty = true;
         }
 
@@ -433,6 +470,7 @@ impl App {
             .is_some_and(|s| s.collected_at.elapsed() > max_age)
         {
             self.metrics.snapshot = None;
+            self.metrics.trend_history.clear();
             dirty = true;
         }
 
@@ -452,10 +490,13 @@ impl App {
                                         .and_then(|s| s.metrics.network_addresses.take());
                                 }
                                 self.metrics.support = support;
+                                push_trend_sample(&mut self.metrics.trend_history, &snap.metrics);
                                 self.metrics.snapshot = Some(*snap);
                                 dirty = true;
                             }
                             PollOutcome::Unsupported => {
+                                self.metrics.legacy_probe = Some(Instant::now());
+                                self.metrics.trend_history.clear();
                                 if self.metrics.support != MetricsSupport::Unsupported
                                     || self.metrics.snapshot.is_some()
                                 {
@@ -469,6 +510,8 @@ impl App {
                     }
                     return dirty;
                 }
+                // A dropped receiver does not cancel the worker. Keep at most one
+                // outstanding sample until it finishes or the link generation changes.
                 Err(TryRecvError::Empty) => return dirty,
                 Err(TryRecvError::Disconnected) => self.metrics.asking = None,
             }
@@ -479,7 +522,7 @@ impl App {
             && self
                 .metrics
                 .legacy_probe
-                .is_none_or(|at| at.elapsed() < Duration::from_secs(15))
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(15))
         {
             return dirty;
         }
@@ -493,19 +536,15 @@ impl App {
         if self.metrics.asked.is_some_and(|at| at.elapsed() < interval) {
             return dirty;
         }
-        self.metrics.asked = Some(Instant::now());
 
         if is_remote {
-            let client = self
-                .remote
-                .workspace
-                .as_ref()
-                .and_then(|ws| ws.host_link())
-                .or_else(|| self.remote.connection.as_ref().and_then(|c| c.link()))
-                .and_then(|link| link.connected());
-            let Some(client) = client else {
+            let Some(client) = link.and_then(|l| l.connected()) else {
                 return dirty;
             };
+            let Some(worker) = self.metrics.reserve_remote_worker() else {
+                return dirty;
+            };
+            self.metrics.asked = Some(Instant::now());
             let (tx, rx) = channel();
             let dest = target_key.clone();
             let native = client.can(robotou_server::proto::CAN_WORKSPACE_METRICS);
@@ -539,6 +578,7 @@ impl App {
                 .as_ref()
                 .map(|s| (s.metrics.workspace_disk, s.metrics.cpu_temp_c));
             std::thread::spawn(move || {
+                let _worker = worker;
                 let started = Instant::now();
                 let reading = client.workspace_metrics_since(root.to_str(), known);
                 let outcome = match reading {
@@ -600,6 +640,7 @@ impl App {
                 .and_then(|link| link.connected())
                 // Older local daemons omit CPU temperature. Sample locally instead.
                 .filter(|c| c.can(robotou_server::proto::CAN_WORKSPACE_METRICS));
+            self.metrics.asked = Some(Instant::now());
             let sampler = Arc::clone(&self.metrics.local_sampler);
             let (tx, rx) = channel();
             std::thread::spawn(move || {
@@ -816,6 +857,32 @@ impl App {
         }
     }
 
+    fn server_diagnostic(&self) -> String {
+        let Some(client) = self.metrics_link().and_then(|l| l.connected()) else {
+            return tr("offline").into();
+        };
+        let hello = client.welcome();
+        let version = hello
+            .server
+            .chars()
+            .take(40)
+            .filter(|c| c.is_ascii_alphanumeric() || ".+-".contains(*c))
+            .collect::<String>();
+        let status = if client.can(robotou_server::proto::CAN_WORKSPACE_METRICS_V2) {
+            tr("Workspace metrics")
+        } else if client.can(robotou_server::proto::CAN_WORKSPACE_METRICS) {
+            tr("Legacy metrics")
+        } else {
+            tr("Fallback probe")
+        };
+        format!(
+            "{} · {} {} · {status}",
+            if version.is_empty() { "—" } else { &version },
+            tr("Protocol"),
+            hello.version
+        )
+    }
+
     /// Detailed multi-line tooltip for `StatusItem::Metrics`.
     pub(crate) fn metrics_tooltip_lines(&self) -> Vec<String> {
         let is_remote = self.remote.workspace.is_some();
@@ -827,6 +894,9 @@ impl App {
 
         let host_label = self.metrics_host_title(snap);
         let mut lines = vec![host_label];
+        if is_remote {
+            lines.push(format!("robotou-server · {}", self.server_diagnostic()));
+        }
 
         if is_remote && self.metrics.support == MetricsSupport::Unsupported {
             lines.push(tr("Host telemetry unavailable on this server").to_string());
@@ -1011,6 +1081,7 @@ impl App {
             String::from("local")
         };
         self.metrics.support = MetricsSupport::Supported;
+        push_trend_sample(&mut self.metrics.trend_history, &snapshot.metrics);
         self.metrics.snapshot = Some(snapshot);
         self.metrics.asked = Some(Instant::now());
     }
@@ -1018,13 +1089,74 @@ impl App {
     /// Test helper: marks the current target server as not supporting `CAN_METRICS`.
     #[cfg(test)]
     pub(crate) fn set_metrics_unsupported_for_test(&mut self) {
-        let (target_key, _, generation) = self.metrics_target();
+        let (target_key, _, generation) = self.metrics_target(self.metrics_link().as_deref());
         self.metrics.target_key = target_key;
         self.metrics.link_generation = generation;
         self.metrics.support = MetricsSupport::Unsupported;
         self.metrics.snapshot = None;
+        self.metrics.trend_history.clear();
         self.metrics.asked = Some(Instant::now());
     }
+}
+
+fn push_trend_sample(history: &mut VecDeque<(Option<u8>, Option<u8>)>, metrics: &HostMetrics) {
+    let cpu = metrics
+        .cpu_percent
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0).round() as u8);
+    let mem = match (metrics.mem_used_bytes, metrics.mem_total_bytes) {
+        (Some(used), Some(total)) if total > 0 => Some(mem_percent(used, total).min(100) as u8),
+        _ => None,
+    };
+    if history.len() >= TREND_HISTORY_CAP {
+        history.pop_front();
+    }
+    history.push_back((cpu, mem));
+}
+
+fn format_trend_row(
+    history: &VecDeque<(Option<u8>, Option<u8>)>,
+    select_mem: bool,
+    max_bars: usize,
+    base: Style,
+) -> Option<(String, Style)> {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if max_bars < 4 {
+        return None;
+    }
+    let skip = history.len().saturating_sub(max_bars);
+    let mut min_v = u8::MAX;
+    let mut max_v = 0u8;
+    let mut last_v = None;
+    let mut valid_count = 0usize;
+    let mut spark = String::with_capacity(max_bars);
+
+    for &(cpu, mem) in history.iter().skip(skip) {
+        let val = if select_mem { mem } else { cpu };
+        match val {
+            Some(v) => {
+                valid_count += 1;
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                last_v = Some(v);
+                let idx = ((v as usize) * (BARS.len() - 1) + 50) / 100;
+                spark.push(BARS[idx.min(BARS.len() - 1)]);
+            }
+            None => spark.push('·'),
+        }
+    }
+
+    if valid_count < 2 {
+        return None;
+    }
+
+    let style = match last_v.unwrap_or(0) {
+        v if v >= 90 => base.fg(Color::Red).add_modifier(Modifier::BOLD),
+        v if v >= 75 => base.fg(Color::Yellow),
+        _ if select_mem => base.fg(Color::Cyan),
+        _ => base.fg(Color::Green),
+    };
+    Some((format!("{spark} {min_v}–{max_v}%"), style))
 }
 
 pub(crate) struct CardLayout {
@@ -1064,6 +1196,9 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
         ])
     };
 
+    if is_remote {
+        rows.push(kv("Server", app.server_diagnostic(), label_style));
+    }
     if is_remote && app.metrics.support == MetricsSupport::Unsupported {
         rows.push(Line::from(Span::styled(
             format!(" {}", tr("Host telemetry unavailable on this server")),
@@ -1178,6 +1313,25 @@ pub(crate) fn card_layout(screen: Rect, app: &App, state: &MetricsCardState) -> 
                 None => ("—".into(), label_style),
             };
             rows.push(kv(tr("Latency"), lat_val, lat_style));
+        }
+
+        // Keep room for borders, footer and status bar even on short displays.
+        if rows.len() + 8 <= usize::from(screen.height) {
+            for (enabled, memory, label) in [
+                (app.metrics.config.cpu, false, tr("CPU trend")),
+                (app.metrics.config.mem, true, tr("Memory trend")),
+            ] {
+                let bars = usize::from(screen.width)
+                    .saturating_sub(label_width.max(label.width()) + 15)
+                    .min(TREND_HISTORY_CAP);
+                if enabled {
+                    if let Some((value, style)) =
+                        format_trend_row(&app.metrics.trend_history, memory, bars, bg)
+                    {
+                        rows.push(kv(label, value, style));
+                    }
+                }
+            }
         }
     } else if is_remote && app.remote_connection_degraded() {
         rows.push(kv(
@@ -1367,6 +1521,82 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    #[test]
+    fn trend_is_bounded_and_never_treats_missing_readings_as_zero() {
+        let mut app = App::new_default();
+        for _ in 0..32 {
+            app.set_metrics_snapshot_for_test(local_snapshot(None));
+        }
+        let mut missing = local_snapshot(None);
+        missing.metrics.cpu_percent = None;
+        missing.metrics.mem_total_bytes = Some(0);
+        app.set_metrics_snapshot_for_test(missing);
+        let history = &app.metrics.trend_history;
+        assert_eq!(history.len(), TREND_HISTORY_CAP);
+        assert_eq!(history.back(), Some(&(None, None)));
+        assert!(format_trend_row(history, false, 4, Style::default())
+            .unwrap()
+            .0
+            .contains('·'));
+        assert!(format_trend_row(history, true, 3, Style::default()).is_none());
+        let card = MetricsCardState {
+            selected: 0,
+            anchor: (0, 0),
+        };
+        for (width, height, visible) in [(120, 40, true), (26, 40, false), (80, 9, false)] {
+            let layout = card_layout(Rect::new(0, 0, width, height), &app, &card);
+            assert_eq!(
+                layout
+                    .rows
+                    .iter()
+                    .any(|row| row.to_string().contains(tr("CPU trend"))),
+                visible
+            );
+        }
+        app.apply_status_metrics_config(StatusMetricsConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        assert!(app.metrics.trend_history.is_empty() && app.metrics.snapshot.is_none());
+    }
+
+    #[test]
+    fn remote_workers_stay_bounded_while_an_old_rpc_drains() {
+        let mut metrics = MetricsPoll::default();
+        let old = metrics.reserve_remote_worker().unwrap();
+        let current = metrics.reserve_remote_worker().unwrap();
+        assert!(metrics.reserve_remote_worker().is_none());
+        drop(old);
+        assert!(metrics.reserve_remote_worker().is_some());
+        drop(current);
+    }
+
+    #[test]
+    fn delayed_sample_cannot_repopulate_a_changed_workspace() {
+        let mut app = App::new_default();
+        app.metrics.workspace_root = app.files_root().join("previous");
+        let (tx, rx) = channel();
+        app.metrics.asking = Some(("local".into(), rx));
+        assert!(app.poll_host_metrics());
+        assert!(tx
+            .send(PollOutcome::Sample(
+                Box::new(local_snapshot(None)),
+                MetricsSupport::Supported
+            ))
+            .is_err());
+        assert!(app.metrics.snapshot.is_none());
+    }
+
+    #[test]
+    fn telemetry_deletes_old_trends_before_a_workspace_change_can_draw() {
+        let mut app = App::new_default();
+        app.set_metrics_snapshot_for_test(local_snapshot(None));
+        app.metrics.workspace_root = app.files_root().join("previous-root");
+        assert!(app.poll_host_metrics());
+        assert!(app.metrics.snapshot.is_none());
+        assert!(app.metrics.trend_history.is_empty());
     }
 
     #[test]

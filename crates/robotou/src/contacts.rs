@@ -56,6 +56,7 @@ struct Book {
     root: Option<PathBuf>,
     db: Option<Connection>,
     people: Vec<Person>,
+    defaults: std::collections::HashMap<String, i64>,
     visible: Vec<usize>,
     filter: String,
     selected: usize,
@@ -90,6 +91,7 @@ impl Book {
             )?);
         }
         self.people = store::load(self.db.as_ref().unwrap())?;
+        self.defaults = store::defaults(self.db.as_ref().unwrap())?;
         let query = self.filter.to_lowercase();
         self.visible = self
             .people
@@ -118,6 +120,66 @@ impl Book {
             .current()
             .and_then(|p| store::avatar(self.db.as_ref()?, p.id()).ok().flatten())
             .map(Photo::new);
+    }
+    fn sender_choice(&self) -> Option<(&'static str, &'static str)> {
+        if !matches!(self.mode, Mode::Browse) {
+            return None;
+        }
+        let p = self.current()?;
+        let address = p.fields[2].trim();
+        if address.is_empty() {
+            return None;
+        }
+        if self.defaults.get(&address.to_ascii_lowercase()) == Some(&p.id()) {
+            Some(("Clear preferred sender contact", "contacts.clear_sender"))
+        } else if self.people.iter().any(|other| {
+            other.id() != p.id() && other.fields[2].trim().eq_ignore_ascii_case(address)
+        }) {
+            Some((
+                "Prefer this contact for this email address",
+                "contacts.prefer_sender",
+            ))
+        } else {
+            None
+        }
+    }
+    fn open_sender(&mut self, address: &str) -> Result<()> {
+        if !matches!(self.mode, Mode::Browse) {
+            self.note = tr("Finish the open contact form first.").into();
+            return Ok(());
+        }
+        self.filter.clear();
+        self.refresh(0)?;
+        self.note.clear();
+        let matches: Vec<_> = self
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.fields[2].trim().eq_ignore_ascii_case(address))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(preferred) = self.defaults.get(&address.to_ascii_lowercase()) {
+            if let Some(&index) = matches.iter().find(|&&i| self.people[i].id() == *preferred) {
+                self.choose(index);
+                return Ok(());
+            }
+        }
+        match matches.as_slice() {
+            [] => {
+                let mut person = Person::default();
+                person.fields[2] = address.to_owned();
+                self.mode = Mode::Edit(Box::new(Form::new(person, &self.people)));
+                self.note = tr("Review the sender before saving a new contact.").into();
+            }
+            [index] => self.choose(*index),
+            _ => {
+                self.filter = address.to_owned();
+                self.visible = matches;
+                self.choose(0);
+                self.note = tr("Several contacts share this address. Select one.").into();
+            }
+        }
+        Ok(())
     }
     fn input(&mut self, key: KeyEvent) -> Result<Handled> {
         let key = suggest::form_key(key);
@@ -280,6 +342,17 @@ impl Pane for Book {
     }
     fn menu(&self) -> Vec<robotou_core::MenuItem> {
         let items: &[(&str, &str)] = match &self.mode {
+            Mode::Browse
+                if crate::addons::is_enabled("mail")
+                    && self
+                        .current()
+                        .is_some_and(|p| !p.fields[2].trim().is_empty()) =>
+            {
+                &[
+                    ("Write email to contact", "contacts.email"),
+                    ("Contact QR", "contacts.qr"),
+                ]
+            }
             Mode::Browse if self.current().is_some() => &[("Contact QR", "contacts.qr")],
             Mode::Edit(_) => &[
                 ("Add field", "contacts.field"),
@@ -290,14 +363,54 @@ impl Pane for Book {
         };
         items
             .iter()
-            .map(|&(label, id)| robotou_core::MenuItem {
+            .copied()
+            .chain(self.sender_choice())
+            .map(|(label, id)| robotou_core::MenuItem {
                 key: String::new(),
                 label: tr(label).into(),
                 command: id.into(),
             })
             .collect()
     }
-    fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
+    fn run_command(&mut self, id: &str, args: &[String], ctx: &mut Ctx) -> bool {
+        if matches!(id, "contacts.prefer_sender" | "contacts.clear_sender") {
+            if self.sender_choice().is_some_and(|(_, action)| action == id) {
+                if let (Some(db), Some(p)) = (&self.db, self.current()) {
+                    let key = p.id();
+                    let clear = id == "contacts.clear_sender";
+                    self.note = match store::prefer(db, p, clear).and_then(|()| self.refresh(key)) {
+                        Ok(()) if clear => tr("Preferred contact cleared").into(),
+                        Ok(()) => tr("Preferred contact saved").into(),
+                        Err(e) => e.to_string(),
+                    }
+                }
+            }
+            return true;
+        }
+        if id == "personal.sender_contact" {
+            let [address] = args else {
+                return false;
+            };
+            if let Err(err) = self.open_sender(address) {
+                self.note = err.to_string();
+            }
+            return true;
+        }
+        if id == "contacts.email" && matches!(self.mode, Mode::Browse) {
+            if let Some(person) = self.current() {
+                let address = person.fields[2].trim();
+                let valid = address.split_once('@').is_some_and(|(user, domain)| {
+                    !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+                }) && !address.contains([',', ';', '<', '>', ':'])
+                    && !address.chars().any(|c| c.is_whitespace() || c.is_control());
+                if valid {
+                    ctx.run("personal.contact_mail", vec![address.to_owned()]);
+                } else {
+                    self.note = tr("Enter one email address for this contact.").into();
+                }
+            }
+            return true;
+        }
         let action = match (&self.mode, id) {
             (Mode::Browse, "contacts.qr") => Some(K::Char('q').into()),
             (Mode::Edit(_), "contacts.field") => Some(K::F(3).into()),
