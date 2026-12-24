@@ -32,41 +32,35 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-tests
       - name: Check tag and release notes
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$GITHUB_REF_NAME" = "v$version"
           test -s "docs/releases/$GITHUB_REF_NAME.md"
-      - name: Verify WebKitGTK rendering
+      - name: Install desktop dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
-          cargo build --locked -p robotou --bin robotou
-          dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py target/debug/robotou
       - name: Test file tree, database and desktop preview
         run: |
           cargo test --locked -p robotou-files -p robotou-sql --lib
           cargo test --locked -p robotou --bin robotou -- preview sql sqlite webview:: visual_markdown memo:: --test-threads=2
 
+      - name: Check Agent permissions, plugin interactions and OTP
+        run: |
+          cargo test --locked -p robotou-agent -p robotou-otp-addon -p robotou-mail-addon -p robotou-mail --lib -- --test-threads=4
+          cargo test --locked -p robotou --bin robotou -- auto_shell_requires_consent revoking_access_during_ssh_review closing_chat_during_read db_right_click_table db_tree_context narrow_plugin_toolbar contact_form_persistence
+          xvfb-run -a cargo test --locked -p robotou --bin robotou -- --ignored otp_from_isolated_image_clipboard
+
   build:
-    name: Package ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+    name: Package Linux x86_64 desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
-      TARGET: ${{ matrix.target }}
-      # Stable automatic updates are enabled by ROBOTOU_COMMIT. Keep previews opt-in.
+      TARGET: x86_64-unknown-linux-gnu
       ROBOTOU_PREVIEW: '1'
       CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
@@ -74,34 +68,28 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          targets: ${{ matrix.target }}
-      - name: Build native Linux binary
+          shared-key: desktop-release
+      - name: Build native Linux desktop
         run: |
-          args=()
-          if [[ "$TARGET" == *-gnu ]]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq libwebkit2gtk-4.1-dev
-          fi
-          if [[ "$TARGET" == *-musl ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq musl-tools
-            args+=(--no-default-features --features mail)
-          fi
-          cargo build --release --locked -p robotou --bin robotou --target "$TARGET" "${args[@]}"
-      - name: Package and verify extracted executable
+          rustc -vV | grep -Fx "host: $TARGET"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
+          cargo build --release --locked -p robotou --bin robotou
+      - name: Package and test the extracted desktop
         run: |
-          sh ci/package-linux.sh "$TARGET" "target/$TARGET/release/robotou" dist
-          tar -xzf "dist/robotou-$TARGET.tar.gz"
-          bin="./robotou-$TARGET/robotou"
+          sh ci/package-linux.sh "$TARGET" target/release/robotou dist
+          tar -xzf "dist/robotou-$TARGET.tar.gz" -C "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/robotou-$TARGET/robotou"
           test "$("$bin" --version)" = "robotou ${GITHUB_REF_NAME#v}"
           "$bin" --help > /dev/null
-          if [[ "$TARGET" == *-musl ]]; then
-            file "$bin" | grep -q static
-          fi
+          dbus-run-session -- xvfb-run -a python3 -B ci/webview.py "$bin"
+          dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py "$bin"
       - uses: actions/upload-artifact@v4
         with:
-          name: robotou-${{ matrix.target }}
-          path: dist/robotou-${{ matrix.target }}.tar.gz
+          name: robotou-${{ env.TARGET }}
+          path: dist/robotou-${{ env.TARGET }}.tar.gz
           compression-level: 0
           if-no-files-found: error
 
@@ -119,16 +107,14 @@ jobs:
             docs/releases
       - uses: actions/download-artifact@v4
         with:
-          pattern: robotou-*
-          merge-multiple: true
+          name: robotou-x86_64-unknown-linux-gnu
           path: dist
       - name: Check Linux packages and generate checksums
         run: |
           cp install.sh dist/
           cd dist
-          packages=(robotou-{aarch64,x86_64}-unknown-linux-{gnu,musl}.tar.gz)
-          for package in "${packages[@]}"; do test -s "$package"; done
-          sha256sum install.sh "${packages[@]}" > SHA256SUMS
+          test -s robotou-x86_64-unknown-linux-gnu.tar.gz
+          sha256sum install.sh robotou-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Publish Linux prerelease
         env:
@@ -137,6 +123,6 @@ jobs:
         run: |
           test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$GITHUB_REF_NAME" --verify-tag --target "$GITHUB_SHA" \
-            --prerelease --latest=false --title "Robotou $GITHUB_REF_NAME · Linux 桌面预览版" \
+            --prerelease --latest=false --title "Robotou $GITHUB_REF_NAME · Linux x86_64 桌面预览版" \
             --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
-            dist/robotou-{aarch64,x86_64}-unknown-linux-{gnu,musl}.tar.gz dist/install.sh dist/SHA256SUMS
+            dist/robotou-x86_64-unknown-linux-gnu.tar.gz dist/install.sh dist/SHA256SUMS
