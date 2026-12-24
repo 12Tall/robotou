@@ -223,10 +223,12 @@ impl CleanupReport {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn leftover(detail: std::io::Error) -> Self {
-        Self {
-            detail: Some(detail),
-            retained_directory: None,
-        }
+        Self::from(detail)
+    }
+
+    /// Error returned when a staging entry could not be removed.
+    pub fn detail(&self) -> Option<&std::io::Error> {
+        self.detail.as_ref()
     }
 
     /// A newly created directory could not be verified as ours and empty.
@@ -237,6 +239,15 @@ impl CleanupReport {
 
     fn error_kind(&self) -> Option<std::io::ErrorKind> {
         self.detail.as_ref().map(std::io::Error::kind)
+    }
+}
+
+impl From<std::io::Error> for CleanupReport {
+    fn from(detail: std::io::Error) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::default()
+        }
     }
 }
 

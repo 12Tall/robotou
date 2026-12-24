@@ -186,6 +186,22 @@ impl LeaseLockGuard for ExporterLock {}
 impl LeaseLockGuard for MutationLock {}
 impl LeaseLockGuard for DeviceLock {}
 
+#[cfg(test)]
+impl DeviceLock {
+    pub(crate) fn set_open_file_description_offset(&self, offset: i64) {
+        assert_eq!(
+            unsafe { libc::lseek(self._owned._file.as_raw_fd(), offset, libc::SEEK_SET) },
+            offset
+        );
+    }
+
+    pub(crate) fn open_file_description_offset(&self) -> i64 {
+        let offset = unsafe { libc::lseek(self._owned._file.as_raw_fd(), 0, libc::SEEK_CUR) };
+        assert!(offset >= 0, "cannot inspect device-lock description offset");
+        offset
+    }
+}
+
 fn acquire(
     tree: &RootTree,
     directory: RawFd,

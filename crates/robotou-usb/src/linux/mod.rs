@@ -7,6 +7,7 @@ pub mod journal;
 mod launcher;
 pub mod locks;
 pub(crate) mod process;
+pub mod safety;
 mod sysfs;
 mod transport;
 
@@ -24,6 +25,12 @@ pub use journal::{
 };
 pub use launcher::{HelperChild, LinuxHelperSpawner, SudoMode};
 pub use locks::{DeviceLock, ExporterLock, MutationLock, RootLeaseLocks};
+pub use safety::{
+    parse_match_busid, parse_usbip_status, CdcAssociationEvidence, CdcEthernetEvidence,
+    DescendantEvidence, DescendantKind, EndpointCompanionEvidence, EndpointEvidence, IadEvidence,
+    PrivilegedSysfs, RootInterfaceDescriptor, RootSnapshot, SavedDriverTarget, UsbSpeed,
+    UsbipStatus,
+};
 pub use sysfs::{LinuxSysfs, SystemBootIdentity};
 
 #[cfg(test)]

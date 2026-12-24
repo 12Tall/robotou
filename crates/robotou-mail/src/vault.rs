@@ -48,9 +48,114 @@ pub struct Vault {
     pub accounts: Vec<Account>,
 }
 
+/// Final encrypted bytes ready for the one bounded atomic file commit.
+pub struct PreparedVault {
+    path: PathBuf,
+    bytes: String,
+}
+
+/// Restricted capability for the Mail profile owner. Adapters receive neither this value nor a
+/// writing method on [`PreparedVault`].
+#[doc(hidden)]
+pub struct OwnerCommitCapability<'a> {
+    _proof: &'a robotou_otp::keyring::CommitProof,
+}
+
+/// Result of the staging boundary. Cancellation removes the staging file before returning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedCommit {
+    Committed,
+    CancelledBeforeReplace,
+}
+
+impl<'a> OwnerCommitCapability<'a> {
+    /// Constructs the Mail capability from the unforgeable proof supplied by a keyring fence.
+    #[doc(hidden)]
+    pub fn for_profile_owner(proof: &'a robotou_otp::keyring::CommitProof) -> Self {
+        Self { _proof: proof }
+    }
+}
+
+impl PreparedVault {
+    /// Stages the already-prepared ciphertext, asks the owner to revalidate authority, then
+    /// atomically replaces the destination. This must be called inside a keyring commit fence.
+    #[doc(hidden)]
+    pub fn commit_for_owner(
+        &self,
+        _capability: &OwnerCommitCapability<'_>,
+        mut admitted: impl FnMut() -> bool,
+    ) -> Result<PreparedCommit, VaultError> {
+        let tmp = self.path.with_extension("tmp");
+        if !admitted() {
+            return Ok(PreparedCommit::CancelledBeforeReplace);
+        }
+        let staged = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(io(&tmp))?;
+            file.write_all(self.bytes.as_bytes()).map_err(io(&tmp))?;
+            file.sync_all().map_err(io(&tmp))?;
+            Ok::<_, VaultError>(())
+        })();
+        if let Err(error) = staged {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        if !admitted() {
+            std::fs::remove_file(&tmp).map_err(io(&tmp))?;
+            return Ok(PreparedCommit::CancelledBeforeReplace);
+        }
+        if let Err(error) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io(&self.path)(error));
+        }
+        Ok(PreparedCommit::Committed)
+    }
+
+    /// Compatibility writer for the existing Vault APIs. New profile-owner code uses
+    /// [`Self::commit_for_owner`] under the keyring fence instead.
+    fn commit(&self) -> Result<(), VaultError> {
+        let tmp = self.path.with_extension("tmp");
+        let result = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp).map_err(io(&tmp))?;
+            file.write_all(self.bytes.as_bytes()).map_err(io(&tmp))?;
+            file.sync_all().map_err(io(&tmp))?;
+            std::fs::rename(&tmp, &self.path).map_err(io(&self.path))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
 impl Vault {
     /// Makes a new, empty vault at `path` and writes it.
     pub fn create(path: &Path, passphrase: &str, cost: Cost) -> Result<Self, VaultError> {
+        let (vault, prepared) = Self::prepare_create(path, passphrase, cost)?;
+        prepared.commit()?;
+        Ok(vault)
+    }
+
+    /// Derives and encrypts a new empty vault without writing it.
+    pub fn prepare_create(
+        path: &Path,
+        passphrase: &str,
+        cost: Cost,
+    ) -> Result<(Self, PreparedVault), VaultError> {
         if path.exists() {
             return Err(VaultError::Exists(path.to_path_buf()));
         }
@@ -59,8 +164,8 @@ impl Vault {
             seal: SealKey::new(passphrase, cost)?,
             accounts: Vec::new(),
         };
-        vault.save()?;
-        Ok(vault)
+        let prepared = vault.prepare_save()?;
+        Ok((vault, prepared))
     }
 
     /// Opens the vault at `path` with its passphrase.
@@ -72,6 +177,16 @@ impl Vault {
 
     /// Makes a new, empty vault at `path` sealed with `seal` (the shared passphrase's key).
     pub fn create_with_key(path: &Path, seal: SealKey) -> Result<Self, VaultError> {
+        let (vault, prepared) = Self::prepare_create_with_key(path, seal)?;
+        prepared.commit()?;
+        Ok(vault)
+    }
+
+    /// Encrypts a new empty vault with an already-derived key without writing it.
+    pub fn prepare_create_with_key(
+        path: &Path,
+        seal: SealKey,
+    ) -> Result<(Self, PreparedVault), VaultError> {
         if path.exists() {
             return Err(VaultError::Exists(path.to_path_buf()));
         }
@@ -80,8 +195,15 @@ impl Vault {
             seal,
             accounts: Vec::new(),
         };
-        vault.save()?;
-        Ok(vault)
+        let prepared = vault.prepare_save()?;
+        Ok((vault, prepared))
+    }
+
+    /// Opens an already joined vault with its exact seal key, without any rekey fallback.
+    pub fn open_with_key(path: &Path, key: &SealKey) -> Result<Self, VaultError> {
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
+        let plain = ente::open_with_key(&text, key)?;
+        Self::read(path, &plain, key.clone())
     }
 
     /// Opens the vault at `path` with an unlocked key: at once when it was sealed with that
@@ -89,13 +211,26 @@ impl Vault {
     /// passphrase of its own refuses here ([`ente::Error::WrongPassword`]) until
     /// [`Vault::open`] with that passphrase and [`Vault::rekey`] join it.
     pub fn open_unlocked(path: &Path, unlocked: &Unlocked) -> Result<Self, VaultError> {
+        let (vault, prepared) = Self::open_unlocked_readonly(path, unlocked)?;
+        if let Some(prepared) = prepared {
+            prepared.commit()?;
+        }
+        Ok(vault)
+    }
+
+    /// Opens with a shared key without writing. When an older independently salted vault needs to
+    /// be resealed, the returned prepared bytes are ready for the caller's keyring commit fence.
+    pub fn open_unlocked_readonly(
+        path: &Path,
+        unlocked: &Unlocked,
+    ) -> Result<(Self, Option<PreparedVault>), VaultError> {
         let text = Zeroizing::new(std::fs::read_to_string(path).map_err(io(path))?);
         match ente::open_with_key(&text, &unlocked.key) {
-            Ok(plain) => Self::read(path, &plain, unlocked.key.clone()),
+            Ok(plain) => Ok((Self::read(path, &plain, unlocked.key.clone())?, None)),
             Err(ente::Error::OtherKey) => {
                 let mut vault = Self::open(path, &unlocked.passphrase)?;
-                vault.rekey(unlocked.key.clone())?;
-                Ok(vault)
+                let prepared = vault.prepare_rekey(unlocked.key.clone())?;
+                Ok((vault, Some(prepared)))
             }
             Err(e) => Err(e.into()),
         }
@@ -118,8 +253,14 @@ impl Vault {
 
     /// Seals the vault with `seal` from now on, and saves it so.
     pub fn rekey(&mut self, seal: SealKey) -> Result<(), VaultError> {
+        let prepared = self.prepare_rekey(seal)?;
+        prepared.commit()
+    }
+
+    /// Changes the in-memory seal and prepares the final encrypted bytes without writing them.
+    pub fn prepare_rekey(&mut self, seal: SealKey) -> Result<PreparedVault, VaultError> {
         self.seal = seal;
-        self.save()
+        self.prepare_save()
     }
 
     pub fn path(&self) -> &Path {
@@ -129,6 +270,12 @@ impl Vault {
     /// Encrypts the accounts and replaces the file: written beside it, readable by the owner
     /// only, then renamed over it, so a crash leaves the old or the new vault, never half.
     pub fn save(&self) -> Result<(), VaultError> {
+        self.prepare_save()?.commit()
+    }
+
+    /// Serializes and encrypts the complete vault and creates its parent directory, without
+    /// touching the destination file. The returned commit contains no crypto or serialization.
+    pub fn prepare_save(&self) -> Result<PreparedVault, VaultError> {
         #[derive(Serialize)]
         struct Out<'a> {
             accounts: &'a [Account],
@@ -139,24 +286,13 @@ impl Vault {
             })
             .expect("accounts serialise"),
         );
-        let file = self.seal.seal(plain.as_bytes());
+        let bytes = self.seal.seal(plain.as_bytes());
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).map_err(io(dir))?;
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            let mut f = options.open(&tmp).map_err(io(&tmp))?;
-            f.write_all(file.as_bytes()).map_err(io(&tmp))?;
-            f.sync_all().map_err(io(&tmp))?;
-        }
-        std::fs::rename(&tmp, &self.path).map_err(io(&self.path))?;
-        Ok(())
+        Ok(PreparedVault {
+            path: self.path.clone(),
+            bytes,
+        })
     }
 }
 
@@ -186,6 +322,148 @@ mod tests {
                 password: Zeroizing::new("app-password-123".into()),
             },
         }
+    }
+
+    fn commit_prepared(
+        prepared: &PreparedVault,
+        admitted: impl FnMut() -> bool,
+    ) -> Result<PreparedCommit, VaultError> {
+        let keyring = robotou_otp::Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("prepared vault test", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("prepared vault test".into()),
+        });
+        keyring
+            .with_commit(generation, |proof| {
+                prepared
+                    .commit_for_owner(&OwnerCommitCapability::for_profile_owner(proof), admitted)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn prepared_owner_create_save_and_replacement_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail/accounts.json");
+        let passphrase = "prepared roundtrip";
+
+        let (mut vault, create) = Vault::prepare_create(&path, passphrase, Cost::MIN).unwrap();
+        assert_eq!(
+            commit_prepared(&create, || true).unwrap(),
+            PreparedCommit::Committed
+        );
+        assert!(Vault::open(&path, passphrase).unwrap().accounts.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        vault.accounts.push(account("saved@example.com"));
+        let save = vault.prepare_save().unwrap();
+        assert_eq!(
+            commit_prepared(&save, || true).unwrap(),
+            PreparedCommit::Committed
+        );
+        let opened = Vault::open(&path, passphrase).unwrap();
+        assert_eq!(opened.accounts.len(), 1);
+        assert_eq!(opened.accounts[0].address, "saved@example.com");
+
+        vault.accounts.clear();
+        vault.accounts.push(account("replacement@example.com"));
+        let replacement = vault.prepare_save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            commit_prepared(&replacement, || true).unwrap(),
+            PreparedCommit::Committed
+        );
+        assert_ne!(std::fs::read(&path).unwrap(), before);
+        let opened = Vault::open(&path, passphrase).unwrap();
+        assert_eq!(opened.accounts.len(), 1);
+        assert_eq!(opened.accounts[0].address, "replacement@example.com");
+    }
+
+    #[test]
+    fn prepared_cancellation_preserves_existing_destination_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut vault = Vault::create(&path, "cancel replacement", Cost::MIN).unwrap();
+        vault.accounts.push(account("before@example.com"));
+        vault.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        vault.accounts.clear();
+        vault.accounts.push(account("after@example.com"));
+        let prepared = vault.prepare_save().unwrap();
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            commit_prepared(&prepared, || {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            })
+            .unwrap(),
+            PreparedCommit::CancelledBeforeReplace
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_extension("tmp").exists());
+        assert_eq!(
+            Vault::open(&path, "cancel replacement").unwrap().accounts[0].address,
+            "before@example.com"
+        );
+    }
+
+    #[test]
+    fn prepared_cancel_before_staging_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let (_vault, prepared) =
+            Vault::prepare_create(&path, "prepared cancel", Cost::MIN).unwrap();
+
+        assert_eq!(
+            commit_prepared(&prepared, || false).unwrap(),
+            PreparedCommit::CancelledBeforeReplace
+        );
+        assert!(!path.exists());
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn prepared_cancel_after_staging_removes_the_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let (_vault, prepared) =
+            Vault::prepare_create(&path, "prepared cancel", Cost::MIN).unwrap();
+        let calls = std::cell::Cell::new(0);
+
+        assert_eq!(
+            commit_prepared(&prepared, || {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            })
+            .unwrap(),
+            PreparedCommit::CancelledBeforeReplace
+        );
+        assert_eq!(calls.get(), 2);
+        assert!(!path.exists());
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn staging_cleanup_removes_the_temporary_file_after_replace_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("destination");
+        std::fs::create_dir(&path).unwrap();
+        let prepared = PreparedVault {
+            path: path.clone(),
+            bytes: "already encrypted".into(),
+        };
+
+        assert!(commit_prepared(&prepared, || true).is_err());
+        assert!(path.is_dir());
+        assert!(!path.with_extension("tmp").exists());
     }
 
     #[test]

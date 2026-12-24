@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    write_helper_frame, ControlFrame, HelperFrame, InterfaceDriver, LeaseHandle, Renew,
-    SafetyProbe, StopLease, UsbKernel, VirtualClock,
+    write_helper_frame, BindReceipt, ControlFrame, HelperFrame, InterfaceDriver, KernelRequest,
+    LeaseHandle, Renew, RestorationDisposition, RestorationReceipt, SafetyProbe, StopLease,
+    UsbKernel, VirtualClock,
 };
 use guardian::{recover_one, supervise, Binding, End, GuardedDrivers};
 use std::os::unix::net::UnixStream;
@@ -30,6 +31,8 @@ struct Device<'a> {
     state: Mutex<Binding>,
     restores: AtomicUsize,
     clock: VirtualClock,
+    stale_bind: bool,
+    stale_restore: bool,
     fail_restore: bool,
     replace: bool,
     unsettled: bool,
@@ -50,6 +53,8 @@ impl<'a> Device<'a> {
             state,
             restores: AtomicUsize::new(0),
             clock: VirtualClock::default(),
+            stale_bind: false,
+            stale_restore: false,
             fail_restore: false,
             replace: false,
             unsettled: false,
@@ -83,41 +88,53 @@ impl SafetyProbe for Device<'_> {
 }
 
 impl UsbKernel for Device<'_> {
-    fn bind_owned(
-        &self,
-        lease: LeaseHandle,
-        key: &LeaseKey,
-    ) -> Result<DeviceIncarnation, UsbError> {
+    fn bind_owned(&self, request: &KernelRequest) -> Result<BindReceipt, UsbError> {
         assert_eq!(self.phase(), JournalPhase::BindIntent);
         assert!(self.recover().is_err());
+        assert_eq!(request.key, self.j.key);
+        assert_eq!(request.lease, HANDLE);
+        assert_eq!(request.op, journal_operation(&self.j).op);
+        assert_eq!(request.covers, journal_operation(&self.j).covers);
         *self.state.lock().unwrap() = Binding::Owned {
-            owner: key.clone(),
-            lease,
+            owner: request.key.clone(),
+            lease: request.lease,
         };
         if self.expire {
             self.clock.advance(Duration::from_secs(5));
         }
-        Ok(key.incarnation.clone())
+        let mut reply = request.clone();
+        if self.stale_bind {
+            reply.op.sequence -= 1;
+        }
+        Ok(BindReceipt::new(reply, self.j.journal_id.clone()))
     }
-    fn restore_owned(
-        &self,
-        lease: LeaseHandle,
-        key: &LeaseKey,
-        snapshot: &DriverSnapshot,
-    ) -> Result<DeviceIncarnation, UsbError> {
+
+    fn restore_owned(&self, request: &KernelRequest) -> Result<RestorationReceipt, UsbError> {
         assert_eq!(self.phase(), JournalPhase::RestoreIntent);
-        assert_eq!(lease, HANDLE);
-        assert_eq!(key, &self.j.key);
-        assert_eq!(snapshot, &self.j.original_drivers);
+        assert_eq!(request.lease, HANDLE);
+        assert_eq!(request.key, self.j.key);
+        let record = self.store.read_record(&self.j.journal_id).unwrap();
+        let intent = record.pending_operation.unwrap();
+        assert_eq!(request.op, intent.op);
+        assert_eq!(request.covers, intent.covers);
+        assert_eq!(record.original_drivers, self.j.original_drivers);
         self.restores.fetch_add(1, Ordering::SeqCst);
         if !self.fail_restore {
             *self.state.lock().unwrap() = Binding::Local {
-                device: key.incarnation.clone(),
+                device: request.key.incarnation.clone(),
                 configuration: 1,
-                drivers: snapshot.clone(),
+                drivers: record.original_drivers,
             };
         }
-        Ok(key.incarnation.clone())
+        let mut reply = request.clone();
+        if self.stale_restore {
+            reply.covers.local ^= 1;
+        }
+        Ok(RestorationReceipt::new(
+            reply,
+            self.j.journal_id.clone(),
+            RestorationDisposition::ExactBindings,
+        ))
     }
 }
 
@@ -316,4 +333,37 @@ fn isolated_binding() {
     assert_eq!(device.restores.load(Ordering::SeqCst), 1);
     assert!(store.inspect_recovery("boot-a", uid()).unwrap().is_empty());
     println!("ROBOTOU_RESULT interrupted_binding_requires_an_independent_ownership_observation");
+}
+
+guardian_case!(
+    stale_receipts_do_not_authorize_a_transition,
+    isolated_stale_receipts
+);
+
+#[test]
+#[ignore]
+fn isolated_stale_receipts() {
+    if !is_isolated_helper("guardian_tests::isolated_stale_receipts") {
+        return;
+    }
+    for bind in [true, false] {
+        let (_tmp, anchor, _) = fixture();
+        let store = RootJournalStore::for_test(&anchor, uid()).unwrap();
+        let mut device = Device::new(&store);
+        device.stale_bind = bind;
+        device.stale_restore = !bind;
+        let (ui, stream) = UnixStream::pair().unwrap();
+        drop(ui);
+        let error = device.run(stream).unwrap_err();
+        if bind {
+            assert_eq!(error.kind, UsbErrorKind::Bind);
+        } else {
+            assert_eq!(error.kind, UsbErrorKind::RecoveryRequired);
+            assert_eq!(device.phase(), JournalPhase::RecoveryRequired);
+            device.recover().unwrap();
+        }
+        assert_eq!(device.restores.load(Ordering::SeqCst), 1);
+        assert!(store.inspect_recovery("boot-a", uid()).unwrap().is_empty());
+    }
+    println!("ROBOTOU_RESULT stale_receipts_do_not_authorize_a_transition");
 }

@@ -79,12 +79,18 @@ struct LeaseState {
 struct State {
     unlocked: Option<Unlocked>,
     generation: u64,
+    /// Monotonic identity of every lock request, including requests while already locked.
+    lock_requests: u64,
+    /// Terminal process-local disposition after a lifecycle identity can no longer advance.
+    exhausted: Option<CounterExhausted>,
     used_at: Duration,
     recall: Recall,
     activity_leases: HashMap<u64, LeaseState>,
     /// OTP crossed its own idle boundary and must be authenticated in the OTP pane, even if
     /// Mail keeps or later unlocks the shared key.
     otp_reauth_required: bool,
+    /// The one generation whose completed refresh may still be committed after locking.
+    retired: Option<u64>,
 }
 
 const MAX_ACTIVITY_LEASE: Duration = Duration::from_secs(60 * 60);
@@ -105,6 +111,35 @@ impl Drop for ActivityLease {
             if lease.count == 0 {
                 inner.activity_leases.remove(&self.generation);
             }
+        }
+    }
+}
+
+/// Unforgeable proof that a closure is running under the keyring commit fence.
+///
+/// Values are supplied only to [`Keyring::with_commit`] and
+/// [`Keyring::with_retired_commit`] closures.
+pub struct CommitProof {
+    _private: (),
+}
+
+/// A monotonic keyring identity cannot be allocated without reusing an older value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the keyring {counter} counter is exhausted")]
+pub struct CounterExhausted {
+    counter: &'static str,
+}
+
+impl CounterExhausted {
+    fn generation() -> Self {
+        Self {
+            counter: "generation",
+        }
+    }
+
+    fn lock_requests() -> Self {
+        Self {
+            counter: "lock request",
         }
     }
 }
@@ -130,10 +165,13 @@ impl Keyring {
             inner: Mutex::new(State {
                 unlocked: None,
                 generation: 0,
+                lock_requests: 0,
+                exhausted: None,
                 used_at,
                 recall: Recall::Ready,
                 activity_leases: HashMap::new(),
                 otp_reauth_required: false,
+                retired: None,
             }),
             store: Mutex::default(),
             clock,
@@ -177,7 +215,7 @@ impl Keyring {
     pub fn recall(self: &Arc<Self>, vaults: Vec<PathBuf>) -> bool {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.unlocked.is_some() {
+            if inner.unlocked.is_some() || inner.exhausted.is_some() {
                 return false;
             }
             match inner.recall {
@@ -197,13 +235,23 @@ impl Keyring {
                 let mut inner = keyring.inner.lock().unwrap_or_else(|e| e.into_inner());
                 // Unless a passphrase was typed, or the user locked, meanwhile.
                 if let Some(unlocked) = recalled {
-                    if inner.generation == generation
+                    if inner.exhausted.is_none()
+                        && inner.generation == generation
                         && inner.unlocked.is_none()
                         && inner.recall == Recall::Running
                     {
-                        inner.unlocked = Some(unlocked);
-                        inner.generation += 1;
-                        inner.used_at = keyring.clock.now();
+                        match Self::next_generation(&inner) {
+                            Ok(generation) => {
+                                inner.unlocked = Some(unlocked);
+                                inner.generation = generation;
+                                inner.used_at = keyring.clock.now();
+                                inner.retired = None;
+                            }
+                            Err(error) => {
+                                Self::exhaust(&mut inner, error);
+                                tracing::error!("cannot recall the vault: {error}");
+                            }
+                        }
                     }
                 }
                 if inner.recall == Recall::Running {
@@ -216,21 +264,56 @@ impl Keyring {
 
     /// Locks on the user's word: the remembered passphrase is not used again in this run.
     pub fn hold(&self) -> u64 {
+        self.try_hold().unwrap_or_else(|error| {
+            tracing::error!("cannot advance the keyring while holding: {error}");
+            self.generation()
+        })
+    }
+
+    /// Checked form of [`Self::hold`]. Exhaustion locks and permanently ends authority.
+    pub fn try_hold(&self) -> Result<u64, CounterExhausted> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = inner.exhausted {
+            return Err(error);
+        }
+        if let Err(error) = Self::ensure_lock_capacity(&inner) {
+            inner.recall = Recall::Held;
+            Self::exhaust(&mut inner, error);
+            return Err(error);
+        }
+        inner.lock_requests += 1;
         inner.recall = Recall::Held;
-        Self::lock_inner(&mut inner)
+        Ok(Self::lock_inner(&mut inner))
     }
 
     /// Atomically holds and locks only when `generation` is still the current unlocked session.
     /// An old Web window therefore cannot lock a newer generation between a separate authority
     /// check and [`Keyring::hold`].
     pub fn hold_generation(&self, generation: u64) -> Option<u64> {
+        self.try_hold_generation(generation)
+            .unwrap_or_else(|error| {
+                tracing::error!("cannot advance the keyring while holding a generation: {error}");
+                (self.generation() == generation).then_some(generation)
+            })
+    }
+
+    /// Checked form of [`Self::hold_generation`].
+    pub fn try_hold_generation(&self, generation: u64) -> Result<Option<u64>, CounterExhausted> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != generation || inner.unlocked.is_none() {
-            return None;
+        if let Some(error) = inner.exhausted {
+            return Err(error);
         }
+        if inner.generation != generation || inner.unlocked.is_none() {
+            return Ok(None);
+        }
+        if let Err(error) = Self::ensure_lock_capacity(&inner) {
+            inner.recall = Recall::Held;
+            Self::exhaust(&mut inner, error);
+            return Err(error);
+        }
+        inner.lock_requests += 1;
         inner.recall = Recall::Held;
-        Some(Self::lock_inner(&mut inner))
+        Ok(Some(Self::lock_inner(&mut inner)))
     }
 
     /// Forgets the remembered passphrase (the vaults stay as they are).
@@ -255,11 +338,30 @@ impl Keyring {
 
     /// Keeps the key; returns the new generation.
     pub fn unlock(&self, unlocked: Unlocked) -> u64 {
+        self.try_unlock(unlocked).unwrap_or_else(|error| {
+            tracing::error!("cannot advance the keyring while unlocking: {error}");
+            self.generation()
+        })
+    }
+
+    /// Checked form of [`Self::unlock`]. Exhaustion stays locked and permanently ends authority.
+    pub fn try_unlock(&self, unlocked: Unlocked) -> Result<u64, CounterExhausted> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(error) = inner.exhausted {
+            return Err(error);
+        }
+        let generation = match Self::next_generation(&inner) {
+            Ok(generation) => generation,
+            Err(error) => {
+                Self::exhaust(&mut inner, error);
+                return Err(error);
+            }
+        };
         inner.unlocked = Some(unlocked);
-        inner.generation += 1;
+        inner.generation = generation;
         inner.used_at = self.clock.now();
-        inner.generation
+        inner.retired = None;
+        Ok(generation)
     }
 
     /// After a vault opened with a typed passphrase: when another vault already unlocked a key,
@@ -267,23 +369,194 @@ impl Keyring {
     /// vault's key becomes the shared one. Returns that and the generation now current.
     /// The typed passphrase is remembered (see [`Keyring::set_store`]).
     pub fn join(&self, key: &SealKey, passphrase: Zeroizing<String>) -> (Option<SealKey>, u64) {
+        self.try_join(key, passphrase).unwrap_or_else(|error| {
+            tracing::error!("cannot advance the keyring while joining: {error}");
+            (None, self.generation())
+        })
+    }
+
+    /// Checked form of [`Self::join`]. Exhaustion does not install or remember the passphrase.
+    pub fn try_join(
+        &self,
+        key: &SealKey,
+        passphrase: Zeroizing<String>,
+    ) -> Result<(Option<SealKey>, u64), CounterExhausted> {
+        let result = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(error) = inner.exhausted {
+                return Err(error);
+            }
+            if let Some(shared) = &inner.unlocked {
+                (Some(shared.key.clone()), inner.generation)
+            } else {
+                let generation = match Self::next_generation(&inner) {
+                    Ok(generation) => generation,
+                    Err(error) => {
+                        Self::exhaust(&mut inner, error);
+                        return Err(error);
+                    }
+                };
+                inner.unlocked = Some(Unlocked {
+                    key: key.clone(),
+                    passphrase: passphrase.clone(),
+                });
+                inner.generation = generation;
+                inner.used_at = self.clock.now();
+                inner.retired = None;
+                (None, generation)
+            }
+        };
         self.remember(&passphrase);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shared) = &inner.unlocked {
-            return (Some(shared.key.clone()), inner.generation);
-        }
-        inner.unlocked = Some(Unlocked {
-            key: key.clone(),
+        Ok(result)
+    }
+
+    /// Joins only while the captured keyring generation is unchanged and `admitted` still holds.
+    /// The generation check, cancellation check and key installation are one operation under the
+    /// existing keyring fence. A rejected passphrase is dropped and zeroized without publication.
+    pub fn join_if_unchanged(
+        &self,
+        generation: u64,
+        lock_requests: u64,
+        admitted: impl FnOnce() -> bool,
+        key: &SealKey,
+        passphrase: Zeroizing<String>,
+    ) -> Option<(Option<SealKey>, u64)> {
+        self.try_join_if_unchanged(generation, lock_requests, admitted, key, passphrase)
+            .unwrap_or_else(|error| {
+                tracing::error!("cannot advance the keyring while conditionally joining: {error}");
+                None
+            })
+    }
+
+    /// Checked form of [`Self::join_if_unchanged`].
+    pub fn try_join_if_unchanged(
+        &self,
+        generation: u64,
+        lock_requests: u64,
+        admitted: impl FnOnce() -> bool,
+        key: &SealKey,
+        passphrase: Zeroizing<String>,
+    ) -> Result<Option<(Option<SealKey>, u64)>, CounterExhausted> {
+        self.try_join_if_unchanged_and_then(
+            generation,
+            lock_requests,
+            admitted,
+            key,
             passphrase,
-        });
-        inner.generation += 1;
-        inner.used_at = self.clock.now();
-        (None, inner.generation)
+            |_| {},
+        )
+    }
+
+    /// As [`Self::join_if_unchanged`], recording the installed generation before the keyring fence
+    /// is released. This lets an initializer publish its own generation without a monitor race.
+    pub fn join_if_unchanged_and_then(
+        &self,
+        generation: u64,
+        lock_requests: u64,
+        admitted: impl FnOnce() -> bool,
+        key: &SealKey,
+        passphrase: Zeroizing<String>,
+        installed: impl FnOnce(u64),
+    ) -> Option<(Option<SealKey>, u64)> {
+        self.try_join_if_unchanged_and_then(
+            generation,
+            lock_requests,
+            admitted,
+            key,
+            passphrase,
+            installed,
+        )
+        .unwrap_or_else(|error| {
+            tracing::error!("cannot advance the keyring while conditionally joining: {error}");
+            None
+        })
+    }
+
+    /// Checked form of [`Self::join_if_unchanged_and_then`].
+    pub fn try_join_if_unchanged_and_then(
+        &self,
+        generation: u64,
+        lock_requests: u64,
+        admitted: impl FnOnce() -> bool,
+        key: &SealKey,
+        passphrase: Zeroizing<String>,
+        installed: impl FnOnce(u64),
+    ) -> Result<Option<(Option<SealKey>, u64)>, CounterExhausted> {
+        let result = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(error) = inner.exhausted {
+                return Err(error);
+            }
+            if inner.generation != generation || inner.lock_requests != lock_requests || !admitted()
+            {
+                return Ok(None);
+            }
+            let result = if let Some(shared) = &inner.unlocked {
+                (Some(shared.key.clone()), inner.generation)
+            } else {
+                let generation = match Self::next_generation(&inner) {
+                    Ok(generation) => generation,
+                    Err(error) => {
+                        Self::exhaust(&mut inner, error);
+                        return Err(error);
+                    }
+                };
+                inner.unlocked = Some(Unlocked {
+                    key: key.clone(),
+                    passphrase: passphrase.clone(),
+                });
+                inner.generation = generation;
+                inner.used_at = self.clock.now();
+                inner.retired = None;
+                (None, generation)
+            };
+            installed(result.1);
+            result
+        };
+        self.remember(&passphrase);
+        Ok(Some(result))
+    }
+
+    fn next_generation(inner: &State) -> Result<u64, CounterExhausted> {
+        let generation = inner
+            .generation
+            .checked_add(1)
+            .ok_or_else(CounterExhausted::generation)?;
+        if generation == u64::MAX {
+            return Err(CounterExhausted::generation());
+        }
+        Ok(generation)
+    }
+
+    fn ensure_lock_capacity(inner: &State) -> Result<(), CounterExhausted> {
+        inner
+            .lock_requests
+            .checked_add(1)
+            .ok_or_else(CounterExhausted::lock_requests)?;
+        if inner.unlocked.is_some() {
+            Self::next_generation(inner)?;
+        }
+        Ok(())
+    }
+
+    fn exhaust(inner: &mut State, error: CounterExhausted) {
+        if inner.exhausted.is_some() {
+            return;
+        }
+        if inner.unlocked.take().is_some() {
+            inner.retired = Some(inner.generation);
+        }
+        inner.exhausted = Some(error);
     }
 
     fn lock_inner(inner: &mut State) -> u64 {
         if inner.unlocked.take().is_some() {
-            inner.generation += 1;
+            inner.retired = Some(inner.generation);
+            if let Ok(generation) = Self::next_generation(inner) {
+                inner.generation = generation;
+            } else {
+                inner.exhausted = Some(CounterExhausted::generation());
+            }
         }
         if inner.recall == Recall::Done {
             inner.recall = Recall::Ready;
@@ -294,8 +567,24 @@ impl Keyring {
     /// Forgets the key; returns the new generation (unchanged when it was locked). Ordinary
     /// lifecycle locks may permit recall; explicit and idle locks suppress it.
     pub fn lock(&self) -> u64 {
+        self.try_lock().unwrap_or_else(|error| {
+            tracing::error!("cannot advance the keyring while locking: {error}");
+            self.generation()
+        })
+    }
+
+    /// Checked form of [`Self::lock`]. Exhaustion locks and permanently ends authority.
+    pub fn try_lock(&self) -> Result<u64, CounterExhausted> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::lock_inner(&mut inner)
+        if let Some(error) = inner.exhausted {
+            return Err(error);
+        }
+        if let Err(error) = Self::ensure_lock_capacity(&inner) {
+            Self::exhaust(&mut inner, error);
+            return Err(error);
+        }
+        inner.lock_requests += 1;
+        Ok(Self::lock_inner(&mut inner))
     }
 
     /// Atomically locks when the current unlocked generation has reached `max_idle`.
@@ -311,6 +600,12 @@ impl Keyring {
             });
         if inner.unlocked.is_some() && !leased && now.saturating_sub(inner.used_at) >= max_idle {
             inner.recall = Recall::Idle;
+            if let Err(error) = Self::ensure_lock_capacity(&inner) {
+                Self::exhaust(&mut inner, error);
+                tracing::error!("cannot advance the keyring while idle-locking: {error}");
+                return Some(inner.generation);
+            }
+            inner.lock_requests += 1;
             Some(Self::lock_inner(&mut inner))
         } else {
             None
@@ -321,17 +616,20 @@ impl Keyring {
     /// dropped. Manual [`Self::hold`] and [`Self::lock`] remain immediate.
     pub fn activity_lease(self: &Arc<Self>, generation: u64) -> Option<ActivityLease> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != generation || inner.unlocked.is_none() {
+        if inner.exhausted.is_some() || inner.generation != generation || inner.unlocked.is_none() {
             return None;
         }
-        inner
-            .activity_leases
-            .entry(generation)
-            .and_modify(|lease| lease.count += 1)
-            .or_insert(LeaseState {
-                count: 1,
-                started_at: self.clock.now(),
-            });
+        if let Some(lease) = inner.activity_leases.get_mut(&generation) {
+            lease.count = lease.count.checked_add(1)?;
+        } else {
+            inner.activity_leases.insert(
+                generation,
+                LeaseState {
+                    count: 1,
+                    started_at: self.clock.now(),
+                },
+            );
+        }
         Some(ActivityLease {
             keyring: Arc::clone(self),
             generation,
@@ -399,17 +697,48 @@ impl Keyring {
             .generation
     }
 
+    /// Identity of every lock request, including requests made while already locked.
+    pub fn lock_request_count(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_requests
+    }
+
+    /// Coherent lifecycle observation used by asynchronous initializers and their monitor.
+    pub fn lifecycle_snapshot(&self) -> (u64, u64) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.generation, inner.lock_requests)
+    }
+
+    /// Samples entry-owned state while holding the same fence as the keyring lifecycle values.
+    pub fn lifecycle_snapshot_with<T>(&self, sample: impl FnOnce() -> T) -> (u64, u64, T) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.generation, inner.lock_requests, sample())
+    }
+
+    pub fn lifecycle_snapshot_with_and_then<T>(
+        &self,
+        sample: impl FnOnce() -> T,
+        between: impl FnOnce(),
+    ) -> (u64, u64, T) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = inner.generation;
+        between();
+        (generation, inner.lock_requests, sample())
+    }
+
     /// Whether `generation` is still the currently unlocked session.
     pub fn is_generation_unlocked(&self, generation: u64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.generation == generation && inner.unlocked.is_some()
+        inner.exhausted.is_none() && inner.generation == generation && inner.unlocked.is_some()
     }
 
     /// Notes that an unlocked vault is in use now.
     pub fn touch(&self) {
         let now = self.clock.now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.unlocked.is_some() {
+        if inner.exhausted.is_none() && inner.unlocked.is_some() {
             inner.used_at = now;
         }
     }
@@ -430,13 +759,44 @@ impl Keyring {
     ) -> Option<T> {
         let now = self.clock.now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.generation != generation || inner.unlocked.is_none() {
+        if inner.exhausted.is_some() || inner.generation != generation || inner.unlocked.is_none() {
             return None;
         }
         if activity {
             inner.used_at = now;
         }
         Some(action())
+    }
+
+    /// Commits one already-prepared small file only while `generation` is current and unlocked.
+    /// `commit` may perform one bounded atomic write (temporary file, fsync, rename). It may take
+    /// no lock, call back into this keyring, serialize, encrypt, derive a key, use the network, join
+    /// a thread, or wait. A concurrent lock is ordered entirely before or after the commit.
+    pub fn with_commit<T>(
+        &self,
+        generation: u64,
+        commit: impl FnOnce(&CommitProof) -> T,
+    ) -> Option<T> {
+        self.with_generation(generation, false, || commit(&CommitProof { _private: () }))
+    }
+
+    /// Commits one already-prepared completed-refresh file for a generation retired by lock.
+    /// The body has the same bounded, lock-free contract as [`Self::with_commit`]. The one permit
+    /// survives errors for retry, is consumed by success, and is cleared by the next unlock.
+    pub fn with_retired_commit<T, E>(
+        &self,
+        retired_generation: u64,
+        commit: impl FnOnce(&CommitProof) -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.unlocked.is_some() || inner.retired != Some(retired_generation) {
+            return None;
+        }
+        let result = commit(&CommitProof { _private: () });
+        if result.is_ok() {
+            inner.retired = None;
+        }
+        Some(result)
     }
 
     /// How long since an unlocked vault was last in use.
@@ -532,6 +892,21 @@ mod tests {
         let store = Arc::new(Memory::default());
         keyring.set_store(store.clone());
         (dir, vault, keyring, store)
+    }
+
+    #[test]
+    fn running_recall_cannot_publish_after_lock_counter_exhaustion() {
+        let (_dir, vault, keyring, store) = setup();
+        store.save("right phrase").unwrap();
+        // Block the store read until the lock attempt has exhausted authority.
+        let gate = store.0.lock().unwrap();
+        keyring.inner.lock().unwrap().lock_requests = u64::MAX;
+        assert!(keyring.recall(vec![vault]));
+        assert_eq!(keyring.recall_state(), Recall::Running);
+        assert_eq!(keyring.try_lock(), Err(CounterExhausted::lock_requests()));
+        drop(gate);
+        wait("recall finished", || keyring.recall_state() == Recall::Done);
+        assert!(keyring.get().0.is_none());
     }
 
     #[test]
@@ -652,6 +1027,322 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         assert_eq!(keyring.activity_lease_remaining(), None);
         assert!(keyring.lock_if_idle(Duration::from_secs(10 * 60)).is_some());
+    }
+
+    #[test]
+    fn commit_fences_admission_rejection_and_a_concurrent_lock() {
+        use std::sync::mpsc::channel;
+        use std::sync::Barrier;
+
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("commit fence", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("commit fence".into()),
+        });
+        assert_eq!(keyring.with_commit(generation, |_| 7), Some(7));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (events_tx, events_rx) = channel();
+        let commit_keyring = Arc::clone(&keyring);
+        let commit_entered = Arc::clone(&entered);
+        let commit_release = Arc::clone(&release);
+        let commit_events = events_tx.clone();
+        let commit = std::thread::spawn(move || {
+            commit_keyring.with_commit(generation, |_| {
+                commit_entered.wait();
+                commit_release.wait();
+                commit_events.send("commit exit").unwrap();
+            })
+        });
+        entered.wait();
+
+        let attempted = Arc::new(Barrier::new(2));
+        let lock_keyring = Arc::clone(&keyring);
+        let lock_attempted = Arc::clone(&attempted);
+        let lock_events = events_tx;
+        let lock = std::thread::spawn(move || {
+            lock_attempted.wait();
+            let locked = lock_keyring.lock();
+            lock_events.send("lock return").unwrap();
+            locked
+        });
+        attempted.wait();
+        release.wait();
+
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "commit exit"
+        );
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "lock return"
+        );
+        assert_eq!(commit.join().unwrap(), Some(()));
+        assert_eq!(lock.join().unwrap(), generation + 1);
+        assert_eq!(keyring.with_commit(generation, |_| 9), None);
+    }
+
+    #[test]
+    fn conditional_join_checks_generation_and_cancellation_under_the_keyring_fence() {
+        let keyring = Keyring::new();
+        let generation = keyring.generation();
+        let lock_requests = keyring.lock_request_count();
+        let key = SealKey::new("conditional join", Cost::MIN).unwrap();
+        assert!(keyring
+            .join_if_unchanged(
+                generation,
+                lock_requests,
+                || false,
+                &key,
+                Zeroizing::new("conditional join".into()),
+            )
+            .is_none());
+        assert!(keyring.get().0.is_none());
+
+        keyring.lock();
+        assert_eq!(keyring.generation(), generation);
+        assert!(keyring
+            .join_if_unchanged(
+                generation,
+                lock_requests,
+                || true,
+                &key,
+                Zeroizing::new("conditional join".into()),
+            )
+            .is_none());
+
+        keyring.unlock(Unlocked {
+            key: SealKey::new("intervening unlock", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("intervening unlock".into()),
+        });
+        keyring.lock();
+        assert!(keyring
+            .join_if_unchanged(
+                generation,
+                lock_requests,
+                || true,
+                &key,
+                Zeroizing::new("conditional join".into()),
+            )
+            .is_none());
+        assert!(keyring.get().0.is_none());
+
+        let current = keyring.generation();
+        let current_lock_requests = keyring.lock_request_count();
+        assert!(keyring
+            .join_if_unchanged(
+                current,
+                current_lock_requests,
+                || true,
+                &key,
+                Zeroizing::new("conditional join".into()),
+            )
+            .is_some());
+        assert!(keyring.get().0.is_some());
+    }
+
+    #[test]
+    fn retired_commit_is_retained_on_error_consumed_on_success_and_cleared_by_unlock() {
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("retired commit", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("retired commit".into()),
+        });
+        keyring.lock();
+        assert_eq!(
+            keyring.with_retired_commit(generation, |_| Err::<(), _>("disk full")),
+            Some(Err("disk full"))
+        );
+        assert_eq!(
+            keyring.with_retired_commit(generation, |_| Ok::<_, &str>(11)),
+            Some(Ok(11))
+        );
+        assert_eq!(
+            keyring.with_retired_commit(generation, |_| Ok::<_, &str>(12)),
+            None
+        );
+
+        let next = keyring.unlock(Unlocked {
+            key: SealKey::new("next unlock", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("next unlock".into()),
+        });
+        keyring.lock();
+        keyring.unlock(Unlocked {
+            key: SealKey::new("clears permit", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("clears permit".into()),
+        });
+        assert_eq!(
+            keyring.with_retired_commit(next, |_| Ok::<_, &str>(())),
+            None
+        );
+    }
+
+    #[test]
+    fn retired_commit_orders_a_concurrent_unlock_after_it() {
+        use std::sync::mpsc::channel;
+        use std::sync::Barrier;
+
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("retired ordering", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("retired ordering".into()),
+        });
+        keyring.lock();
+        let contender = Unlocked {
+            key: SealKey::new("after retired", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("after retired".into()),
+        };
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (events_tx, events_rx) = channel();
+        let commit_keyring = Arc::clone(&keyring);
+        let commit_entered = Arc::clone(&entered);
+        let commit_release = Arc::clone(&release);
+        let commit_events = events_tx.clone();
+        let commit = std::thread::spawn(move || {
+            commit_keyring.with_retired_commit(generation, |_| {
+                commit_entered.wait();
+                commit_release.wait();
+                commit_events.send("commit exit").unwrap();
+                Ok::<_, ()>(())
+            })
+        });
+        entered.wait();
+
+        let attempted = Arc::new(Barrier::new(2));
+        let unlock_keyring = Arc::clone(&keyring);
+        let unlock_attempted = Arc::clone(&attempted);
+        let unlock_events = events_tx;
+        let unlock = std::thread::spawn(move || {
+            unlock_attempted.wait();
+            let generation = unlock_keyring.unlock(contender);
+            unlock_events.send("unlock return").unwrap();
+            generation
+        });
+        attempted.wait();
+        release.wait();
+
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "commit exit"
+        );
+        assert_eq!(
+            events_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "unlock return"
+        );
+        assert_eq!(commit.join().unwrap(), Some(Ok(())));
+        assert!(unlock.join().is_ok());
+    }
+
+    fn seed_counters(keyring: &Keyring, generation: u64, lock_requests: u64) {
+        let mut inner = keyring.inner.lock().unwrap();
+        inner.generation = generation;
+        inner.lock_requests = lock_requests;
+    }
+
+    #[test]
+    fn lock_request_exhaustion_ends_authority_and_refuses_later_unlock() {
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("counter exhaustion", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("counter exhaustion".into()),
+        });
+        seed_counters(&keyring, generation, u64::MAX);
+        let snapshot = keyring.lifecycle_snapshot();
+
+        assert_eq!(keyring.try_lock(), Err(CounterExhausted::lock_requests()));
+        assert!(keyring.get().0.is_none());
+        assert!(!keyring.is_generation_unlocked(generation));
+        assert_eq!(keyring.with_generation(generation, false, || 1), None);
+        assert_eq!(keyring.with_commit(generation, |_| 2), None);
+        assert_eq!(
+            keyring.with_retired_commit(generation, |_| Ok::<_, ()>(3)),
+            Some(Ok(3))
+        );
+        assert!(matches!(
+            keyring.try_join_if_unchanged(
+                snapshot.0,
+                snapshot.1,
+                || true,
+                &SealKey::new("pending join", Cost::MIN).unwrap(),
+                Zeroizing::new("pending join".into()),
+            ),
+            Err(error) if error == CounterExhausted::lock_requests()
+        ));
+        assert_eq!(
+            keyring.try_unlock(Unlocked {
+                key: SealKey::new("later unlock", Cost::MIN).unwrap(),
+                passphrase: Zeroizing::new("later unlock".into()),
+            }),
+            Err(CounterExhausted::lock_requests())
+        );
+    }
+
+    #[test]
+    fn already_locked_pending_authentication_is_refused_after_exhaustion() {
+        let keyring = Keyring::new();
+        let generation = keyring.generation();
+        seed_counters(&keyring, generation, u64::MAX);
+        let snapshot = keyring.lifecycle_snapshot();
+
+        assert_eq!(keyring.try_hold(), Err(CounterExhausted::lock_requests()));
+        assert!(matches!(
+            keyring.try_join_if_unchanged(
+                snapshot.0,
+                snapshot.1,
+                || true,
+                &SealKey::new("pending authentication", Cost::MIN).unwrap(),
+                Zeroizing::new("pending authentication".into()),
+            ),
+            Err(error) if error == CounterExhausted::lock_requests()
+        ));
+    }
+
+    #[test]
+    fn generation_boundary_unlock_and_idle_expiry_fail_closed() {
+        let clock = Arc::new(ManualClock::default());
+        let keyring = Keyring::new_with_clock(clock.clone());
+        seed_counters(&keyring, u64::MAX - 1, 0);
+        assert_eq!(
+            keyring.try_unlock(Unlocked {
+                key: SealKey::new("last generation", Cost::MIN).unwrap(),
+                passphrase: Zeroizing::new("last generation".into()),
+            }),
+            Err(CounterExhausted::generation())
+        );
+        assert!(keyring.get().0.is_none());
+
+        let idle = Keyring::new_with_clock(clock.clone());
+        let generation = idle.unlock(Unlocked {
+            key: SealKey::new("idle boundary", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("idle boundary".into()),
+        });
+        seed_counters(&idle, generation, u64::MAX);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(idle.lock_if_idle(Duration::ZERO), Some(generation));
+        assert!(!idle.is_generation_unlocked(generation));
+        assert_eq!(
+            idle.try_unlock(Unlocked {
+                key: SealKey::new("idle later", Cost::MIN).unwrap(),
+                passphrase: Zeroizing::new("idle later".into()),
+            }),
+            Err(CounterExhausted::lock_requests())
+        );
+    }
+
+    #[test]
+    fn legacy_hold_wrapper_locks_without_panicking_at_exhaustion() {
+        let keyring = Keyring::new();
+        let generation = keyring.unlock(Unlocked {
+            key: SealKey::new("legacy hold", Cost::MIN).unwrap(),
+            passphrase: Zeroizing::new("legacy hold".into()),
+        });
+        seed_counters(&keyring, generation, u64::MAX);
+
+        assert_eq!(keyring.hold_generation(generation), Some(generation));
+        assert!(!keyring.is_generation_unlocked(generation));
+        assert_eq!(keyring.recall_state(), Recall::Held);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! the kernel implementation can independently prove ownership of every binding.
 use super::*;
 use crate::{
-    Clock, ControlFrame, DeviceIncarnation, FrameDecoder, HelperFrame, LeaseHandle, SafetyProbe,
-    UsbKernel,
+    Clock, ControlFrame, DeviceIncarnation, FrameDecoder, HelperFrame, KernelRequest, LeaseHandle,
+    RestorationDisposition, SafetyProbe, UsbKernel,
 };
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -100,6 +100,20 @@ fn local(j: &LeaseJournal) -> Binding {
     }
 }
 
+/// The durable intent determines the exact request. An observation alone
+/// cannot make a receipt for another operation or lease valid.
+fn pending_request(j: &LeaseJournal, lease: LeaseHandle) -> Result<KernelRequest, UsbError> {
+    let pending = j.pending_operation.as_ref().ok_or_else(unproven)?;
+    let request = KernelRequest {
+        lease,
+        key: j.key.clone(),
+        op: pending.op.clone(),
+        covers: pending.covers,
+    };
+    request.validate_owner()?;
+    Ok(request)
+}
+
 fn mark_uncertain(store: &RootJournalStore, j: &mut LeaseJournal) -> UsbError {
     // If writing the observation fails, leave the durable intent for recovery.
     if j.pending_operation.is_some() {
@@ -151,10 +165,13 @@ fn restore(
         export_binding_owned: true,
     };
     store.write_intent(j, JournalPhase::RestoreIntent, op)?;
-    let identity = drivers.restore_owned(lease, &j.key, &j.original_drivers);
-    if identity.as_ref().ok() != Some(&j.key.incarnation)
-        || drivers.observe(&j.key.incarnation.busid).ok() != Some(local(j))
-    {
+    let request = pending_request(j, lease)?;
+    let verified = drivers.restore_owned(&request).is_ok_and(|receipt| {
+        receipt.request() == &request
+            && receipt.journal() == &j.journal_id
+            && receipt.disposition() == RestorationDisposition::ExactBindings
+    });
+    if !verified || drivers.observe(&j.key.incarnation.busid).ok() != Some(local(j)) {
         return Err(mark_uncertain(store, j));
     }
     j.owned_export = OwnedExportEvidence {
@@ -219,13 +236,14 @@ pub fn supervise(
         }
         store.create_record(&j)?;
         store.write_intent(&mut j, JournalPhase::BindIntent, operation)?;
-        let result = drivers.bind_owned(lease, &j.key);
-        result.as_ref().ok() == Some(&j.key.incarnation)
-            && drivers.observe(&j.key.incarnation.busid).ok()
-                == Some(Binding::Owned {
-                    owner: j.key.clone(),
-                    lease,
-                })
+        let request = pending_request(&j, lease)?;
+        drivers.bind_owned(&request).is_ok_and(|receipt| {
+            receipt.request() == &request && receipt.journal() == &j.journal_id
+        }) && drivers.observe(&j.key.incarnation.busid).ok()
+            == Some(Binding::Owned {
+                owner: j.key.clone(),
+                lease,
+            })
     };
     if !bound {
         restore(store, drivers, &mut j, Some(lease))?;

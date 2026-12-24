@@ -26,6 +26,7 @@ thiserror.workspace = true
 base64 = "0.22"
 getrandom = "0.2"
 unicode-width.workspace = true
+unicode-segmentation = "1.13.3"
 url.workspace = true
 sys-locale.workspace = true
 

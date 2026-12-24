@@ -1,7 +1,9 @@
 use crate::{
-    AttemptTicket, BusId, DeviceIncarnation, DriverSnapshot, HelperRole, JournalId, LeaseHandle,
-    LeaseKey, SysfsRead, UsbDevice, UsbError, UsbErrorKind, VhciPort,
+    AttemptTicket, BusId, DriverSnapshot, EffectKind, GenerationCoverage, HelperRole, JournalId,
+    LeaseHandle, LeaseKey, OpId, OperationRecord, SysfsRead, UsbDevice, UsbError, UsbErrorKind,
+    VhciPort,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -32,7 +34,23 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerIdentity {
+    pub pid: u32,
+    pub start_time_ticks: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandSettlement {
+    Running,
+    ReapedAndDrained,
+    Unsettled,
+}
+
 pub trait RunningCommand: Send {
+    fn identity(&self) -> Option<WorkerIdentity>;
+    fn settlement(&self) -> CommandSettlement;
     fn wait(&mut self) -> Result<CommandOutput, UsbError>;
     fn cancel(&mut self) -> Result<(), UsbError>;
 }
@@ -74,9 +92,19 @@ impl FakeCommandRunner {
 struct FakeRunningCommand {
     result: Option<Result<CommandOutput, UsbError>>,
     cancelled: bool,
+    identity: WorkerIdentity,
+    settlement: CommandSettlement,
 }
 
 impl RunningCommand for FakeRunningCommand {
+    fn identity(&self) -> Option<WorkerIdentity> {
+        Some(self.identity)
+    }
+
+    fn settlement(&self) -> CommandSettlement {
+        self.settlement
+    }
+
     fn wait(&mut self) -> Result<CommandOutput, UsbError> {
         if self.cancelled {
             return Err(UsbError::new(
@@ -84,16 +112,30 @@ impl RunningCommand for FakeRunningCommand {
                 "fake command was cancelled",
             ));
         }
-        self.result.take().unwrap_or_else(|| {
+        let result = self.result.take().unwrap_or_else(|| {
             Err(UsbError::new(
                 UsbErrorKind::Command,
                 "fake command was already waited",
             ))
-        })
+        });
+        if self.settlement != CommandSettlement::Unsettled {
+            self.settlement = if result
+                .as_ref()
+                .is_err_and(|error| error.kind == UsbErrorKind::Unsettled)
+            {
+                CommandSettlement::Unsettled
+            } else {
+                CommandSettlement::ReapedAndDrained
+            };
+        }
+        result
     }
 
     fn cancel(&mut self) -> Result<(), UsbError> {
         self.cancelled = true;
+        if self.settlement != CommandSettlement::Unsettled {
+            self.settlement = CommandSettlement::ReapedAndDrained;
+        }
         Ok(())
     }
 }
@@ -114,6 +156,11 @@ impl CommandRunner for FakeCommandRunner {
         Ok(Box::new(FakeRunningCommand {
             result: Some(result),
             cancelled: false,
+            identity: WorkerIdentity {
+                pid: state.spawned.len() as u32,
+                start_time_ticks: state.spawned.len() as u64,
+            },
+            settlement: CommandSettlement::Running,
         }))
     }
 }
@@ -441,15 +488,126 @@ pub trait LeaseLocks: Send + Sync {
     fn acquire_device(&self, busid: &BusId) -> Result<Box<dyn LeaseLockGuard>, UsbError>;
 }
 
-pub trait UsbKernel: Send + Sync {
-    fn bind_owned(&self, lease: LeaseHandle, key: &LeaseKey)
-        -> Result<DeviceIncarnation, UsbError>;
-    fn restore_owned(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationAdmission {
+    pub op: OpId,
+    pub record: OperationRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelRequest {
+    pub lease: LeaseHandle,
+    pub key: LeaseKey,
+    pub op: OpId,
+    pub covers: GenerationCoverage,
+}
+
+impl KernelRequest {
+    pub fn validate_owner(&self) -> Result<(), UsbError> {
+        if self.op.owner != self.key {
+            return Err(UsbError::new(
+                UsbErrorKind::InvalidTransition,
+                "kernel request operation does not own its lease key",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_bind(&self, admitted: &OperationAdmission) -> Result<(), UsbError> {
+        self.validate_admitted(admitted, |kind| matches!(kind, EffectKind::Bind))
+    }
+
+    pub fn validate_restore(&self, admitted: &OperationAdmission) -> Result<(), UsbError> {
+        self.validate_admitted(admitted, |kind| {
+            matches!(kind, EffectKind::RestoreLocal | EffectKind::Recover)
+        })
+    }
+
+    fn validate_admitted(
         &self,
-        lease: LeaseHandle,
-        key: &LeaseKey,
-        snapshot: &DriverSnapshot,
-    ) -> Result<DeviceIncarnation, UsbError>;
+        admitted: &OperationAdmission,
+        right_kind: impl FnOnce(&EffectKind) -> bool,
+    ) -> Result<(), UsbError> {
+        self.validate_owner()?;
+        if admitted.op != self.op
+            || admitted.record.abandoned
+            || !right_kind(&admitted.record.kind)
+            || admitted.record.covers_generation != self.covers
+        {
+            return Err(UsbError::new(
+                UsbErrorKind::InvalidTransition,
+                "kernel request does not match its admitted operation and issue-time coverage",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindReceipt {
+    request: KernelRequest,
+    journal: JournalId,
+}
+
+impl BindReceipt {
+    pub fn request(&self) -> &KernelRequest {
+        &self.request
+    }
+
+    pub fn journal(&self) -> &JournalId {
+        &self.journal
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new(request: KernelRequest, journal: JournalId) -> Self {
+        Self { request, journal }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestorationDisposition {
+    ExactBindings,
+    AbsentOwnedRecordsCleared,
+    ReplacementUntouchedOwnedRecordsCleared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorationReceipt {
+    request: KernelRequest,
+    journal: JournalId,
+    disposition: RestorationDisposition,
+}
+
+impl RestorationReceipt {
+    pub fn request(&self) -> &KernelRequest {
+        &self.request
+    }
+
+    pub fn journal(&self) -> &JournalId {
+        &self.journal
+    }
+
+    pub fn disposition(&self) -> RestorationDisposition {
+        self.disposition
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        request: KernelRequest,
+        journal: JournalId,
+        disposition: RestorationDisposition,
+    ) -> Self {
+        Self {
+            request,
+            journal,
+            disposition,
+        }
+    }
+}
+
+pub trait UsbKernel: Send + Sync {
+    fn bind_owned(&self, request: &KernelRequest) -> Result<BindReceipt, UsbError>;
+    fn restore_owned(&self, request: &KernelRequest) -> Result<RestorationReceipt, UsbError>;
 }
 
 pub trait SafetyProbe: Send + Sync {
@@ -522,19 +680,10 @@ impl LeaseLocks for StrictFakeLeaseLocks {
 #[derive(Debug, Default)]
 pub struct StrictFakeUsbKernel;
 impl UsbKernel for StrictFakeUsbKernel {
-    fn bind_owned(
-        &self,
-        _lease: LeaseHandle,
-        _key: &LeaseKey,
-    ) -> Result<DeviceIncarnation, UsbError> {
+    fn bind_owned(&self, _request: &KernelRequest) -> Result<BindReceipt, UsbError> {
         Err(unscripted_fake("kernel bind"))
     }
-    fn restore_owned(
-        &self,
-        _lease: LeaseHandle,
-        _key: &LeaseKey,
-        _snapshot: &DriverSnapshot,
-    ) -> Result<DeviceIncarnation, UsbError> {
+    fn restore_owned(&self, _request: &KernelRequest) -> Result<RestorationReceipt, UsbError> {
         Err(unscripted_fake("kernel restore"))
     }
 }
