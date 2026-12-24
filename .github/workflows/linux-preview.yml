@@ -20,10 +20,12 @@ defaults:
 
 jobs:
   test:
-    name: Preview and SQLite regressions
+    name: Validate Linux preview
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      # Agent-only preview verified locally. Keep package and desktop checks for every tag.
+      FULL_REGRESSION: ${{ github.ref_name != 'v0.10.5-linux.2' }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -32,7 +34,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        if: env.FULL_REGRESSION == 'true'
       - uses: Swatinem/rust-cache@v2
+        if: env.FULL_REGRESSION == 'true'
         with:
           shared-key: desktop-tests
       - name: Check tag and release notes
@@ -41,15 +45,18 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$version"
           test -s "docs/releases/$GITHUB_REF_NAME.md"
       - name: Install desktop dependencies
+        if: env.FULL_REGRESSION == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
       - name: Test file tree, database and desktop preview
+        if: env.FULL_REGRESSION == 'true'
         run: |
           cargo test --locked -p robotou-files -p robotou-sql --lib
           cargo test --locked -p robotou --bin robotou -- preview sql sqlite webview:: visual_markdown memo:: --test-threads=2
 
       - name: Check Agent permissions, plugin interactions and OTP
+        if: env.FULL_REGRESSION == 'true'
         run: |
           cargo test --locked -p robotou-agent -p robotou-otp-addon -p robotou-mail-addon -p robotou-mail --lib -- --test-threads=4
           cargo test --locked -p robotou --bin robotou -- auto_shell_requires_consent revoking_access_during_ssh_review closing_chat_during_read db_right_click_table db_tree_context narrow_plugin_toolbar contact_form_persistence

@@ -1,5 +1,6 @@
 ---
 source: crates/robotou/src/agent_tests.rs
+assertion_line: 495
 expression: screen(&mut app)
 ---
 " File Edit Sessions View Go Run Help │                     files   git   term   agent   ⚙ Settings  "
@@ -7,10 +8,10 @@ expression: screen(&mut app)
 " files ────── +  +/  ⟳  .* ┐ editor ───────────────── ◫  ⬒ ┐ agent ──────────────────────── +  ■  ⚙ "
 " ▾ 🗁 project               │ Welcome to robotou.     \\|// │  What is robotou? ×                    "
 " │ ▸ 🗀 src                 │                        .-'''-.│ ◆ claude-opus-5-5 · med                "
-" │   ⚑ .gitignore          │ Start                  ( o-o )│ ╭ you ─────────────────────────────────"
+" │   ⚑ .gitignore          │ Start                  ( o-o )│ ╭ you ───────────────────────────[Copy]"
 " │   🗎 README.md           │   Open folder…         d[=|=]b│ What is robotou?                       "
 "                           │   Connect to host…      \___/ │                                        "
-"                           │   Recent workspaces…      V   │ ◆ Assistant ───────────────────────────"
+"                           │   Recent workspaces…      V   │ ◆ Assistant ─────────────────────[Copy]"
 "                           │                               │ robotou                                "
 "                           │ Alt+N          search files, a│                                        "
 "                           │ Alt+A          all actions    │ A terminal workspace with an agent     "

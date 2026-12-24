@@ -1,5 +1,6 @@
 //! An input owner and parked workspaces. A parked App retains its lock, channels, panes and
 //! unsaved edits; no document or terminal input crosses a slot boundary.
+mod agent;
 mod lifecycle;
 pub(crate) use lifecycle::ExitPlan;
 
@@ -145,6 +146,10 @@ pub(crate) struct State {
     pub tabs: Vec<Tab>,
     hits: Vec<(Rect, u64)>,
     pub request: Option<u64>,
+    pub(crate) chats: Option<Arc<agent::ChatStore>>,
+    private_chats: bool,
+    pub(crate) other_chats: Vec<(u64, u64, String)>,
+    agent_request: Option<(u64, u64, Option<String>)>,
     pub clipboard: Option<crate::file_actions::FileClipboard>,
     after: Option<(u64, &'static str)>,
     #[cfg(target_os = "linux")]
@@ -163,6 +168,9 @@ pub(crate) fn main_window_only(command: &str) -> bool {
 }
 
 impl State {
+    pub(crate) fn explicit_agent_target(&self) -> bool {
+        self.chats.is_some() || self.private_chats
+    }
     pub fn away(&self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
         return self.secondary && self.window.is_some();
@@ -538,6 +546,24 @@ impl Desk {
 
     pub fn sync(&self, app: &mut App) -> bool {
         app.desk.attach();
+        if app.desk.explicit_agent_target() {
+            app.desk.other_chats.clear();
+            for slot in self.parked.iter().filter(|slot| slot.desk.chats.is_some()) {
+                if let Some(pane) = slot.agent_pane().filter(|p| p.has_chat_data()) {
+                    app.desk.other_chats.extend(pane.chats().iter().map(|c| {
+                        (
+                            slot.desk.id,
+                            c.id,
+                            format!("{} · {}", c.title, slot.session_name),
+                        )
+                    }));
+                }
+            }
+            let name = app.session_name.clone();
+            if let Some(pane) = app.shell_pane() {
+                pane.rename_session(&name);
+            }
+        }
         app.desk.otp_elsewhere = self.parked.iter().any(|s| s.modal == Some(Launcher::Otp));
         let mut tabs: Vec<_> = self
             .parked
@@ -557,6 +583,7 @@ impl Desk {
         app.preview_window = None;
         next.desk.parked = false;
         app.desk.parked = true;
+        app.transfer_chats(&mut next, true);
         if let Some(hub) = &self.sync {
             hub.manage_mail(app, false);
         }
@@ -712,6 +739,11 @@ impl Desk {
             return true;
         }
         if let Some(id) = app.desk.request.take() {
+            let agent_request = app
+                .desk
+                .agent_request
+                .take()
+                .filter(|(slot, _, _)| *slot == id);
             let after = app.desk.after.take();
             #[cfg(any(target_os = "linux", windows))]
             if id == app.desk.id {
@@ -731,7 +763,11 @@ impl Desk {
                 let next = self.parked.remove(index);
                 self.activate(app, next, false);
             }
-            if let Some((_, command)) = after.filter(|(target, _)| *target == app.desk.id) {
+            if let Some((_, chat, name)) = agent_request {
+                if let Err(error) = app.show_agent_chat(chat, name.as_deref()) {
+                    app.alert(error.to_string());
+                }
+            } else if let Some((_, command)) = after.filter(|(target, _)| *target == app.desk.id) {
                 if matches!(app.mode, Mode::Normal) && app.modal.is_none() {
                     // Always show the target's own unsaved changes and terminal choices.
                     app.quit_armed = false;

@@ -149,12 +149,34 @@ pub struct PendingCall {
     approved_at: Option<std::time::Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewAction {
+    Run,
+    ChooseFolder,
+    Retry,
+    Waiting,
+    Revoked,
+}
+
 impl PendingCall {
+    pub(crate) fn command_action(&self) -> ReviewAction {
+        use robotou_core::pane::AgentFileReview as Review;
+        if self.revoked {
+            return ReviewAction::Revoked;
+        }
+        match self.review {
+            Some(Review::Command(_)) => ReviewAction::Run,
+            Some(Review::ChooseLocalFolder) => ReviewAction::ChooseFolder,
+            Some(Review::Unavailable(_)) => ReviewAction::Retry,
+            _ => ReviewAction::Waiting,
+        }
+    }
+
     /// Some actions require a single-use approval tied to a target.
     pub(crate) fn once_ready(&self, remote: bool) -> Option<bool> {
         use robotou_core::pane::AgentFileReview as Review;
         if self.name == "run_command" {
-            return Some(matches!(self.review, Some(Review::Command(_))));
+            return Some(self.command_action() == ReviewAction::Run);
         }
         if !matches!(self.name.as_str(), "edit_file" | "write_file") {
             return None;

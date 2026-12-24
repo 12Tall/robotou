@@ -374,7 +374,7 @@ impl App {
             self.command_place()
                 .ok_or_else(|| self.no_server().to_owned())
         } else {
-            self.agent_command_place()
+            self.agent_command_place(chat_id)
         };
         let link = match place {
             Ok(place) => place.link,
@@ -444,7 +444,7 @@ impl App {
         };
         let timeout = command_timeout(input);
         let target = if who == "agent" {
-            self.agent_command_place()
+            self.agent_command_place(chat_id)
         } else {
             self.command_place()
                 .ok_or_else(|| self.no_server().to_owned())

@@ -2708,6 +2708,9 @@ api_key_command = ["pass", "show", "robotou/anthropic"]
 Use `agent new [provider]`, `agent provider <name>` and `ask <text>`. `agent new` and `ask` show
 the agent panel and focus it, from anywhere; inside the panel Alt+T opens a new chat too. A chat
 keeps the provider and model it was made with, also when a session brings it back.
+Click the model row or choose **Switch model…**. The list pairs each available provider with its
+configured model. Pick a row to switch both, or type a model ID and press Enter to use the current
+provider. Esc cancels. Finish or stop a running task before switching.
 Mentions attach `@file path`, `@selection`, `@problems`, `@terminal`, `@page` or `@sql` (the open
 database, the SQL draft and the first 50 rows of your last result).
 
@@ -2742,30 +2745,30 @@ be pending cloud upload. Open **Sync center** to check the calendar status.
 **Project tools** can read project files automatically. Edits, shell commands and network tools require approval.
 Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
 
-### Choose where Agent commands run
+### Chats and workspace access
 
-SSH workspace access starts **off** in each Agent chat. Choose **Allow remote access for this chat**
-or run `agent remote-on` to share workspace references and enable remote tools. Use `agent remote-off`
-to revoke access. Closing the chat or changing workspaces clears the grant.
-Revocation discards pending remote reads and blocks edits still waiting for review. Already started commands may keep running.
-Previous messages remain in the chat.
-The command target is separate. Selecting the workspace alone grants no access.
-This controls built-in workspace tools. Local shell commands can still use the network.
+Open **All chats…** from the Agent toolbar or type `agent chats`. The list includes open sessions.
+Idle chats move with you. A chat with a running task or an attached draft stays in its original
+session. Select it in **All chats…** to return there.
 
-In an SSH workspace, the model row shows **Shell: local** or **Shell: workspace**.
-The choice applies to Agent chats in this workspace session. A new SSH workspace starts in local mode.
+The local profile stores chats under `agent-chats/chats.json`. Opening an older session imports
+its history. Chat history can contain sensitive messages and attachments. A restart restores
+history and model choices. Workspace access and automatic shell approval expire.
 
-- **Commands on this machine…** (`agent local`) opens the local folder picker.
-  Use **Ctrl+Enter** to select a directory, or enter `agent local <folder>`. Esc cancels the picker.
-  The first command review opens the picker if the Agent pane is active and no folder has been selected.
-  Switching back from the workspace reuses your chosen folder. Select local again to change it.
-- **Commands in workspace** (`agent workspace`) uses the SSH workspace root.
-  If the selected server is unavailable, the command stays blocked.
-- After changing the machine or folder, review the updated command card before approving.
-  `job_output` uses the selected machine. Switch back to read a job started on the other machine.
-
-When enabled, file, search, Git and diagnostics tools use the workspace. Local commands do not sync your
-project. A local workspace uses its own folder directly. Terminal sessions and plugin jobs keep their own targets.
+- New chats start on **Local**. They have no access to workspace tools or references.
+  Click **Local ▾** or run `agent local` to choose a local folder. **Ctrl+Enter** selects it,
+  and **Esc** cancels. You can also enter `agent local <folder>`.
+- The first command can open the folder picker. If you cancel or the folder disappears,
+  choose **Choose local folder** on the card or press Enter. Check the refreshed path
+  before choosing **Run once**.
+- To work in an open session, click the target next to the model and select the session by name,
+  or run `agent workspace <session>`. Selecting an SSH session grants this chat access to that
+  workspace. Commands, file tools, Git and diagnostics use the selected workspace.
+  The command card shows the session, host and directory. A disconnected host blocks execution.
+- Select **Local** or use `agent remote-off` to revoke access. Already started commands may keep
+  running. The chat retains earlier messages. Local shell commands can still use the network.
+- To read a job with `job_output`, select the machine where it started.
+  Terminal sessions and plugin jobs keep their own targets.
 
 ### Review commands
 
@@ -2778,6 +2781,7 @@ The [command card](architecture/desktop-agent-command-review.png) identifies the
 shell invocation, actual working directory and timeout. The default is 60 seconds. The allowed range is 1 to 600 seconds.
 Check every line before approving. A single request can contain several shell commands.
 
+- **Retry review** requests a new check after a connection failure. Review the result separately.
 - With the prompt empty, press **d** or right-click **Command details** for a read-only copy.
   Click back in Agent to return. Use **Page Up** to scroll through a long card.
 - Press **Enter** or click **Run once**. In manual mode each request needs its own approval, even for an identical command.
@@ -2870,9 +2874,11 @@ you are back.
 With the mouse: the buttons of a card approve, reject or approve the tool for the chat. A click
 on a tool call's line (`✓ read_file a.rs · …`, or an approved or rejected call) shows its
 arguments and its result under it, at most 20 lines; another click hides them. Dragging over
-the messages selects text and a triple click selects a line; Ctrl+C, `agent copy` or right
-click / `v` copies it, and a click drops it.
-Chats and attached context are saved in sessions; treat session files as potentially sensitive.
+the messages selects text and a triple click selects a line. Use **Ctrl+C**, `agent copy` or the
+context menu to copy selected text. With no selection, these copy the last reply.
+**Copy** on a message copies its original text, including Markdown and code fences.
+Use **Copy chat** or `agent copy chat` to copy the conversation, notices and tool summaries.
+Hidden attachment bodies and tool arguments are excluded.
 
 ## SQL (SQLite)
 

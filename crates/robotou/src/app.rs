@@ -2357,9 +2357,27 @@ impl App {
                         self.start_remote_review(chat_id, call_id, name, input, None);
                         continue;
                     }
+                    // A session can outlive a failed startup lookup of the local executable.
+                    // Recreate only the local handle. No process starts until approval.
                     if name == "run_command"
-                        && self.agent_needs_local_folder()
-                        && !self.agent_commands.prompted
+                        && self.local_link.is_none()
+                        && (self.remote.workspace.is_none() || !self.shell_uses_workspace(chat_id))
+                    {
+                        if let Ok(exe) = std::env::current_exe() {
+                            self.local_link =
+                                Some(std::sync::Arc::new(robotou_remote::HostLink::local(&exe)));
+                        }
+                    }
+                    let (lines, review) = if name == "run_command" {
+                        self.command_review(chat_id, &input)
+                    } else {
+                        self.agent_preview(&name, &input)
+                    };
+                    if matches!(
+                        review,
+                        Some(robotou_core::pane::AgentFileReview::ChooseLocalFolder)
+                    ) && !self.agent_commands.prompted
+                        && self.agent_pane().is_some_and(|p| p.shell_chat() == chat_id)
                         && self.focused_id() == self.docks.agent
                         && !self.desk.parked
                         && self.modal.is_none()
@@ -2367,7 +2385,6 @@ impl App {
                     {
                         self.pick_agent_folder();
                     }
-                    let (lines, review) = self.agent_preview(&name, &input);
                     self.broadcast(&PaneEvent::AgentPreview {
                         review,
                         chat_id,
@@ -3681,6 +3698,7 @@ impl App {
                         if crate::workspaces::resolve_session_name(name)?.is_some() {
                             bail!(t!("session {name} already exists", name));
                         }
+                        self.save_chats()?;
                         let mut captured = self.capture();
                         // Save As forks the layout, never the original checkpoint identity.
                         lock.stamp(&mut captured);
@@ -5111,7 +5129,11 @@ fn build_registry() -> CommandRegistry {
             .slash("agent local")
             .args("[folder]"),
         CommandSpec::new("agent.workspace", "Agent: run commands in the workspace")
-            .slash("agent workspace"),
+            .slash("agent workspace")
+            .args("[session]"),
+        CommandSpec::new("agent.chats", "All chats…")
+            .slash("agent chats")
+            .args("[chat]"),
         CommandSpec::new("agent.provider", "Agent: set provider")
             .slash("agent provider")
             .args("<name>"),
@@ -5123,11 +5145,9 @@ fn build_registry() -> CommandRegistry {
             .args("<low|medium|high|xhigh|max>"),
         CommandSpec::new("agent.cancel", "Agent: stop reply"),
         CommandSpec::new("agent.cycle_provider", "Agent: next provider"),
-        CommandSpec::new(
-            "agent.copy",
-            "Agent: copy the text selected in the messages",
-        )
-        .slash("agent copy"),
+        CommandSpec::new("agent.choose_model", "Switch model…"),
+        CommandSpec::new("agent.copy", "Agent: copy selection or last reply").slash("agent copy"),
+        CommandSpec::new("agent.copy_chat", "Copy chat").slash("agent copy chat"),
         CommandSpec::new("agent.history", "Agent: review workspace file changes")
             .slash("agent history"),
         CommandSpec::new("agent.log", "Agent: action log of this chat").slash("agent log"),

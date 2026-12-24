@@ -1056,6 +1056,12 @@ fn start(
     {
         desk.restore_open(&mut app);
     }
+    if let Err(error) = desk.start_agent(&mut app) {
+        app.alert(t!(
+            "Could not open global chats. Using session history. {error}",
+            error
+        ));
+    }
     if let Some(notice) = start_notice {
         app.notify(notice);
     }

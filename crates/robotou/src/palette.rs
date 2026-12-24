@@ -889,6 +889,67 @@ impl App {
         let rest_at = rest_start(query, used);
         let head = query[..rest_at].to_string();
         let rest = &query[rest_at..];
+        if matches!(id, "agent.workspace" | "agent.chats") {
+            let needle = rest.trim().to_lowercase();
+            let mut choices = Vec::new();
+            if id == "agent.workspace" {
+                // Free text must match a session exactly. Only a click or arrows select a suggestion.
+                st.typed_wins = !needle.is_empty();
+                choices.push((
+                    t!("Local"),
+                    t!("Commands on this machine…"),
+                    "agent local".to_string(),
+                ));
+                for tab in &self.desk.tabs {
+                    if self.desk.chats.is_none() && tab.id != self.desk.id {
+                        continue;
+                    }
+                    choices.push((
+                        tab.name.clone(),
+                        tab.place.clone(),
+                        format!("agent workspace {}", quote_arg(&tab.name)),
+                    ));
+                }
+            } else {
+                if let Some(pane) = self.agent_pane() {
+                    for chat in pane.chats() {
+                        let label = if pane.remote_allowed(chat.id) {
+                            self.session_name.clone()
+                        } else {
+                            t!("Local")
+                        };
+                        choices.push((
+                            chat.title.clone(),
+                            label,
+                            format!("agent chats {} {}", self.desk.id, chat.id),
+                        ));
+                    }
+                }
+                for (slot, chat, title) in &self.desk.other_chats {
+                    choices.push((
+                        title.clone(),
+                        String::new(),
+                        format!("agent chats {slot} {chat}"),
+                    ));
+                }
+            }
+            st.rows = choices
+                .into_iter()
+                .filter(|(title, detail, _)| {
+                    title.to_lowercase().contains(&needle)
+                        || detail.to_lowercase().contains(&needle)
+                })
+                .map(|(label, detail, line)| Row {
+                    group: Group::Values,
+                    label,
+                    detail,
+                    key: String::new(),
+                    path_folder: false,
+                    action: Action::Line(line),
+                })
+                .collect();
+            return;
+        }
         if let Some(path) = path_argument(id, rest) {
             st.typed_wins = true;
             st.path_context = Some(PathContext {
@@ -958,6 +1019,31 @@ impl App {
         let Some(argument) = value_argument(id, rest) else {
             return;
         };
+        if id == "agent.model" {
+            let needle = argument.typed.to_lowercase();
+            st.typed_wins = !needle.is_empty();
+            if let Some(pane) = self.shell_pane() {
+                let chat = &pane.chats()[pane.active_index()];
+                for (provider, model) in pane.model_choices() {
+                    let label = format!("{model} · {provider}");
+                    if label.to_lowercase().contains(&needle) {
+                        let current = provider == chat.provider && model == chat.model;
+                        st.rows.push(Row {
+                            group: Group::Values,
+                            label,
+                            detail: String::new(),
+                            key: if current { "✓".into() } else { String::new() },
+                            path_folder: false,
+                            action: Action::Line(format!(
+                                "agent provider {}",
+                                quote_arg(&provider)
+                            )),
+                        });
+                    }
+                }
+            }
+            return;
+        }
         let slow = self
             .panes
             .values()

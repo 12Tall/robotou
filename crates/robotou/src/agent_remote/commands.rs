@@ -16,17 +16,14 @@ struct Proposal {
 }
 
 impl App {
-    pub(crate) fn agent_command_place(&self) -> Result<CommandPlace, String> {
-        if self.remote.workspace.is_none() || self.agent_commands.workspace {
+    pub(crate) fn agent_command_place(&self, chat_id: u64) -> Result<CommandPlace, String> {
+        if self.shell_uses_workspace(chat_id) {
             return self.command_place().ok_or_else(|| {
                 t!("Command server unavailable. Reconnect and request a fresh review.")
             });
         }
         let folder = self
-            .agent_commands
-            .folder
-            .as_ref()
-            .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
+            .agent_local_folder()
             .ok_or_else(|| t!("Choose a local folder with agent local, or use agent workspace."))?;
         Ok(CommandPlace {
             link: self
@@ -39,14 +36,14 @@ impl App {
             local: true,
         })
     }
-    fn command_proposal(&self, input: &Value) -> Result<Proposal, String> {
+    fn command_proposal(&self, chat_id: u64, input: &Value) -> Result<Proposal, String> {
         let command = str_arg(input, "command")?;
         if command.trim().is_empty() || command.contains('\0') {
             return Err(t!("Invalid shell command"));
         }
         let unavailable =
             || t!("Command server unavailable. Reconnect and request a fresh review.");
-        let place = self.agent_command_place()?;
+        let place = self.agent_command_place(chat_id)?;
         let host = self
             .remote
             .workspace
@@ -58,9 +55,15 @@ impl App {
         } else {
             place.link.pin_connected().ok_or_else(unavailable)?.1
         };
-        let target = host.map_or_else(|| t!("Local"), |host| format!("SSH · {host}"));
+        let mut target = host.map_or_else(|| t!("Local"), |host| format!("SSH · {host}"));
+        let session = (self.desk.explicit_agent_target() && self.shell_uses_workspace(chat_id))
+            .then_some(&self.session_name);
+        if let Some(name) = session {
+            target.push_str(&format!(" · {name}"));
+        }
         // Only the digest is kept on the pending call. It is never serialized.
         let bytes = serde_json::to_vec(&(
+            session,
             self.workspace_generation,
             self.agent_commands.revision,
             host,
@@ -71,7 +74,15 @@ impl App {
         ))
         .map_err(|_| changed())?;
         let scope = Sha256::digest(bytes).into();
-        let bytes = serde_json::to_vec(&(scope, generation, input)).map_err(|_| changed())?;
+        // The local server can finish its first startup between preview and Enter.
+        // command_on_server pins that first connection even for a lazy start.
+        let reviewed_generation = if place.local {
+            generation.max(1)
+        } else {
+            generation
+        };
+        let bytes =
+            serde_json::to_vec(&(scope, reviewed_generation, input)).map_err(|_| changed())?;
         Ok(Proposal {
             scope,
             place,
@@ -81,19 +92,29 @@ impl App {
         })
     }
 
-    pub(crate) fn shell_scope(&self) -> Result<([u8; 32], String, String), String> {
-        let p = self.command_proposal(&serde_json::json!({"command":"scope"}))?;
+    pub(crate) fn shell_scope(&self, chat_id: u64) -> Result<([u8; 32], String, String), String> {
+        let p = self.command_proposal(chat_id, &serde_json::json!({"command":"scope"}))?;
         Ok((p.scope, p.target, p.place.root))
     }
 
-    pub(crate) fn command_review(&self, input: &Value) -> (Vec<String>, Option<Review>) {
+    pub(crate) fn command_review(
+        &self,
+        chat_id: u64,
+        input: &Value,
+    ) -> (Vec<String>, Option<Review>) {
         let Proposal {
             place,
             target,
             review,
             ..
-        } = match self.command_proposal(input) {
+        } = match self.command_proposal(chat_id, input) {
             Ok(proposal) => proposal,
+            Err(_) if self.needs_folder_for(chat_id) => {
+                return (
+                    vec![t!("Select a local folder to review this command.")],
+                    Some(Review::ChooseLocalFolder),
+                );
+            }
             Err(e) => return (vec![e.clone()], Some(Review::Unavailable(e))),
         };
         let shell = if place.windows {
@@ -129,7 +150,7 @@ impl App {
         input: &Value,
         expected: Option<Review>,
     ) {
-        let Ok(proposal) = self.command_proposal(input) else {
+        let Ok(proposal) = self.command_proposal(chat_id, input) else {
             return self.answer_agent(chat_id, call_id, false, changed());
         };
         if expected.as_ref() != Some(&proposal.review) {

@@ -684,9 +684,13 @@ impl App {
                     *id,
                     crate::addons::canonical_kind(pane.kind()),
                     // While a remote workspace is shown, the session keeps the local panes.
-                    self.remote
-                        .local_state(*id)
-                        .unwrap_or_else(|| pane.save_state()),
+                    if *id == self.docks.agent && self.desk.chats.is_some() {
+                        serde_json::Value::Null
+                    } else {
+                        self.remote
+                            .local_state(*id)
+                            .unwrap_or_else(|| pane.save_state())
+                    },
                 )
             })
             .collect();
@@ -766,6 +770,7 @@ impl App {
 
     /// Creates the current session without replacing a file made concurrently.
     fn save_new_now(&self) -> anyhow::Result<()> {
+        self.save_chats()?;
         if !self.persist {
             return Ok(());
         }
@@ -779,6 +784,7 @@ impl App {
 
     /// Saves under the current session name. Does nothing when persistence is off.
     pub fn save_now(&self) -> anyhow::Result<()> {
+        self.save_chats()?;
         if !self.persist {
             return Ok(());
         }

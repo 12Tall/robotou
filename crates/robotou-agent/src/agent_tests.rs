@@ -660,6 +660,12 @@ fn configured_choices_skip_missing_keys_and_unconfigured_local_servers() {
     let root = std::path::Path::new("/work");
     pane.configure("", root).unwrap();
     assert_eq!(pane.palette_values("agent.provider"), ["openai"]);
+    assert_eq!(pane.model_choices(), [("openai".into(), "gpt-4.1".into())]);
+    let mut ctx = Ctx::new();
+    pane.run_command("agent.cycle_provider", &[], &mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::Run { command, .. }] if command.as_str() == "agent.choose_model")
+    );
     assert_eq!(pane.chats()[0].provider, "openai");
     assert!(pane.new_chat(Some("claude")).is_err());
     pane.run_command("agent.provider", &["gemini".into()], &mut Ctx::new());
@@ -675,7 +681,7 @@ fn configured_choices_skip_missing_keys_and_unconfigured_local_servers() {
 }
 
 #[test]
-fn clicking_the_model_row_cycles_the_provider() {
+fn clicking_the_model_row_requests_a_picker_without_changing_provider() {
     let fake = Fake::new();
     let mut pane = fake_pane(&fake);
     let click = MouseEvent {
@@ -684,10 +690,21 @@ fn clicking_the_model_row_cycles_the_provider() {
         row: 1,
         modifiers: KeyModifiers::NONE,
     };
-    pane.handle_mouse(click, &mut Ctx::new());
-    assert_eq!(pane.chats()[0].provider, "openai");
-    assert_eq!(pane.chats()[0].model, "gpt-4.1");
-    assert!(screen(&mut pane, 60, 4).contains("openai · gpt-4.1"));
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(click, &mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::Run { command, .. }] if command.as_str() == "agent.choose_model")
+    );
+    assert_eq!(pane.chats()[0].provider, "claude");
+    pane.enter_global("dev".into(), &[]).unwrap();
+    assert!(screen(&mut pane, 32, 8).contains("Local ▾"));
+    for (column, expected) in [(1, "agent.workspace"), (15, "agent.choose_model")] {
+        let mut ctx = Ctx::new();
+        pane.handle_mouse(MouseEvent { column, ..click }, &mut ctx);
+        assert!(
+            matches!(ctx.take_requests().as_slice(), [Request::Run { command, .. }] if command.as_str() == expected)
+        );
+    }
 }
 
 #[test]
@@ -1674,12 +1691,52 @@ fn dragging_over_the_messages_selects_text_that_ctrl_c_copies() {
         false,
     );
     assert!(pane.selection_text().is_none());
-    assert_ne!(pane.context_menu()[0].command, "agent.copy".into());
-    let mut ctx = press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(ctx
-        .take_requests()
-        .iter()
-        .any(|r| matches!(r, Request::Notify(m) if m.starts_with("Drag"))));
+    assert_eq!(pane.context_menu()[0].label, "Copy last reply");
+    press(&mut pane, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(
+        pane.copied_text().as_deref(),
+        Some("first line of the reply")
+    );
+}
+
+#[test]
+fn copy_buttons_keep_markdown_and_chat_copy_excludes_attachments_and_other_chats() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    let reply = "**你好**\n```rust\nlet long_name = 123456789;\n```";
+    fake.push(Reply::text(&[reply]));
+    deliver(&mut pane, "a question", &[("a.rs", "private attachment")]);
+    wait_idle(&mut pane);
+    let shown = screen(&mut pane, 24, 24);
+    for (header, expected) in [("╭ you", "a question"), ("◆ Assistant", reply)] {
+        let row = row_of(&shown, header);
+        let x = shown
+            .lines()
+            .nth(row as usize)
+            .unwrap()
+            .chars()
+            .position(|c| c == '[')
+            .unwrap();
+        mouse(
+            &mut pane,
+            MouseEventKind::Down(MouseButton::Left),
+            x as u16 + 1,
+            row,
+            false,
+        );
+        assert_eq!(pane.copied_text().as_deref(), Some(expected));
+    }
+    pane.run_command("agent.copy_chat", &[], &mut Ctx::new());
+    let text = pane.copied_text().unwrap();
+    assert!(
+        text.contains("a question") && text.contains(reply) && !text.contains("private attachment")
+    );
+    pane.new_chat(None).unwrap();
+    let mut ctx = Ctx::new();
+    pane.run_command("agent.copy_chat", &[], &mut ctx);
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::Notify(m)] if m == "No messages to copy")
+    );
 }
 
 #[test]
@@ -1932,14 +1989,45 @@ fn command_review_never_inherits_a_grant_and_waits_for_the_actual_target() {
             },
             &mut Ctx::new(),
         );
-        assert!(press(&mut pane, KeyCode::Enter, KeyModifiers::NONE).is_empty());
         let shown = screen(&mut pane, 32, 20);
         assert!(
             shown.contains("[Reject]") && !shown.contains("[Run once]"),
             "{shown}"
         );
-        assert!(!pane.hints().iter().any(|(k, _)| k == "Enter" || k == "a"));
+        assert!(!shown.contains("This action only"));
+        assert!(!pane.hints().iter().any(|(k, _)| k == "a"));
+        let mut ctx = press(&mut pane, KeyCode::Enter, KeyModifiers::NONE);
+        if shown.contains("[Retry review]") {
+            assert!(matches!(
+                ctx.take_requests().as_slice(),
+                [Request::AgentPreview { .. }]
+            ));
+        } else {
+            assert!(shown.contains("Preparing review") && ctx.is_empty());
+        }
     }
+    pane.handle_event(
+        &PaneEvent::AgentPreview {
+            chat_id,
+            call_id: "cmd".into(),
+            lines: vec!["offline".into()],
+            review: Some(AgentFileReview::Unavailable("offline".into())),
+        },
+        &mut Ctx::new(),
+    );
+    let row = row_of(&screen(&mut pane, 24, 20), "[Retry review]");
+    let mut ctx = mouse(
+        &mut pane,
+        MouseEventKind::Down(MouseButton::Left),
+        3,
+        row,
+        false,
+    );
+    assert!(matches!(
+        ctx.take_requests().as_slice(),
+        [Request::AgentPreview { .. }]
+    ));
+    assert!(pane.chats()[0].awaiting().is_some());
     press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
     wait_idle(&mut pane);
     assert_eq!(pane.chats()[0].log[0].decision, "rejected");

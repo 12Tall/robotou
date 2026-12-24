@@ -34,6 +34,8 @@ pub enum AgentFileReview {
     Personal([u8; 32]),
     /// The target, connection and exact arguments shown on a command card.
     Command([u8; 32]),
+    /// A local shell in an SSH workspace needs an explicit, valid local directory.
+    ChooseLocalFolder,
     Unavailable(String),
 }
 

@@ -24,23 +24,31 @@ pub(crate) struct CommandTarget {
 }
 
 impl App {
+    pub(crate) fn shell_uses_workspace(&self, id: u64) -> bool {
+        if self.desk.explicit_agent_target() {
+            self.agent_pane().is_some_and(|p| p.remote_allowed(id))
+        } else {
+            self.remote.workspace.is_none() || self.agent_commands.workspace
+        }
+    }
+
     pub(crate) fn denied_remote_tool(&mut self, id: u64, call_id: &str, name: &str) -> bool {
         if id >= crate::plugin_requests::PLUGIN_CHAT {
             return false;
         }
-        let remote = self.remote.workspace.is_some()
-            && robotou_agent::tools::uses_workspace(name, self.agent_commands.workspace);
+        let remote = (self.desk.explicit_agent_target() || self.remote.workspace.is_some())
+            && robotou_agent::tools::uses_workspace(name, self.shell_uses_workspace(id));
         match self.shell_pane() {
             Some(pane) => pane.call_revoked(id, call_id) || (remote && !pane.remote_allowed(id)),
             None => remote,
         }
     }
-    fn shell_pane(&mut self) -> Option<&mut robotou_agent::AgentPane> {
+    pub(crate) fn shell_pane(&mut self) -> Option<&mut robotou_agent::AgentPane> {
         let pane = self.panes.get_mut(&self.docks.agent)?;
         (pane.as_mut() as &mut dyn std::any::Any).downcast_mut()
     }
     pub(crate) fn enable_auto_shell(&mut self, id: u64, scope: [u8; 32]) {
-        if self.shell_scope().ok().map(|s| s.0) != Some(scope)
+        if self.shell_scope(id).ok().map(|s| s.0) != Some(scope)
             || self.shell_pane().map(|p| p.shell_chat()) != Some(id)
         {
             self.alert(t!("Command or workspace changed. Request a fresh review."));
@@ -54,7 +62,7 @@ impl App {
     }
     pub(crate) fn check_auto_shell(&mut self, id: u64, call: &str) {
         let mut ctx = Ctx::new();
-        let scope = self.shell_scope().ok().map(|s| s.0);
+        let scope = self.shell_scope(id).ok().map(|s| s.0);
         if let Some(p) = self.shell_pane() {
             p.check_auto_shell(id, call, scope, &mut ctx);
         }
@@ -63,16 +71,21 @@ impl App {
             self.process_pane_requests(self.docks.agent, requests);
         }
     }
+    pub(crate) fn agent_local_folder(&self) -> Option<&std::path::PathBuf> {
+        self.agent_commands
+            .folder
+            .as_ref()
+            .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
+    }
     pub(crate) fn agent_needs_local_folder(&self) -> bool {
-        self.remote.workspace.is_some()
-            && !self.agent_commands.workspace
-            && self.agent_commands.folder.is_none()
+        self.needs_folder_for(self.agent_pane().map_or(0, |p| p.shell_chat()))
+    }
+    pub(crate) fn needs_folder_for(&self, id: u64) -> bool {
+        !self.shell_uses_workspace(id) && self.agent_local_folder().is_none()
     }
     pub(crate) fn pick_agent_folder(&mut self) {
         let start = self
-            .agent_commands
-            .folder
-            .as_ref()
+            .agent_local_folder()
             .map(|p| crate::workspaces::tilde(p))
             .unwrap_or_else(|| "~".into());
         self.agent_commands.prompted = true;
@@ -83,17 +96,12 @@ impl App {
     }
 
     fn select_agent_target(&mut self, workspace: bool, args: &[String]) -> anyhow::Result<()> {
-        if self.remote.workspace.is_none() {
+        if !self.desk.explicit_agent_target() && self.remote.workspace.is_none() {
             self.notify(t!("Commands already run in the local workspace."));
             return Ok(());
         }
-        let returning = self.agent_commands.workspace
-            && args.is_empty()
-            && self
-                .agent_commands
-                .folder
-                .as_ref()
-                .is_some_and(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(p));
+        let returning =
+            self.agent_commands.workspace && args.is_empty() && self.agent_local_folder().is_some();
         if !workspace && !returning {
             let text = args.join(" ");
             if text.trim().is_empty() {
@@ -108,10 +116,13 @@ impl App {
             else {
                 bail!(t!("{path} is not a folder", path = folder.display()));
             };
-            if path.starts_with(self.files_root().canonicalize()?) {
+            if self.remote.workspace.is_some()
+                && path.starts_with(self.files_root().canonicalize()?)
+            {
                 bail!(t!("Choose a local folder outside the SSH cache."));
             }
             self.agent_commands.folder = Some(path);
+            self.agent_commands.prompted = false;
         }
         self.agent_commands.workspace = workspace;
         self.agent_commands.revision = self.agent_commands.revision.wrapping_add(1);
@@ -195,7 +206,7 @@ impl App {
     /// Sends a message of the agent. Its mentions are expanded first; a mention that cannot be
     /// read is reported and nothing is sent. Otherwise the agent pane gets the expanded message.
     pub(crate) fn send_to_agent(&mut self, text: String, references: Vec<AgentDraftReference>) {
-        if self.remote.workspace.is_some()
+        if (self.desk.explicit_agent_target() || self.remote.workspace.is_some())
             && (!references.is_empty()
                 || text.split_whitespace().any(|word| {
                     matches!(
@@ -205,9 +216,11 @@ impl App {
                 }))
             && !self.shell_pane().is_some_and(|p| p.remote_access())
         {
-            self.notify(t!(
-                "Remote access is off. Enable it for this chat in Agent."
-            ));
+            self.notify(if self.desk.explicit_agent_target() {
+                t!("Choose a workspace session before attaching workspace content.")
+            } else {
+                t!("Remote access is off. Enable it for this chat in Agent.")
+            });
             return;
         }
         let mut attachments = match mentions::expand(&text, &AppSources { app: &*self }) {
@@ -534,6 +547,36 @@ impl App {
     /// "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
         match id {
+            "agent.chats" => return self.choose_global_chat(&args),
+            "agent.workspace" | "agent.remote_on" if self.desk.explicit_agent_target() => {
+                return self.choose_agent_session(&args.join(" "));
+            }
+            "agent.local" | "agent.remote_off" if self.desk.explicit_agent_target() => {
+                let pane = self.shell_pane().context("Agent unavailable")?;
+                if pane.remote_access() {
+                    pane.bind_session(None).map_err(anyhow::Error::msg)?;
+                    if args.is_empty() {
+                        return Ok(());
+                    }
+                }
+                if id == "agent.remote_off" {
+                    return Ok(());
+                }
+                return self.select_agent_target(false, &args);
+            }
+            "agent.choose_model" => {
+                let pane = self.shell_pane().context("Agent unavailable")?;
+                if pane.chats()[pane.active_index()].is_busy() {
+                    bail!(t!(
+                        "Finish or stop the current task before switching models."
+                    ));
+                }
+                if pane.model_choices().is_empty() {
+                    return self.execute("settings.agent", vec![]);
+                }
+                self.open_palette(">agent model ");
+                return Ok(());
+            }
             "agent.remote_on" | "agent.remote_off" if self.remote.workspace.is_none() => {
                 bail!(t!("Choose an SSH workspace first"));
             }
@@ -542,8 +585,8 @@ impl App {
                     self.pick_agent_folder();
                     return Ok(());
                 }
-                let (scope, host, folder) = self.shell_scope().map_err(anyhow::Error::msg)?;
                 let chat = self.shell_pane().context("Agent unavailable")?.shell_chat();
+                let (scope, host, folder) = self.shell_scope(chat).map_err(anyhow::Error::msg)?;
                 self.ask_then(robotou_core::Confirm{
                     title:t!("Auto-run shell commands?"),
                     message:t!("This chat can run pending and future commands without asking, including writes, deletion and network access. Use agent manual to stop."),

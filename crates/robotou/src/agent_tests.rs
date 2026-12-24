@@ -386,6 +386,40 @@ fn provider_and_model_commands_change_the_model_row_from_anywhere() {
 }
 
 #[test]
+fn agent_model_picker_switches_the_provider_and_accepts_a_custom_model() {
+    use crate::modes::Mode;
+    let fake = Fake::new();
+    let fixture = Fixture::new();
+    let mut app = agent_app(&fixture, &fake);
+    app.execute("agent.choose_model", vec![]).unwrap();
+    assert!(matches!(app.mode, Mode::Palette(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.shell_pane().unwrap().chats()[0].provider, "claude");
+    app.execute("agent.choose_model", vec![]).unwrap();
+    let Mode::Palette(state) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+        panic!()
+    };
+    let index = state
+        .rows
+        .iter()
+        .position(|row| row.label == "gpt-4.1 · openai")
+        .unwrap();
+    app.click_palette_row(state, index, false, KeyModifiers::NONE);
+    assert_eq!(app.shell_pane().unwrap().chats()[0].provider, "openai");
+    app.execute("agent.choose_model", vec![]).unwrap();
+    type_text(&mut app, "gpt-4");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    let chat = &app.shell_pane().unwrap().chats()[0];
+    assert_eq!(chat.provider, "openai");
+    assert_eq!(chat.model, "gpt-4");
+    assert!(fake.requests().is_empty());
+    fake.push(Reply::text(&["ok"]));
+    app.execute("agent.ask", vec!["hi".into()]).unwrap();
+    wait_idle(&mut app);
+    assert_eq!(fake.requests()[0].model, "gpt-4");
+}
+
+#[test]
 fn agent_commands_are_registered_with_their_names() {
     let app = App::new_default();
     for slash in [
@@ -422,7 +456,7 @@ fn the_agent_menu_uses_shared_tab_shortcuts() {
     for (key, command) in entries {
         if !matches!(
             command,
-            "settings.agent" | "agent.log" | "agent.history" | "agent.auto"
+            "settings.agent" | "agent.log" | "agent.history" | "agent.auto" | "agent.copy_chat"
         ) {
             assert!(
                 matches!(key, "Alt+T" | "Alt+W" | "b" | "y"),
@@ -981,6 +1015,28 @@ fn write_file_creates_a_new_file_through_the_editor() {
 
 #[cfg(unix)]
 #[test]
+fn local_command_recovers_a_missing_handle_before_approval_without_running() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    assert!(app.local_link.is_none());
+    fake.push(tool_reply(vec![(
+        "run",
+        "run_command",
+        json!({"command":"echo must-not-run > marker"}),
+    )]));
+    fake.push(Reply::text(&["cancelled"]));
+    app.execute("agent.ask", vec!["check".into()]).unwrap();
+    let card = wait_for_text(&mut app, "[Run once]");
+    assert!(card.contains("Local") && !card.contains("This action only"));
+    assert_eq!(app.local_link.as_ref().unwrap().generation(), 0);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_idle(&mut app);
+    assert!(!fixture.root().join("marker").exists());
+    assert_eq!(app.local_link.as_ref().unwrap().generation(), 0);
+}
+
+#[test]
 fn command_review_checks_the_workspace_and_exact_arguments() {
     use robotou_core::pane::AgentFileReview as Review;
     let fixture = Fixture::new();
@@ -991,6 +1047,8 @@ fn command_review_checks_the_workspace_and_exact_arguments() {
     let input = json!({"command":"echo first\necho second", "timeout_secs":0});
     let (lines, review) = app.agent_preview("run_command", &input);
     assert!(matches!(review, Some(Review::Command(_))));
+    app.local_link.as_ref().unwrap().client().unwrap();
+    assert_eq!(app.agent_preview("run_command", &input).1, review);
     assert!(lines[1].contains(&app.files_root().to_string_lossy().to_string()));
     assert_eq!(
         lines[2..],

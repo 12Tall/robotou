@@ -8023,6 +8023,46 @@ mod ssh_review {
     }
 
     #[test]
+    fn global_agent_requires_this_chat_to_choose_the_ssh_session_and_can_retry() {
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let (host, mut app, fake) = setup("global-agent");
+        app.session_name = "dev-session".into();
+        let mut desk = crate::desk::Desk::default();
+        desk.start_agent(&mut app).unwrap();
+        let id = app.agent_pane().unwrap().shell_chat();
+        assert!(app.denied_remote_tool(id, "read", "read_file"));
+        assert!(app.needs_folder_for(id));
+        app.execute("agent.workspace", vec!["dev-session".into()])
+            .unwrap();
+        assert!(!app.denied_remote_tool(id, "read", "read_file"));
+        fake.push(tool_reply(vec![(
+            "run",
+            "run_command",
+            json!({"command":"pwd"}),
+        )]));
+        fake.push(Reply::text(&["finished"]));
+        app.execute("agent.ask", vec!["check".into()]).unwrap();
+        let card = wait_for_text(&mut app, "[Retry review]");
+        assert!(!card.contains("[Run once]"));
+        let (_server, link) = crate::agent_remote::server_for_tests();
+        link.client().unwrap();
+        *host.link.lock().unwrap() = Some(link);
+        press(&mut app, KeyCode::Enter);
+        let card = wait_for_text(&mut app, "[Run once]");
+        assert!(card.contains("dev-session") && card.contains("SSH ·"));
+        assert_eq!(fake.requests().len(), 1);
+        app.execute("agent.remote_off", vec![]).unwrap();
+        assert!(app.denied_remote_tool(id, "run", "run_command"));
+        assert!(app.denied_remote_tool(id, "read", "read_file"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(fake.requests().len(), 1);
+        press(&mut app, KeyCode::Esc);
+        wait_idle(&mut app);
+        assert!(app.needs_folder_for(id));
+    }
+
+    #[test]
     fn agent_target_selection_keeps_files_on_the_workspace() {
         let (_host, mut app, _) = setup("agent-target");
         let cache = app.files_root();
@@ -8041,11 +8081,17 @@ mod ssh_review {
         assert_eq!(app.files_root(), cache);
         app.execute("agent.workspace", vec![]).unwrap();
         assert!(app.agent_commands.workspace);
-        assert!(app.agent_command_place().is_err());
+        assert!(app.agent_command_place(0).is_err());
         app.execute("agent.local", vec![]).unwrap();
         assert!(!app.agent_commands.workspace);
         assert!(!app.agent_needs_local_folder());
         assert_eq!(app.files_root(), cache);
+        app.agent_commands.folder = Some(local.join("no-longer-present"));
+        assert!(app.agent_needs_local_folder());
+        assert!(matches!(
+            app.command_review(0, &json!({"command":"pwd"})).1,
+            Some(robotou_core::pane::AgentFileReview::ChooseLocalFolder)
+        ));
     }
 
     #[cfg(unix)]
@@ -8058,12 +8104,22 @@ mod ssh_review {
         std::fs::create_dir(&folder).unwrap();
         let input = json!({"command":"pwd; printf done > result"});
         assert!(app.agent_needs_local_folder());
-        assert!(app.agent_command_place().is_err());
-        ask(&mut app, &fake, vec![("run", "run_command", input.clone())]);
+        assert!(app.agent_command_place(0).is_err());
+        fake.push(tool_reply(vec![("run", "run_command", input.clone())]));
+        fake.push(Reply::text(&["finished"]));
+        app.execute("agent.ask", vec!["local command".into()])
+            .unwrap();
         wait_for_text(&mut app, "agent local");
         assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
         press(&mut app, KeyCode::Esc);
         assert!(app.agent_needs_local_folder());
+        let blocked = wait_for_text(&mut app, "[Choose local folder]");
+        assert!(!blocked.contains("[Run once]") && !blocked.contains("This action only"));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(fake.requests().len(), 1);
+        assert!(!app.shell_pane().unwrap().remote_access());
         assert!(app
             .execute("agent.local", vec![app.files_root().display().to_string()])
             .is_err());
@@ -8096,15 +8152,15 @@ mod ssh_review {
         assert!(!host.root.join("result").exists());
         assert!(app.remote.workspace.is_some());
         assert!(app.command_place().is_none());
-        let (_, prior) = app.command_review(&input);
+        let (_, prior) = app.command_review(0, &input);
         app.execute("agent.workspace", vec![]).unwrap();
         assert!(
-            app.agent_command_place().is_err(),
+            app.agent_command_place(0).is_err(),
             "disconnected SSH must not fall back"
         );
         app.execute("agent.local", vec![]).unwrap();
-        assert!(app.agent_command_place().is_ok());
-        assert_ne!(prior, app.command_review(&input).1);
+        assert!(app.agent_command_place(0).is_ok());
+        assert_ne!(prior, app.command_review(0, &input).1);
     }
 
     #[cfg(unix)]

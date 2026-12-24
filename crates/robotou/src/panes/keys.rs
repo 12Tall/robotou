@@ -42,11 +42,18 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Command review"),
             &[
+                ("Enter", tr("Choose local folder")),
+                ("Enter", tr("Retry review")),
                 ("d", tr("Command details")),
                 ("Enter", tr("Run once")),
                 ("Esc", tr("Reject")),
                 ("r", tr("Reason")),
                 ("agent log", tr("Action history")),
+                ("Ctrl+C", tr("Agent: copy selection or last reply")),
+                ("agent copy chat", tr("Copy chat")),
+                ("agent model", tr("Switch model…")),
+                ("agent chats", tr("All chats…")),
+                ("agent workspace", tr("Choose workspace session…")),
             ][..],
         ),
         (

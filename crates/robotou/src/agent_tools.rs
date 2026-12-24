@@ -854,7 +854,7 @@ impl App {
         input: &Value,
     ) -> (Vec<String>, Option<AgentFileReview>) {
         if name == "run_command" {
-            return self.command_review(input);
+            return self.command_review(self.agent_pane().map_or(0, |p| p.shell_chat()), input);
         }
         if robotou_agent::tools::personal_review(name) {
             return self.personal_preview(name, input);

@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{AgentPane, CardAction, Hit};
-use crate::chat::{CardState, Chat, ViewItem};
+use crate::chat::{CardState, Chat, ReviewAction, ViewItem};
 use crate::markdown;
 
 /// Preview lines an approval card shows before it says how many more there are.
@@ -316,7 +316,7 @@ fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {
 /// differs, and a red note when the provider cannot be used. In a narrow dock the row is compact:
 /// `◆ claude-opus-5-5 · med`.
 fn draw_model_row(
-    pane: &AgentPane,
+    pane: &mut AgentPane,
     area: Rect,
     buf: &mut Buffer,
     move_note: bool,
@@ -353,15 +353,13 @@ fn draw_model_row(
     if usize::from(area.width) < spans_width(&spans) {
         spans = compact_row(chat);
     }
-    if pane.host.is_some() {
+    if pane.global_session.is_none() && pane.host.is_some() {
         let label = if pane.workspace_commands {
             t!("Shell: workspace")
         } else {
             t!("Shell: local")
         };
         spans.insert(0, Span::styled(format!("{label} · "), accent()));
-    }
-    if pane.host.is_some() {
         let label = if chat.remote_access {
             t!("SSH active")
         } else {
@@ -382,6 +380,22 @@ fn draw_model_row(
     }
     if let Some(note) = note.as_ref().filter(|_| !move_note) {
         spans.push(Span::styled(note.as_str(), red));
+    }
+    pane.target_width = 0;
+    if let Some(session) = &pane.global_session {
+        let label = if chat.remote_access {
+            if pane.host.is_some() {
+                format!("SSH {session}")
+            } else {
+                session.clone()
+            }
+        } else {
+            t!("Local")
+        };
+        let limit = usize::from(area.width).saturating_div(2).max(6);
+        let label = format!("{} ▾  ", cells::cut(&label, limit.saturating_sub(3)));
+        pane.target_width = cells::width(&label) as u16;
+        spans.insert(0, Span::styled(label, accent()));
     }
     Paragraph::new(Line::from(spans)).render(area, buf);
     note
@@ -445,7 +459,13 @@ type Buttons = Vec<(usize, usize, usize, CardAction)>;
 
 /// Separate role headers from selectable message content. Backgrounds
 /// live on the lines, so copied text never includes the painted padding.
-fn bubble(out: &mut Vec<Line<'static>>, user: bool, width: usize, mut body: Vec<Line<'static>>) {
+fn bubble(
+    out: &mut Vec<Line<'static>>,
+    user: bool,
+    width: usize,
+    mut body: Vec<Line<'static>>,
+    copy: Option<(&mut Buttons, u64, usize)>,
+) {
     let (bg, ink) = if user {
         (Color::Rgb(22, 53, 50), Color::LightGreen)
     } else {
@@ -459,7 +479,22 @@ fn bubble(out: &mut Vec<Line<'static>>, user: bool, width: usize, mut body: Vec<
         Span::styled("◆ ", accent())
     };
     let header = format!("{} ", cells::cut(&title, width.saturating_sub(3)));
-    let n = width.saturating_sub(cells::width(&header) + 2);
+    let mut n = width.saturating_sub(cells::width(&header) + 2);
+    let mut action = String::new();
+    if let Some((buttons, chat_id, index)) = copy {
+        let label = format!("[{}]", t!("Copy"));
+        let len = cells::width(&label);
+        if n >= len + 1 {
+            n -= len;
+            action = label;
+            buttons.push((
+                out.len(),
+                width - len,
+                width,
+                CardAction::CopyMessage(chat_id, index),
+            ));
+        }
+    }
     out.push(
         Line::from(vec![
             marker,
@@ -468,6 +503,7 @@ fn bubble(out: &mut Vec<Line<'static>>, user: bool, width: usize, mut body: Vec<
                 "─".repeat(n),
                 Style::default().fg(ink).add_modifier(Modifier::DIM),
             ),
+            Span::styled(action, accent().fg(ink)),
         ])
         .style(style),
     );
@@ -522,6 +558,7 @@ fn view_lines(
                     true,
                     width,
                     markdown::plain(text, width, Span::raw("")),
+                    Some((&mut buttons, chat.id, i)),
                 );
                 for chip in chips {
                     out.push(Line::from(Span::styled(
@@ -541,9 +578,16 @@ fn view_lines(
                         false,
                         width,
                         markdown::render(text, width, Span::raw("")),
+                        Some((&mut buttons, chat.id, i)),
                     );
                 } else if last && chat.is_streaming() {
-                    bubble(&mut out, false, width, vec![waiting_line(chat, frame)]);
+                    bubble(
+                        &mut out,
+                        false,
+                        width,
+                        vec![waiting_line(chat, frame)],
+                        None,
+                    );
                 } else {
                     out.push(Line::from(vec![
                         Span::styled("◆ ", accent()),
@@ -621,7 +665,7 @@ fn view_lines(
                         .map(|i| {
                             let call = &chat.run.calls[i];
                             if call.name == "run_command" {
-                                ApprovalMode::Command(call.once_ready(host.is_some()) == Some(true))
+                                ApprovalMode::Command(call.command_action())
                             } else if crate::tools::personal_review(&call.name) {
                                 ApprovalMode::Personal
                             } else if let Some(ready) = call.once_ready(host.is_some()) {
@@ -1136,7 +1180,7 @@ enum ApprovalMode {
     Regular,
     Personal,
     Ssh(bool),
-    Command(bool),
+    Command(ReviewAction),
 }
 
 fn approval_card(
@@ -1172,19 +1216,28 @@ fn approval_card(
     let mut spans = vec![Span::styled("│ ", border)];
     let mut x = 2;
     let mut buttons = Vec::new();
-    let options = [
-        (
-            format!(
-                "[{}]",
-                if command {
-                    t!("Run once")
-                } else {
-                    t!("Approve")
-                }
-            ),
+    let primary = match mode {
+        ApprovalMode::Command(action) => {
+            let (label, color) = match action {
+                ReviewAction::ChooseFolder => (t!("Choose local folder"), Color::Cyan),
+                ReviewAction::Retry => (t!("Retry review"), Color::Cyan),
+                ReviewAction::Run => (t!("Run once"), Color::Green),
+                ReviewAction::Waiting | ReviewAction::Revoked => (String::new(), Color::Cyan),
+            };
+            (
+                format!("[{label}]"),
+                color,
+                CardAction::ReviewCommand(call_id.to_string(), action),
+            )
+        }
+        _ => (
+            format!("[{}]", t!("Approve")),
             Color::Green,
             CardAction::Approve(call_id.to_string()),
         ),
+    };
+    let options = [
+        primary,
         (
             format!("[{}]", t!("Reject")),
             Color::Red,
@@ -1201,7 +1254,8 @@ fn approval_card(
         .take(if mode != ApprovalMode::Regular { 2 } else { 3 })
         .skip(usize::from(matches!(
             mode,
-            ApprovalMode::Command(false) | ApprovalMode::Ssh(false)
+            ApprovalMode::Command(ReviewAction::Waiting | ReviewAction::Revoked)
+                | ApprovalMode::Ssh(false)
         )))
     {
         let text = cells::cut(&text, inner);
@@ -1221,16 +1275,20 @@ fn approval_card(
         spans.push(Span::raw(" "));
         x += len + 1;
     }
-    let hint = if mode == ApprovalMode::Command(true) {
-        format!("d · {}", t!("Command details"))
-    } else if mode != ApprovalMode::Regular {
-        t!("This action only")
-    } else if desktop {
-        t!("for this tool in this chat")
-    } else {
-        t!("r: reason")
+    let hint = match mode {
+        ApprovalMode::Command(ReviewAction::Run) => format!("d · {}", t!("Command details")),
+        ApprovalMode::Command(ReviewAction::Waiting) => t!("Preparing review…"),
+        ApprovalMode::Command(ReviewAction::Revoked) => {
+            t!("Remote access revoked. Request the task again.")
+        }
+        ApprovalMode::Command(_) | ApprovalMode::Ssh(false) => String::new(),
+        ApprovalMode::Regular if desktop => t!("for this tool in this chat"),
+        ApprovalMode::Regular => t!("r: reason"),
+        _ => t!("This action only"),
     };
-    if x + 2 + cells::width(&hint) < box_w {
+    if hint.is_empty() {
+        lines.push(finish_row(spans, x));
+    } else if x + 2 + cells::width(&hint) < box_w {
         spans.push(Span::styled(format!("  {hint}"), dim()));
         lines.push(finish_row(spans, x + 2 + cells::width(&hint)));
     } else {
