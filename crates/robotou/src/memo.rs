@@ -874,8 +874,8 @@ mod tests {
         for id in ["memo", "calendar", "todo"] {
             crate::addons::set_runtime_enabled(id, true).unwrap();
         }
-        let profile = tempfile::tempdir()?;
-        let mut book = Notebook::new(Some(profile.path().join("memo")));
+        let profile = crate::test_temp::dir("memo-handoff");
+        let mut book = Notebook::new(Some(profile.join("memo")));
         let original = save(book.db()?, None, "Review | followup", "secret memo text")?;
         let db = Connection::open(book.root.as_ref().unwrap().join("local.sqlite3"))?;
         book.refresh();
@@ -883,7 +883,7 @@ mod tests {
         app.panes.insert(memo, Box::new(book));
         for (id, cmd) in [("calendar", "memo.event"), ("todo", "memo.task")] {
             let dest = app.ws.alloc_pane_id();
-            let dir = profile.path().join(id);
+            let dir = profile.join(id);
             let root = Some(dir.clone());
             let pane: Box<dyn Pane> = if id == "calendar" {
                 test_planner::<Calendar>(root)
