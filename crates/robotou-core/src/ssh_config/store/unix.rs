@@ -39,6 +39,17 @@ pub(crate) enum PublicationFailure {
 pub(crate) enum MetadataChange {
     Owner,
     Group,
+    Device,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectorySetup {
+    DenyChmod,
+    ForceProc,
+    DenyProc,
+    FailMetadata,
+    FailReopen,
 }
 
 #[cfg(test)]
@@ -55,8 +66,8 @@ pub(crate) struct TestHooks {
     pub flush_failure: bool,
     pub rename_failure: bool,
     pub publication_failure: Option<PublicationFailure>,
-    pub recovery_destination_lookup_failure: bool,
-    pub recovery_source_lookup_failure: bool,
+    pub recovery_destination_lookup_failure: Option<i32>,
+    pub recovery_source_lookup_failure: Option<i32>,
     pub cleanup_lookup_failure: bool,
     pub cleanup_unlink_failure: bool,
     pub stage_identity_failure: bool,
@@ -65,10 +76,12 @@ pub(crate) struct TestHooks {
     pub after_stage_unlink: Option<Box<dyn Fn()>>,
     pub before_stage_cleanup: Option<PathHook>,
     pub dependency_lookup_failure: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub directory_setup: Option<DirectorySetup>,
     pub created_handle_failure: Option<Box<dyn Fn()>>,
     pub operation_log: Option<Arc<Mutex<Vec<&'static str>>>>,
     pub metadata_change: Option<MetadataChange>,
-    pub force_link_fallback: bool,
+    pub rename_errno: Option<i32>,
+    pub metadata_failure: bool,
     pub directory_fsync_failure: bool,
     pub home_fsync_count: std::cell::Cell<usize>,
 }
@@ -200,10 +213,28 @@ where
                 {
                     return Err(ConfigError::ReadOnly(WriteBlock::UnsafeSshDirectory));
                 }
-                establish_directory_mode(created, 0o700)?;
+                #[cfg(test)]
+                let setup = hooks.and_then(|h| h.directory_setup);
+                establish_directory_mode(
+                    created,
+                    0o700,
+                    #[cfg(test)]
+                    setup,
+                )?;
+                #[cfg(test)]
+                if setup == Some(DirectorySetup::FailMetadata) {
+                    return Err(ConfigError::CannotPreserveMetadata);
+                }
                 identity =
                     file_identity(created).map_err(|_| ConfigError::CannotPreserveMetadata)?;
                 created_identity = Some(identity);
+                #[cfg(test)]
+                if setup == Some(DirectorySetup::FailReopen) {
+                    return Err(save_error(
+                        snapshot,
+                        io::Error::other("directory reopen failed"),
+                    ));
+                }
                 let dir = reopen_directory_handle(created)
                     .map_err(|source| save_error(snapshot, source))?;
                 if file_identity(&dir).map_err(|_| ConfigError::CannotPreserveMetadata)? != identity
@@ -250,6 +281,12 @@ where
                 unsafe { libc::getegid() },
                 0o600,
             ));
+            #[cfg(all(test, target_os = "linux"))]
+            {
+                assert_eq!(stage.file.metadata().unwrap().len(), 0);
+                assert_eq!(file_identity(&stage.file).unwrap().mode, 0o600);
+                assert!(!has_posix_acl(stage.file.as_raw_fd()).unwrap());
+            }
             record_operation(hooks, "write");
             #[cfg(test)]
             if hooks.is_some_and(|hooks| hooks.short_write) {
@@ -400,7 +437,9 @@ where
         match result {
             Err(error) => Err(finish_created_directory_error(
                 &home,
-                created_pin.as_ref().or(Some(&ssh_dir)),
+                // Keep the original O_PATH handle alive through cleanup. The
+                // reopened descriptor cannot stand in for a missing pin.
+                created_pin.as_ref(),
                 created_identity,
                 error,
                 &snapshot.home.join(".ssh"),
@@ -450,7 +489,7 @@ fn openat_path(_parent: RawFd, _name: &CStr) -> io::Result<File> {
 const SYS_FCHMODAT2: libc::c_long = 452;
 
 #[cfg(target_os = "linux")]
-fn establish_directory_mode(dir: &File, mode: u32) -> Result<(), ConfigError> {
+fn chmod_empty_path(dir: &File, mode: u32) -> io::Result<()> {
     let result = unsafe {
         libc::syscall(
             SYS_FCHMODAT2,
@@ -460,10 +499,36 @@ fn establish_directory_mode(dir: &File, mode: u32) -> Result<(), ConfigError> {
             libc::AT_EMPTY_PATH,
         )
     };
-    if result != 0 {
-        let error = io::Error::last_os_error();
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn establish_directory_mode(
+    dir: &File,
+    mode: u32,
+    #[cfg(test)] setup: Option<DirectorySetup>,
+) -> Result<(), ConfigError> {
+    #[cfg(not(test))]
+    let result = chmod_empty_path(dir, mode);
+    #[cfg(test)]
+    let result = match setup {
+        Some(DirectorySetup::DenyChmod) => Err(io::Error::from_raw_os_error(libc::EACCES)),
+        Some(DirectorySetup::ForceProc | DirectorySetup::DenyProc) => {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+        _ => chmod_empty_path(dir, mode),
+    };
+    if let Err(error) = result {
         if !matches!(error.raw_os_error(), Some(code) if code == libc::ENOSYS || code == libc::EINVAL)
         {
+            return Err(ConfigError::CannotPreserveMetadata);
+        }
+        #[cfg(test)]
+        if setup == Some(DirectorySetup::DenyProc) {
             return Err(ConfigError::CannotPreserveMetadata);
         }
         let proc_path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -521,7 +586,14 @@ fn mkdirat(parent: RawFd, name: &CStr, mode: u32) -> io::Result<()> {
 fn check_safe_directory(dir: &File) -> Result<UnixFileIdentity, WriteBlock> {
     let meta = dir.metadata().map_err(|_| WriteBlock::UnsafeSshDirectory)?;
     let identity = file_identity(dir).map_err(|_| WriteBlock::UnsafeSshDirectory)?;
-    if !meta.is_dir() || identity.uid != unsafe { libc::geteuid() } || identity.mode & 0o022 != 0 {
+    validate_directory(meta.is_dir(), identity)
+}
+
+fn validate_directory(
+    is_dir: bool,
+    identity: UnixFileIdentity,
+) -> Result<UnixFileIdentity, WriteBlock> {
+    if !is_dir || identity.uid != unsafe { libc::geteuid() } || identity.mode & 0o022 != 0 {
         return Err(WriteBlock::UnsafeSshDirectory);
     }
     Ok(identity)
@@ -614,6 +686,7 @@ fn compare_main_with_seam(
                 match metadata_change {
                     Some(MetadataChange::Owner) => changed.uid = changed.uid.wrapping_add(1),
                     Some(MetadataChange::Group) => changed.gid = changed.gid.wrapping_add(1),
+                    Some(MetadataChange::Device) => changed.dev = changed.dev.wrapping_add(1),
                     None => {}
                 }
                 changed
@@ -635,13 +708,26 @@ fn compare_main_with_seam(
 fn validate_main(file: &File) -> Result<(), ConfigError> {
     let meta = file.metadata().map_err(|_| ConfigError::SnapshotMismatch)?;
     let mode = meta.permissions().mode() & 0o7777;
-    if !meta.is_file() {
+    validate_main_metadata(meta.is_file(), meta.nlink(), meta.uid(), mode)?;
+    if has_posix_acl(file.as_raw_fd())? {
+        return Err(ConfigError::ReadOnly(WriteBlock::PosixAcl));
+    }
+    Ok(())
+}
+
+fn validate_main_metadata(
+    regular: bool,
+    links: u64,
+    uid: u32,
+    mode: u32,
+) -> Result<(), ConfigError> {
+    if !regular {
         return Err(ConfigError::ReadOnly(WriteBlock::NonRegular));
     }
-    if meta.nlink() != 1 {
+    if links != 1 {
         return Err(ConfigError::ReadOnly(WriteBlock::MultipleHardLinks));
     }
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if uid != unsafe { libc::geteuid() } {
         return Err(ConfigError::ReadOnly(WriteBlock::WrongOwner));
     }
     if mode & 0o7000 != 0 {
@@ -652,9 +738,6 @@ fn validate_main(file: &File) -> Result<(), ConfigError> {
     }
     if mode & 0o200 == 0 {
         return Err(ConfigError::ReadOnly(WriteBlock::ReadOnlyFile));
-    }
-    if has_posix_acl(file.as_raw_fd())? {
-        return Err(ConfigError::ReadOnly(WriteBlock::PosixAcl));
     }
     Ok(())
 }
@@ -823,6 +906,10 @@ fn apply_and_verify_final_metadata(
     #[cfg(test)] hooks: Option<&TestHooks>,
     #[cfg(not(test))] hooks: Option<&()>,
 ) -> Result<(), ConfigError> {
+    #[cfg(test)]
+    if hooks.is_some_and(|h| h.metadata_failure) {
+        return Err(ConfigError::CannotPreserveMetadata);
+    }
     if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0
         || unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0
     {
@@ -1090,16 +1177,15 @@ fn publish(
         }
         return Err(io::Error::last_os_error());
     }
-    #[cfg(test)]
-    let force_link_fallback = hooks.is_some_and(|hooks| hooks.force_link_fallback);
-    #[cfg(not(test))]
-    let force_link_fallback = false;
     #[cfg(target_os = "linux")]
-    if !force_link_fallback {
-        match rename_noreplace(parent, source)? {
-            RenameNoReplace::Published => return Ok(()),
-            RenameNoReplace::CapabilityUnavailable => {}
-        }
+    match rename_noreplace(
+        parent,
+        source,
+        #[cfg(test)]
+        hooks.and_then(|h| h.rename_errno),
+    )? {
+        RenameNoReplace::Published => return Ok(()),
+        RenameNoReplace::CapabilityUnavailable => {}
     }
     if unsafe { libc::linkat(parent, source.as_ptr(), parent, CONFIG.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1115,7 +1201,15 @@ enum RenameNoReplace {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_noreplace(parent: RawFd, source: &CStr) -> io::Result<RenameNoReplace> {
+fn rename_noreplace(
+    parent: RawFd,
+    source: &CStr,
+    #[cfg(test)] errno: Option<i32>,
+) -> io::Result<RenameNoReplace> {
+    #[cfg(test)]
+    if let Some(code) = errno {
+        return classify_rename_failure(io::Error::from_raw_os_error(code));
+    }
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -1157,7 +1251,7 @@ fn reconcile_publication_error(
         dir.as_raw_fd(),
         CONFIG,
         #[cfg(test)]
-        hooks.is_some_and(|hooks| hooks.recovery_destination_lookup_failure),
+        hooks.and_then(|hooks| hooks.recovery_destination_lookup_failure),
     );
     let Ok(destination) = destination else {
         return Reconciled::Indeterminate;
@@ -1171,7 +1265,7 @@ fn reconcile_publication_error(
         dir.as_raw_fd(),
         temp_name,
         #[cfg(test)]
-        hooks.is_some_and(|hooks| hooks.recovery_source_lookup_failure),
+        hooks.and_then(|hooks| hooks.recovery_source_lookup_failure),
     );
     let Ok(source) = source else {
         return Reconciled::Indeterminate;
@@ -1183,11 +1277,11 @@ fn reconcile_publication_error(
 fn entry_identity_maybe_injected(
     parent: RawFd,
     name: &CStr,
-    #[cfg(test)] inject_failure: bool,
+    #[cfg(test)] errno: Option<i32>,
 ) -> io::Result<Option<UnixFileIdentity>> {
     #[cfg(test)]
-    if inject_failure {
-        return Err(io::Error::from_raw_os_error(libc::EIO));
+    if let Some(code) = errno {
+        return Err(io::Error::from_raw_os_error(code));
     }
     entry_identity(parent, name)
 }
@@ -1263,7 +1357,9 @@ fn cleanup_staging_name(
         parent,
         name,
         #[cfg(test)]
-        hooks.is_some_and(|hooks| hooks.cleanup_lookup_failure),
+        hooks
+            .is_some_and(|hooks| hooks.cleanup_lookup_failure)
+            .then_some(libc::EIO),
     );
     match current {
         Ok(None) => StageCleanup::Clean,
@@ -1560,7 +1656,11 @@ mod tests {
             match case {
                 0 => assert_eq!(std::fs::read(&config).unwrap(), b"Host xxx\n    User old\n"),
                 1 => assert!(!config.exists()),
-                2..=4 => assert_eq!(std::fs::read(&config).unwrap(), original),
+                2..=3 => assert_eq!(std::fs::read(&config).unwrap(), original),
+                4 => {
+                    assert_eq!(std::fs::read_link(&config).unwrap(), Path::new("target"));
+                    assert_eq!(std::fs::read(&config).unwrap(), original);
+                }
                 5 => assert!(std::fs::metadata(&config).unwrap().is_dir()),
                 6 => assert!(std::fs::metadata(&config).unwrap().file_type().is_fifo()),
                 _ => unreachable!(),
@@ -1599,6 +1699,9 @@ mod tests {
             std::fs::create_dir(ssh.join("parts")).unwrap();
             std::fs::write(ssh.join("parts/a.conf"), b"Host other\n").unwrap();
             let prepared = update(home.path());
+            let main = ssh.join("config");
+            let original = std::fs::read(&main).unwrap();
+            let ino = std::fs::metadata(&main).unwrap().ino();
             let path = if create_new {
                 ssh.join("parts/b.conf")
             } else {
@@ -1611,6 +1714,8 @@ mod tests {
                 ..TestHooks::default()
             };
             assert!(save_with_hooks(prepared, || Ok(()), Some(&hooks)).is_err());
+            assert_eq!(std::fs::read(&main).unwrap(), original);
+            assert_eq!(std::fs::metadata(&main).unwrap().ino(), ino);
             assert!(temps(home.path()).is_empty());
         }
     }
@@ -1690,48 +1795,58 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn posix_access_acl_is_refused_without_modification() {
-        let home = TempDir::new().unwrap();
-        write_config(home.path(), b"Host dev\n    User old\n", 0o600);
-        let prepared = update(home.path());
-        let path = CString::new(home.path().join(".ssh/config").as_os_str().as_bytes()).unwrap();
-        let mut acl = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in [
-            (0x01u16, 6u16, u32::MAX),
-            (0x02, 4, unsafe { libc::geteuid() }),
-            (0x04, 0, u32::MAX),
-            (0x10, 4, u32::MAX),
-            (0x20, 0, u32::MAX),
-        ] {
-            acl.extend_from_slice(&tag.to_le_bytes());
-            acl.extend_from_slice(&perm.to_le_bytes());
-            acl.extend_from_slice(&id.to_le_bytes());
+        for late in [false, true] {
+            let home = TempDir::new().unwrap();
+            write_config(home.path(), b"Host dev\n    User old\n", 0o600);
+            let prepared = update(home.path());
+            let path =
+                CString::new(home.path().join(".ssh/config").as_os_str().as_bytes()).unwrap();
+            let install = move || {
+                let mut acl = 2u32.to_le_bytes().to_vec();
+                for (tag, perm, id) in [
+                    (0x01u16, 6u16, u32::MAX),
+                    (0x02, 4, unsafe { libc::geteuid() }),
+                    (0x04, 0, u32::MAX),
+                    (0x10, 4, u32::MAX),
+                    (0x20, 0, u32::MAX),
+                ] {
+                    acl.extend_from_slice(&tag.to_le_bytes());
+                    acl.extend_from_slice(&perm.to_le_bytes());
+                    acl.extend_from_slice(&id.to_le_bytes());
+                }
+                let result = unsafe {
+                    libc::setxattr(
+                        path.as_ptr(),
+                        c"system.posix_acl_access".as_ptr(),
+                        acl.as_ptr().cast(),
+                        acl.len(),
+                        0,
+                    )
+                };
+                assert_eq!(
+                    result,
+                    0,
+                    "ACL test filesystem must support POSIX ACLs: {}",
+                    io::Error::last_os_error()
+                );
+            };
+            let mut hooks = TestHooks::default();
+            if late {
+                hooks.before_compare = Some(Box::new(install));
+            } else {
+                install();
+            }
+            assert!(matches!(
+                save_with_hooks(prepared, || Ok(()), Some(&hooks)),
+                Err(ConfigError::ReadOnly(WriteBlock::PosixAcl))
+            ));
+            assert_eq!(
+                std::fs::read(home.path().join(".ssh/config")).unwrap(),
+                b"Host dev\n    User old\n"
+            );
+            assert!(temps(home.path()).is_empty());
         }
-        let result = unsafe {
-            libc::setxattr(
-                path.as_ptr(),
-                c"system.posix_acl_access".as_ptr(),
-                acl.as_ptr().cast(),
-                acl.len(),
-                0,
-            )
-        };
-        assert_eq!(
-            result,
-            0,
-            "ACL test filesystem must support POSIX ACLs: {}",
-            io::Error::last_os_error()
-        );
-        assert!(matches!(
-            save_with_hooks(prepared, || Ok(()), None),
-            Err(ConfigError::ReadOnly(WriteBlock::PosixAcl))
-        ));
-        assert_eq!(
-            std::fs::read(home.path().join(".ssh/config")).unwrap(),
-            b"Host dev\n    User old\n"
-        );
-        assert!(temps(home.path()).is_empty());
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn inherited_default_acl_is_removed_from_the_replacement() {
@@ -1922,6 +2037,50 @@ mod tests {
     }
 
     #[test]
+    fn initial_policy_rejects_wrong_owners_and_non_regular_objects_without_privileges() {
+        let current = unsafe { libc::geteuid() };
+        let other = current.wrapping_add(1);
+        assert!(matches!(
+            validate_main_metadata(true, 1, other, 0o600),
+            Err(ConfigError::ReadOnly(WriteBlock::WrongOwner))
+        ));
+        assert!(matches!(
+            validate_main_metadata(false, 1, current, 0o600),
+            Err(ConfigError::ReadOnly(WriteBlock::NonRegular))
+        ));
+        let home = TempDir::new().unwrap();
+        let mut identity = file_identity(&File::open(home.path()).unwrap()).unwrap();
+        identity.uid = other;
+        assert_eq!(
+            validate_directory(true, identity),
+            Err(WriteBlock::UnsafeSshDirectory)
+        );
+    }
+
+    #[test]
+    fn safe_directory_metadata_changes_are_still_conflicts() {
+        let home = TempDir::new().unwrap();
+        let original = b"Host dev\n    User old\n";
+        write_config(home.path(), original, 0o600);
+        let dir = home.path().join(".ssh");
+        let path = dir.join("config");
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let hooks = TestHooks {
+            before_compare: Some(Box::new(move || {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)),
+            Err(ConfigError::SnapshotMismatch)
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(temps(home.path()).is_empty());
+    }
+
+    #[test]
     fn ssh_directory_policy_is_checked_initially_and_again_at_commit() {
         for mode in [0o770, 0o777] {
             let home = TempDir::new().unwrap();
@@ -1984,6 +2143,7 @@ mod tests {
                 } else {
                     add(home.path())
                 };
+                let expected = prepared.bytes.clone();
                 let result = save_with_hooks(prepared, || Ok(()), Some(&hooks));
                 match failure {
                     PublicationFailure::Unchanged => {
@@ -2001,11 +2161,7 @@ mod tests {
                     PublicationFailure::Committed => {
                         assert!(matches!(result, Ok(SaveOutcome::CommittedWithWarning(_))));
                         let bytes = std::fs::read(home.path().join(".ssh/config")).unwrap();
-                        if existed {
-                            assert!(bytes.windows(8).any(|bytes| bytes == b"new-user"));
-                        } else {
-                            assert!(bytes.windows(15).any(|bytes| bytes == b"example.invalid"));
-                        }
+                        assert_eq!(bytes, expected);
                     }
                     PublicationFailure::Indeterminate => {
                         assert!(matches!(result, Err(ConfigError::Indeterminate { .. })));
@@ -2021,45 +2177,46 @@ mod tests {
 
     #[test]
     fn recovery_lookup_failures_never_escape_as_prepublication_errors() {
-        let home = TempDir::new().unwrap();
-        write_config(home.path(), b"Host dev\n    User old\n", 0o600);
-        let hooks = TestHooks {
-            publication_failure: Some(PublicationFailure::Unchanged),
-            recovery_destination_lookup_failure: true,
-            ..TestHooks::default()
-        };
-        assert!(matches!(
-            save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)),
-            Err(ConfigError::Indeterminate { .. })
-        ));
-
-        let home = TempDir::new().unwrap();
-        write_config(home.path(), b"Host dev\n    User old\n", 0o600);
-        let hooks = TestHooks {
-            publication_failure: Some(PublicationFailure::Unchanged),
-            recovery_source_lookup_failure: true,
-            ..TestHooks::default()
-        };
-        assert!(matches!(
-            save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)),
-            Err(ConfigError::Indeterminate { .. })
-        ));
-
-        let home = TempDir::new().unwrap();
-        write_config(home.path(), b"Host dev\n    User old\n", 0o600);
-        let hooks = TestHooks {
-            publication_failure: Some(PublicationFailure::Committed),
-            cleanup_lookup_failure: true,
-            ..TestHooks::default()
-        };
-        assert!(matches!(
-            save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)),
-            Ok(SaveOutcome::CommittedWithWarning(_))
-        ));
-        assert!(std::fs::read(home.path().join(".ssh/config"))
-            .unwrap()
-            .windows(8)
-            .any(|bytes| bytes == b"new-user"));
+        for existed in [false, true] {
+            for code in [libc::EIO, libc::ESTALE, libc::EACCES] {
+                for (destination, committed) in [(true, false), (false, false), (false, true)] {
+                    let home = TempDir::new().unwrap();
+                    let original = b"Host dev\n    User old\n";
+                    let prepared = if existed {
+                        write_config(home.path(), original, 0o600);
+                        update(home.path())
+                    } else {
+                        add(home.path())
+                    };
+                    let expected = prepared.bytes.clone();
+                    let path = home.path().join(".ssh/config");
+                    let hooks = TestHooks {
+                        publication_failure: Some(if committed {
+                            PublicationFailure::Committed
+                        } else {
+                            PublicationFailure::Unchanged
+                        }),
+                        recovery_destination_lookup_failure: destination.then_some(code),
+                        recovery_source_lookup_failure: (!destination).then_some(code),
+                        cleanup_lookup_failure: committed && existed,
+                        ..Default::default()
+                    };
+                    let result = save_with_hooks(prepared, || Ok(()), Some(&hooks));
+                    if committed {
+                        assert!(matches!(result, Ok(SaveOutcome::CommittedWithWarning(_))));
+                        assert_eq!(std::fs::read(&path).unwrap(), expected);
+                    } else {
+                        assert!(matches!(result, Err(ConfigError::Indeterminate { .. })));
+                        if existed {
+                            assert_eq!(std::fs::read(&path).unwrap(), original);
+                        } else {
+                            assert!(!path.try_exists().unwrap());
+                        }
+                    }
+                    assert!(temps(home.path()).is_empty());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2149,15 +2306,27 @@ mod tests {
             assert!(temps(home.path()).is_empty());
         }
 
-        if unsafe { libc::geteuid() } != 0 {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for late in [false, true] {
             let home = TempDir::new().unwrap();
             let original = b"Include parts/optional.conf\nHost dev\n    User old\n";
             write_config(home.path(), original, 0o600);
             let parts = home.path().join(".ssh/parts");
             std::fs::create_dir(&parts).unwrap();
             let prepared = update(home.path());
-            std::fs::set_permissions(&parts, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let result = save_with_hooks(prepared, || Ok(()), None);
+            let path = parts.clone();
+            let block = move || {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap()
+            };
+            let mut hooks = TestHooks::default();
+            if late {
+                hooks.before_compare = Some(Box::new(block));
+            } else {
+                block();
+            }
+            let result = save_with_hooks(prepared, || Ok(()), Some(&hooks));
             std::fs::set_permissions(&parts, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(matches!(result, Err(ConfigError::SnapshotMismatch)));
             assert_eq!(
@@ -2198,7 +2367,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let hooks = TestHooks {
-            force_link_fallback: true,
+            rename_errno: Some(libc::ENOSYS),
             operation_log: Some(Arc::clone(&log)),
             ..TestHooks::default()
         };
@@ -2224,15 +2393,24 @@ mod tests {
     fn fallback_unlink_failure_is_committed_with_warning() {
         let home = TempDir::new().unwrap();
         let hooks = TestHooks {
-            force_link_fallback: true,
+            rename_errno: Some(libc::ENOSYS),
             cleanup_unlink_failure: true,
             ..TestHooks::default()
         };
-        assert!(matches!(
-            save_with_hooks(add(home.path()), || Ok(()), Some(&hooks)),
-            Ok(SaveOutcome::CommittedWithWarning(_))
-        ));
-        assert!(home.path().join(".ssh/config").exists());
+        let prepared = add(home.path());
+        let expected = prepared.bytes.clone();
+        let Ok(SaveOutcome::CommittedWithWarning(warning)) =
+            save_with_hooks(prepared, || Ok(()), Some(&hooks))
+        else {
+            panic!("missing cleanup warning")
+        };
+        assert!(warning
+            .to_string()
+            .contains("injected staging unlink failure"));
+        assert_eq!(
+            std::fs::read(home.path().join(".ssh/config")).unwrap(),
+            expected
+        );
         assert_eq!(temps(home.path()).len(), 1);
     }
 
@@ -2312,6 +2490,60 @@ mod tests {
             Err(ConfigError::StagingCleanup { .. })
         ));
         assert_eq!(temps(home.path()).len(), 1);
+    }
+
+    #[test]
+    fn created_directory_setup_failures_and_late_abort_clean_only_pinned_directory() {
+        for setup in [
+            Some(DirectorySetup::DenyChmod),
+            Some(DirectorySetup::DenyProc),
+            Some(DirectorySetup::FailMetadata),
+            Some(DirectorySetup::FailReopen),
+            None,
+        ] {
+            let home = TempDir::new().unwrap();
+            let hooks = TestHooks {
+                directory_setup: setup,
+                short_write: setup.is_none(),
+                ..Default::default()
+            };
+            let result = save_with_hooks(add(home.path()), || Ok(()), Some(&hooks));
+            if setup.is_none() || setup == Some(DirectorySetup::FailReopen) {
+                assert!(
+                    matches!(result, Err(ConfigError::Save { .. })),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ConfigError::CannotPreserveMetadata)),
+                    "{result:?}"
+                );
+            }
+            // Without the original handle the finalizer must leave the entry
+            // alone and report CreatedDirectoryChanged, even if it still exists.
+            assert!(!home.path().join(".ssh").try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn forced_proc_chmod_and_fd_relative_reopen_preserve_the_original_inode() {
+        let home = TempDir::new().unwrap();
+        let root = File::open(home.path()).unwrap();
+        let path = home.path().join(".ssh");
+        std::fs::create_dir(&path).unwrap();
+        let pin = openat_path(root.as_raw_fd(), SSH).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        establish_directory_mode(&pin, 0o700, Some(DirectorySetup::ForceProc)).unwrap();
+        let original = file_identity(&pin).unwrap();
+        assert_eq!(original.mode, 0o700);
+        std::fs::rename(&path, home.path().join("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let reopened = reopen_directory_handle(&pin).unwrap();
+        assert_eq!(file_identity(&reopened).unwrap(), original);
+        assert_ne!(
+            file_identity(&File::open(path).unwrap()).unwrap().ino,
+            original.ino
+        );
     }
 
     #[test]
@@ -2509,6 +2741,33 @@ mod tests {
 
     #[test]
     fn no_clobber_fallback_only_for_missing_kernel_capabilities() {
+        for (code, fallback) in [
+            (libc::ENOSYS, true),
+            (libc::EINVAL, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EEXIST, false),
+            (libc::EACCES, false),
+            (libc::EIO, false),
+            (libc::ESTALE, false),
+        ] {
+            let home = TempDir::new().unwrap();
+            let prepared = add(home.path());
+            let expected = prepared.bytes.clone();
+            let path = home.path().join(".ssh/config");
+            let hooks = TestHooks {
+                rename_errno: Some(code),
+                ..Default::default()
+            };
+            let result = save_with_hooks(prepared, || Ok(()), Some(&hooks));
+            if fallback {
+                assert_eq!(result.unwrap(), SaveOutcome::Committed);
+                assert_eq!(std::fs::read(path).unwrap(), expected);
+            } else {
+                assert!(matches!(result, Err(ConfigError::Indeterminate { .. })));
+                assert!(!path.try_exists().unwrap());
+            }
+            assert!(temps(home.path()).is_empty());
+        }
         for code in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
             assert!(matches!(
                 classify_rename_failure(io::Error::from_raw_os_error(code)),
@@ -2528,7 +2787,7 @@ mod tests {
         let path = home.path().join(".ssh/config");
         let competitor = path.clone();
         let hooks = TestHooks {
-            force_link_fallback: true,
+            rename_errno: Some(libc::ENOSYS),
             before_publish: Some(Box::new(move || {
                 std::fs::write(&competitor, b"competitor").unwrap()
             })),
@@ -2565,6 +2824,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_metadata_change_preserves_the_original() {
+        let home = TempDir::new().unwrap();
+        let original = b"Host dev\n    User old\n";
+        write_config(home.path(), original, 0o600);
+        let path = home.path().join(".ssh/config");
+        let old = std::fs::metadata(&path).unwrap().ino();
+        let hooks = TestHooks {
+            metadata_failure: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            save_with_hooks(update(home.path()), || Ok(()), Some(&hooks)),
+            Err(ConfigError::CannotPreserveMetadata)
+        ));
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), old);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert!(temps(home.path()).is_empty());
+    }
+
+    #[test]
     fn privacy_and_durability_failures_preserve_cleanup_details() {
         let report = CleanupReport::leftover(io::Error::other("private marker"));
         assert!(!format!("{report:?}").contains("private marker"));
@@ -2586,7 +2865,7 @@ mod tests {
             let prepared = add(home.path());
             let expected = prepared.bytes.clone();
             let hooks = TestHooks {
-                force_link_fallback: true,
+                rename_errno: Some(libc::ENOSYS),
                 cleanup_unlink_failure: true,
                 home_fsync_failure: home_failure,
                 directory_fsync_failure: !home_failure,
@@ -2607,8 +2886,12 @@ mod tests {
     }
 
     #[test]
-    fn metadata_seam_detects_owner_and_group_changes() {
-        for change in [MetadataChange::Owner, MetadataChange::Group] {
+    fn metadata_seam_detects_owner_group_and_device_changes() {
+        for change in [
+            MetadataChange::Owner,
+            MetadataChange::Group,
+            MetadataChange::Device,
+        ] {
             let home = TempDir::new().unwrap();
             let original = b"Host dev\n    User old\n";
             write_config(home.path(), original, 0o600);

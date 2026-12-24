@@ -1038,6 +1038,36 @@ fn ssh_snapshot_home_and_path_are_checked_independently() {
 }
 
 #[test]
+fn ssh_presentation_preserves_braces_and_both_cleanup_warnings() {
+    use crate::i18n::{trf, with_lang, Lang};
+    for lang in Lang::ALL {
+        with_lang(lang, || {
+            for (template, first, second) in [
+                ("Cannot delete {alias}; used by profiles: {profiles}.", "alias", "profiles"),
+                ("Alias {alias} already occurs at {source}.", "alias", "source"),
+                ("Cannot save SSH configuration at {path}: {error}", "path", "error"),
+            ] {
+                let left = format!("a{{{second}}}");
+                let right = format!("b{{{first}}}");
+                let rendered = trf(template, &[(first, &left), (second, &right)]);
+                assert!(rendered.contains(&left));
+                assert!(rendered.contains(&right));
+            }
+            let report = CleanupReport {
+                detail: Some(std::io::Error::other("issue-{path}")),
+                retained_directory: Some("dir-{error}".into()),
+            };
+            let details = report.localized_details();
+            assert_eq!(details.lines().count(), 2);
+            assert!(details.contains("issue-{path}"));
+            assert!(details.contains("dir-{error}"));
+            assert_eq!(details.contains("暂存"), lang == Lang::ZhCn);
+            assert!(CleanupReport::default().localized_details().is_empty());
+        });
+    }
+}
+
+#[test]
 fn ssh_chrome_covers_all_dynamic_labels_reasons_and_errors() {
     let keys = chrome();
     for field in [Field::Alias, Field::HostName, Field::User, Field::Port, Field::IdentityFile, Field::ProxyJump, Field::OptionValue] {

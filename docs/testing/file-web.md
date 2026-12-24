@@ -35,3 +35,22 @@ The PDF case uses Chromium's normal network stack. Intercepting its requests
 through the debugging protocol can suppress the built-in viewer. A missing
 browser or viewer fails the test. This suite does not certify Edge, Windows,
 macOS, LibreOffice or actual remote writes.
+
+## Installed office tools
+
+On Linux with Writer, Python UNO and `pdftotext` already installed, run
+`timeout 45s /usr/bin/python3 crates/robotou/tests/file_web_office.py`.
+The probe creates a disposable profile and a temporary ODT. It checks that
+editing leaves the original bytes unchanged until Save, reopens the saved
+document, exports it to PDF and checks the exported text. This exercises
+the installed tools only. Robotou does not invoke Writer in this test.
+
+## Platform evidence from 2026-12-24
+
+| Environment | Observed locally |
+| --- | --- |
+| Linux x86_64, Chromium 159.0.8154.6 | Native PDF displayed both pages in English and Simplified Chinese. Scrolling and HTTP 206 range reads passed. |
+| Linux x86_64, LibreOffice 26.8.3.1 | Save detection, reopening and PDF text verification passed. |
+| Google Chrome and Microsoft Edge | Unverified. Neither branded browser was available. |
+| Windows | Unverified. Drive roots, case folding, alternate data streams, junctions, file sharing and WebView2 need a Windows host. |
+| macOS | Unverified. No macOS desktop was available. |

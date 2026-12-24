@@ -3685,6 +3685,7 @@
 "Cannot save SSH configuration at {path}: {error}" = "无法保存 {path} 的 SSH 配置：{error}"
 "Saved, but durability could not be confirmed: {error}" = "已保存，但无法确认数据已持久写入：{error}"
 "Cannot determine whether the save completed; reload {path} before retrying." = "无法确定保存是否完成；重试前请重新加载 {path}。"
+"An SSH staging file may remain. Cleanup failed with {error}." = "SSH 暂存文件可能仍在。清理失败，原因为 {error}。"
 "Cannot finish cleaning the SSH staging file at {path}: {error}" = "无法清理 {path} 处的 SSH 暂存文件：{error}"
 "The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}." = "此次保存创建的 .ssh 目录已被替换或不为空；已将其留在 {path}。"
 "Cannot check host profiles; review config.toml before deleting an alias." = "无法检查主机配置；删除别名前请检查 config.toml。"

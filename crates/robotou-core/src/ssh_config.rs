@@ -237,6 +237,24 @@ impl CleanupReport {
         self.retained_directory.as_deref()
     }
 
+    /// Supplement a localized save outcome without interpreting paths or errors as templates.
+    pub fn localized_details(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(error) = self.detail() {
+            lines.push(crate::t!(
+                "An SSH staging file may remain. Cleanup failed with {error}.",
+                error = error
+            ));
+        }
+        if let Some(path) = self.retained_directory() {
+            lines.push(crate::t!(
+                "The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}.",
+                path = path.display()
+            ));
+        }
+        lines.join("\n")
+    }
+
     fn error_kind(&self) -> Option<std::io::ErrorKind> {
         self.detail.as_ref().map(std::io::Error::kind)
     }
@@ -394,6 +412,7 @@ pub fn chrome() -> &'static [&'static str] {
         "Saved, but durability could not be confirmed: {error}",
         "Cannot determine whether the save completed; reload {path} before retrying.",
         "Cannot finish cleaning the SSH staging file at {path}: {error}",
+        "An SSH staging file may remain. Cleanup failed with {error}.",
         "The .ssh directory created for this save was replaced or is not empty; it was left in place at {path}.",
         "Cannot delete {alias}; used by profiles: {profiles}.",
         "Cannot check host profiles; review config.toml before deleting an alias.",
