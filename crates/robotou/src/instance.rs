@@ -150,6 +150,7 @@ impl Instance {
         Ok(None)
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     pub fn cancel_pending(&mut self) {
         // Dropping the receiver also releases a worker waiting for its reply.
         self.pending = None;
