@@ -353,8 +353,15 @@ impl App {
             Ok(job) => job.to_string(),
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
-        let Some(CommandPlace { link, .. }) = self.command_place() else {
-            return self.answer_agent(chat_id, call_id, false, self.no_server().into());
+        let place = if chat_id >= crate::plugin_requests::PLUGIN_CHAT {
+            self.command_place()
+                .ok_or_else(|| self.no_server().to_owned())
+        } else {
+            self.agent_command_place()
+        };
+        let link = match place {
+            Ok(place) => place.link,
+            Err(message) => return self.answer_agent(chat_id, call_id, false, message),
         };
         self.spawn_job(chat_id, call_id, move || {
             let read = link.with(|c| {
@@ -419,8 +426,15 @@ impl App {
             Err(e) => return self.answer_agent(chat_id, call_id, false, e),
         };
         let timeout = command_timeout(input);
-        let Some(place) = self.command_place() else {
-            return self.answer_agent(chat_id, call_id, false, self.no_server().into());
+        let target = if who == "agent" {
+            self.agent_command_place()
+        } else {
+            self.command_place()
+                .ok_or_else(|| self.no_server().to_owned())
+        };
+        let place = match target {
+            Ok(place) => place,
+            Err(message) => return self.answer_agent(chat_id, call_id, false, message),
         };
         self.spawn_job(chat_id, call_id, move || {
             command_on_server(&place, &command, who, timeout, None)

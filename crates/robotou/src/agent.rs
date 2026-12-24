@@ -13,6 +13,82 @@ use robotou_core::{
 use crate::app::{App, DockKind, Focus};
 use crate::mentions::{self, Sources};
 
+/// The choice belongs to one workspace session. Never derive a local
+/// directory from an SSH root or from the editor's copy cache.
+#[derive(Default)]
+pub(crate) struct CommandTarget {
+    pub workspace: bool,
+    pub folder: Option<std::path::PathBuf>,
+    pub prompted: bool,
+    pub revision: u64,
+}
+
+impl App {
+    pub(crate) fn agent_needs_local_folder(&self) -> bool {
+        self.remote.workspace.is_some()
+            && !self.agent_commands.workspace
+            && self.agent_commands.folder.is_none()
+    }
+    pub(crate) fn pick_agent_folder(&mut self) {
+        let start = self
+            .agent_commands
+            .folder
+            .as_ref()
+            .map(|p| crate::workspaces::tilde(p))
+            .unwrap_or_else(|| "~".into());
+        self.agent_commands.prompted = true;
+        self.open_palette(&format!(
+            ">agent local {}/",
+            start.trim_end_matches(['/', '\\'])
+        ));
+    }
+
+    fn select_agent_target(&mut self, workspace: bool, args: &[String]) -> anyhow::Result<()> {
+        if self.remote.workspace.is_none() {
+            self.notify(t!("Commands already run in the local workspace."));
+            return Ok(());
+        }
+        let returning = self.agent_commands.workspace
+            && args.is_empty()
+            && self
+                .agent_commands
+                .folder
+                .as_ref()
+                .is_some_and(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(p));
+        if !workspace && !returning {
+            let text = args.join(" ");
+            if text.trim().is_empty() {
+                self.pick_agent_folder();
+                return Ok(());
+            }
+            let folder = self.local_root().join(crate::workspaces::expand(&text));
+            let Some(path) = folder
+                .canonicalize()
+                .ok()
+                .filter(|p| p.is_dir() && p.to_str().is_some())
+            else {
+                bail!(t!("{path} is not a folder", path = folder.display()));
+            };
+            if path.starts_with(self.files_root().canonicalize()?) {
+                bail!(t!("Choose a local folder outside the SSH cache."));
+            }
+            self.agent_commands.folder = Some(path);
+        }
+        self.agent_commands.workspace = workspace;
+        self.agent_commands.revision = self.agent_commands.revision.wrapping_add(1);
+        let mut ctx = Ctx::new();
+        if let Some(pane) = self.panes.get_mut(&self.docks.agent) {
+            pane.run_command(
+                "agent.command_mode",
+                &[if workspace { "workspace" } else { "local" }.into()],
+                &mut ctx,
+            );
+        }
+        self.process_pane_requests(self.docks.agent, ctx.take_requests());
+        Ok(())
+    }
+}
+
 /// The app's data for the mentions.
 struct AppSources<'a> {
     app: &'a App,
@@ -403,6 +479,14 @@ impl App {
     /// do `agent new` (the new chat is where you type next) and `agent.prefill` (the browser's
     /// "send page" key).
     pub(crate) fn run_agent_command(&mut self, id: &str, args: Vec<String>) -> anyhow::Result<()> {
+        match id {
+            "agent.local" | "agent.workspace" => {
+                return self.select_agent_target(id == "agent.workspace", &args)
+            }
+            "agent.command_mode" => bail!(t!("unknown command: {id}", id)),
+            "agent.remote_mode" => self.agent_commands = Default::default(),
+            _ => {}
+        }
         if id == "agent.ask" && args.is_empty() {
             bail!(t!("usage: ask <text>"));
         }

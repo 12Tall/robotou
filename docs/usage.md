@@ -158,6 +158,9 @@ The calendar shows ISO week numbers, today’s date and local time.
 In Settings, search for `world_clocks` and enter up to two comma-separated time zones,
 such as `Europe/London,America/New_York`. Leave it empty for local time only.
 Set `weather_city` to show the current temperature and a weather icon. Clear it to turn weather off.
+Both fields offer offline suggestions. Type a city, a common Chinese alias or a time zone.
+Ctrl+Space lists choices. Use the arrows and Tab to replace the current entry, or Esc to keep typing.
+You can also enter a weather city outside the list.
 Weather is off by default. The city goes to [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api).
 Robotou uses the first result’s coordinates for [Open-Meteo weather](https://open-meteo.com/en/docs) every 30 minutes.
 World clocks and weather update after you save.
@@ -2380,13 +2383,13 @@ While a remote workspace is open:
   (up to 512 MB) and opens it; after each write (with no transaction left open) the copy is
   sent back with the same conflict check as your saves. Connecting again uses the open copy;
 - new panes start in the local project;
-- the agent works on the host, and is told so (the host and its root instead of the cache, and
-  the host's shell): `read_file` copies the host's file into the cache (as opening it
+- Agent file tools use the SSH host and its root. Shell commands default to the local machine.
+  `read_file` copies the host's file into the cache (as opening it
   does); `write_file` and `edit_file` write that copy and save it to the host with the same
   conflict check as your saves, and the agent is told whether the host has it; `list_dir`,
   `search_text` (the same search as locally), `git_status` and `git_diff` run on the host,
-  through robotou's server there; `run_command` runs on the host in the root under your login
-  shell, as a **kept job**: if the connection
+  through robotou's server there. With **Commands in workspace**, `run_command` runs on the host
+  in the workspace root under your login shell as a **kept job**. If the connection
   breaks, the command keeps running and the agent is told its job id, which `job_output` reads
   later (whether it still runs, its exit code, the last lines); a timeout stops it and what it
   started. On the host, `robotou server jobs` lists the jobs and `robotou server logs <job>
@@ -2404,8 +2407,7 @@ files workspaces. robotou notices a host without `sh` and asks it again as Windo
 `remote server remove` work as above. The terminal is kept by robotou's server and runs PowerShell
 7 (`pwsh`) when it is installed there, `cmd` otherwise. The files go through the server, and the git panel, language servers (found on the
 host's PATH, `<name>.cmd` too), the debugger, and the agent's `search_text`, `git_status` and
-`git_diff` work too, and the agent's `run_command` runs its command in `cmd` there (the agent is
-told so). A host whose default shell is PowerShell is not supported yet.
+`git_diff` work too. With **Commands in workspace**, Agent uses `cmd` on that host. A host whose default shell is PowerShell is not supported yet.
 Upgrading a server that is running there moves the old `robotou.exe` aside (Windows renames a
 running program but does not replace it); the next install or `remote server remove` deletes
 it.
@@ -2739,6 +2741,23 @@ be pending cloud upload. Open **Sync center** to check the calendar status.
 
 **Project tools** can read project files automatically. Edits, shell commands and network tools require approval.
 Review the diff or exact command before approving. `agent log` shows the current chat's tool log.
+
+### Choose where Agent commands run
+
+In an SSH workspace, the model row shows **Shell: local** or **Shell: workspace**.
+The choice applies to Agent chats in this workspace session. A new SSH workspace starts in local mode.
+
+- **Commands on this machine…** (`agent local`) opens the local folder picker.
+  Use **Ctrl+Enter** to select a directory, or enter `agent local <folder>`. Esc cancels the picker.
+  The first command review opens the picker if the Agent pane is active and no folder has been selected.
+  Switching back from the workspace reuses your chosen folder. Select local again to change it.
+- **Commands in workspace** (`agent workspace`) uses the SSH workspace root.
+  If the selected server is unavailable, the command stays blocked.
+- After changing the machine or folder, review the updated command card before approving.
+  `job_output` uses the selected machine. Switch back to read a job started on the other machine.
+
+The file, search, Git and diagnostics tools keep using the workspace. Local commands do not sync your
+project. A local workspace uses its own folder directly. Terminal sessions and plugin jobs keep their own targets.
 
 ### Review commands
 

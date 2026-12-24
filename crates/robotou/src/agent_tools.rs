@@ -326,6 +326,14 @@ impl App {
             self.run_external_tool(chat_id, call_id, &name, input);
             return;
         }
+        // Agent jobs follow their command target even when SSH is disconnected.
+        if chat_id < crate::plugin_requests::PLUGIN_CHAT {
+            match name.as_str() {
+                "job_output" => return self.job_output(chat_id, call_id, &input),
+                "run_command" => return self.start_command(chat_id, call_id, &input, "agent"),
+                _ => {}
+            }
+        }
         // In a remote workspace the project's tools work on the host.
         if self.remote.workspace.is_some()
             && self.run_remote_agent_tool(chat_id, call_id.clone(), &name, &input)

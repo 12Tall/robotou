@@ -552,6 +552,7 @@ pub struct App {
     pub(crate) replace_open_epochs: HashMap<PathBuf, u64>,
     /// The open-file set at the last epoch update.
     pub(crate) replace_known_open: HashSet<PathBuf>,
+    pub(crate) agent_commands: crate::agent::CommandTarget,
     pub(crate) local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
     /// The user was told that the local server runs on a thread of robotou.
     told_on_a_thread: bool,
@@ -786,6 +787,7 @@ impl App {
             workspace_generation: 0,
             replace_open_epochs: HashMap::new(),
             replace_known_open: HashSet::new(),
+            agent_commands: Default::default(),
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
@@ -2326,6 +2328,16 @@ impl App {
                     {
                         self.start_remote_review(chat_id, call_id, name, input, None);
                         continue;
+                    }
+                    if name == "run_command"
+                        && self.agent_needs_local_folder()
+                        && !self.agent_commands.prompted
+                        && self.focused_id() == self.docks.agent
+                        && !self.desk.parked
+                        && self.modal.is_none()
+                        && matches!(self.mode, Mode::Normal)
+                    {
+                        self.pick_agent_folder();
                     }
                     let (lines, review) = self.agent_preview(&name, &input);
                     self.broadcast(&PaneEvent::AgentPreview {
@@ -5052,6 +5064,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("agent.new_chat", "New agent chat")
             .slash("agent new")
             .args("[provider]"),
+        CommandSpec::new("agent.local", "Agent: run commands locally")
+            .slash("agent local")
+            .args("[folder]"),
+        CommandSpec::new("agent.workspace", "Agent: run commands in the workspace")
+            .slash("agent workspace"),
         CommandSpec::new("agent.provider", "Agent: set provider")
             .slash("agent provider")
             .args("<name>"),

@@ -145,6 +145,7 @@ pub struct AgentPane {
     /// While a remote workspace is open: where it is (`host:root`) and whether the host runs
     /// Windows. The system prompt names it instead of this machine.
     host: Option<(String, bool)>,
+    workspace_commands: bool,
     /// Counts ticks while something streams; drives the spinner.
     frame: usize,
     strip_offset: usize,
@@ -234,6 +235,7 @@ impl AgentPane {
             factory,
             root,
             host: None,
+            workspace_commands: false,
             frame: 0,
             strip_offset: 0,
             strip_width: 0,
@@ -567,6 +569,10 @@ impl AgentPane {
     /// within a chat.
     fn system_prompt(&self) -> String {
         let (root, os) = match &self.host {
+            Some((place, _)) if !self.workspace_commands => (
+                format!("{place} (a remote workspace: files, diagnostics and Git stay on that host. run_command and job_output use the local machine in a user-selected folder. Do not assume local files mirror the remote project.)"),
+                std::env::consts::OS.to_string(),
+            ),
             Some((place, windows)) => (
                 format!(
                     "{place} (a remote workspace: the tools read, change and run on that host)"
@@ -1222,7 +1228,28 @@ impl AgentPane {
                 self.copy_selection(ctx);
                 Ok(())
             }
+            "agent.command_mode" => {
+                self.workspace_commands = rest == "workspace";
+                for chat in &mut self.chats {
+                    for call in &mut chat.run.calls {
+                        if call.name == "run_command"
+                            && call.decision.is_none()
+                            && call.result.is_none()
+                        {
+                            call.review = None;
+                            ctx.agent_preview(
+                                chat.id,
+                                call.id.clone(),
+                                call.name.clone(),
+                                call.input.clone(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
             "agent.remote_mode" => {
+                self.workspace_commands = false;
                 // A local chat's standing grants must never follow the user to a host.
                 for chat in &mut self.chats {
                     chat.approve_all.remove("edit_file");
@@ -1677,7 +1704,7 @@ impl Pane for AgentPane {
     }
 
     fn menu(&self) -> Vec<MenuItem> {
-        [
+        let mut items = vec![
             ("Alt+T", "new chat", "agent.new_chat"),
             ("Alt+W", "close chat", "subtab.close"),
             ("b", "stop reply", "agent.cancel"),
@@ -1692,15 +1719,20 @@ impl Pane for AgentPane {
                 "agent.history",
             ),
             ("", "Action history", "agent.log"),
-            ("", "Agent settings", "settings.agent"),
-        ]
-        .into_iter()
-        .map(|(key, label, command)| MenuItem {
-            key: key.to_string(),
-            label: label.to_string(),
-            command: command.into(),
-        })
-        .collect()
+        ];
+        if self.host.is_some() {
+            items.push(("", "Commands on this machine…", "agent.local"));
+            items.push(("", "Commands in workspace", "agent.workspace"));
+        }
+        items.push(("", "Agent settings", "settings.agent"));
+        items
+            .into_iter()
+            .map(|(key, label, command)| MenuItem {
+                key: key.to_string(),
+                label: label.to_string(),
+                command: command.into(),
+            })
+            .collect()
     }
 
     fn hints(&self) -> Vec<(String, String)> {

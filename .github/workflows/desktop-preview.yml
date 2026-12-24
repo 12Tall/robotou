@@ -91,6 +91,10 @@ jobs:
           cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: collab::recovery:: workspace_layout:: stopping_a_kept_process_ends_what_it_started
           cargo test --locked -p robotou-remote --lib -- route:: address::
           cargo test --locked -p robotou-files --lib
+      - name: Test Agent command targets and calendar suggestions
+        run: |
+          cargo test --locked -p robotou-agent --lib -- in_a_remote_workspace_the_prompt_names_the_host_and_its_shell
+          cargo test --locked -p robotou --bin robotou -- agent_target_selection_keeps_files_on_the_workspace agent_commands_default_to_an_explicit_local_folder command_review_rejects_a_different_ssh_link clock_completion_changes_only_the_current_slot weather_completion_is_optional_and_escape_preserves_input
       - name: Test desktop controls and editor handoff
         run: |
           cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag autostart:: desk::lifecycle:: live:: key_prefix:: collab_accepts

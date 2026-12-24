@@ -15,6 +15,29 @@ struct Proposal {
 }
 
 impl App {
+    pub(crate) fn agent_command_place(&self) -> Result<CommandPlace, String> {
+        if self.remote.workspace.is_none() || self.agent_commands.workspace {
+            return self.command_place().ok_or_else(|| {
+                t!("Command server unavailable. Reconnect and request a fresh review.")
+            });
+        }
+        let folder = self
+            .agent_commands
+            .folder
+            .as_ref()
+            .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
+            .ok_or_else(|| t!("Choose a local folder with agent local, or use agent workspace."))?;
+        Ok(CommandPlace {
+            link: self
+                .local_link
+                .clone()
+                .ok_or_else(|| t!("Local command server unavailable."))?,
+            root: robotou_remote::server_files::plain_drive_path(&folder.to_string_lossy())
+                .to_string(),
+            windows: cfg!(windows),
+            local: true,
+        })
+    }
     fn command_proposal(&self, input: &Value) -> Result<Proposal, String> {
         let command = str_arg(input, "command")?;
         if command.trim().is_empty() || command.contains('\0') {
@@ -22,11 +45,12 @@ impl App {
         }
         let unavailable =
             || t!("Command server unavailable. Reconnect and request a fresh review.");
-        let place = self.command_place().ok_or_else(unavailable)?;
+        let place = self.agent_command_place()?;
         let host = self
             .remote
             .workspace
             .as_ref()
+            .filter(|_| !place.local)
             .map(|ws| ws.destination.as_str());
         let generation = if place.local {
             place.link.generation()
@@ -37,6 +61,7 @@ impl App {
         // Only the digest is kept on the pending call. It is never serialized.
         let bytes = serde_json::to_vec(&(
             self.workspace_generation,
+            self.agent_commands.revision,
             host,
             &place.root,
             place.windows,

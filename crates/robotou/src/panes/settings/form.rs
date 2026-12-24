@@ -4,6 +4,8 @@
 //! of the file stay as they were; the pane checks and saves it.
 
 mod languages;
+mod locations;
+use locations::Location;
 mod navigation;
 
 use anyhow::{bail, Context, Result};
@@ -659,6 +661,14 @@ impl Form {
         let offers = self.selected_offers_suggestions();
         if offers && key.code == KeyCode::Char(' ') && key.modifiers.contains(KeyModifiers::CONTROL)
         {
+            if self.location().is_some() {
+                if self.editing.is_none() {
+                    self.activate(1);
+                } else {
+                    self.suggest_location(true);
+                }
+                return Outcome::None;
+            }
             if self
                 .selected_field()
                 .is_some_and(|f| matches!(f.control, Control::Usb(_)))
@@ -797,6 +807,11 @@ impl Form {
                 return self.choose_value(field, candidate.value);
             }
         }
+        if let (Some(kind), Some(input)) = (self.location(), self.editing.as_mut()) {
+            input.replace(kind.range(input), &candidate.value);
+            self.suggestions.close();
+            return Outcome::None;
+        }
         self.editing = Some(Input::new(&candidate.value));
         if candidate.folder {
             self.refresh_suggestions(true);
@@ -818,6 +833,17 @@ impl Form {
         )
     }
 
+    fn location(&self) -> Option<Location> {
+        Location::field(&self.selected_field()?.path)
+    }
+    fn suggest_location(&mut self, explicit: bool) {
+        if let (Some(kind), Some(input)) = (self.location(), &self.editing) {
+            let typed: String = input.text[kind.range(input)].iter().collect();
+            self.suggestions
+                .ranked_values(&typed, kind.candidates(input, explicit), false);
+        }
+    }
+
     fn selected_offers_suggestions(&self) -> bool {
         if matches!(
             self.rows.get(self.selected),
@@ -829,6 +855,7 @@ impl Form {
             return false;
         };
         self.selected_takes_path()
+            || self.location().is_some()
             || matches!(
                 field.control,
                 Control::Choice(_) | Control::Number(..) | Control::Words | Control::Usb(_)
@@ -837,6 +864,10 @@ impl Form {
     }
 
     fn refresh_suggestions(&mut self, after_folder: bool) {
+        if self.location().is_some() {
+            self.suggest_location(false);
+            return;
+        }
         if self.selected_takes_path() {
             self.refresh_path(after_folder);
             return;
@@ -975,6 +1006,7 @@ impl Form {
                 | Control::Usb(_) => {
                     let now = field.value.clone().unwrap_or_default();
                     self.editing = Some(Input::new(&now));
+                    self.suggest_location(true);
                     Outcome::None
                 }
             },
@@ -2944,6 +2976,50 @@ mod tests {
         form.render(area, (0, 0), &mut buf, true);
         assert_eq!(form.scroll_position(shown).first, requested);
         assert!(form.targets.iter().any(|&(_, i)| i == form.selected));
+    }
+
+    #[test]
+    fn clock_completion_changes_only_the_current_slot() {
+        let mut form = Form::new("[desktop]\nworld_clocks='Asia/Tokyo, 北'\n");
+        assert!(form.select("desktop.world_clocks"));
+        form.handle_key(&KeyCode::Enter.into());
+        form.handle_key(&KeyCode::Char('京').into());
+        assert_eq!(form.suggestions.candidates()[0].value, "Asia/Shanghai");
+        form.handle_key(&KeyCode::Tab.into());
+        assert_eq!(
+            form.editing.as_ref().unwrap().string(),
+            "Asia/Tokyo, Asia/Shanghai"
+        );
+        form.handle_key(&KeyCode::Home.into());
+        form.handle_key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(!form
+            .suggestions
+            .candidates()
+            .iter()
+            .any(|c| c.value == "Asia/Shanghai"));
+        form.handle_key(&KeyCode::Down.into());
+        form.handle_key(&KeyCode::Tab.into());
+        assert!(form
+            .editing
+            .as_ref()
+            .unwrap()
+            .string()
+            .ends_with(", Asia/Shanghai"));
+    }
+
+    #[test]
+    fn weather_completion_is_optional_and_escape_preserves_input() {
+        let mut form = Form::new("");
+        assert!(form.select("desktop.weather_city"));
+        form.handle_key(&KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(form.suggestions.is_open());
+        for ch in "东京".chars() {
+            form.handle_key(&KeyCode::Char(ch).into());
+        }
+        assert_eq!(form.suggestions.candidates()[0].value, "Tokyo");
+        form.handle_key(&KeyCode::Esc.into());
+        assert!(!form.suggestions.is_open());
+        assert_eq!(form.editing.as_ref().unwrap().string(), "东京");
     }
 
     #[test]

@@ -901,7 +901,7 @@ impl App {
                 remote: on_host,
                 folders_only: path.folders_only,
             });
-            st.folder_choice = id == "workspace.open";
+            st.folder_choice = matches!(id, "workspace.open" | "agent.local");
             st.loading = true;
             if on_host {
                 st.path_suggestions.workspace_path(
@@ -1810,7 +1810,9 @@ fn path_argument(id: &str, rest: &str) -> Option<PathArgument> {
         "sql.connect" | "sql.create" => {
             Some(make(String::new(), rest, false, PathSource::Workspace))
         }
-        "workspace.open" => Some(make(String::new(), rest, true, PathSource::LocalRoot)),
+        "workspace.open" | "agent.local" => {
+            Some(make(String::new(), rest, true, PathSource::LocalRoot))
+        }
         "files.download_marked" => Some(make(String::new(), rest, true, PathSource::LocalCwd)),
         "files.upload" | "files.download" => {
             let (before, path) = match parsed.first().filter(|word| word.value == "--overwrite") {

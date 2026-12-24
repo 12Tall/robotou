@@ -353,6 +353,14 @@ fn draw_model_row(
     if usize::from(area.width) < spans_width(&spans) {
         spans = compact_row(chat);
     }
+    if pane.host.is_some() {
+        let label = if pane.workspace_commands {
+            t!("Shell: workspace")
+        } else {
+            t!("Shell: local")
+        };
+        spans.insert(0, Span::styled(format!("{label} · "), accent()));
+    }
     if let Some(note) = note.as_ref().filter(|_| !move_note) {
         spans.push(Span::styled(note.as_str(), red));
     }

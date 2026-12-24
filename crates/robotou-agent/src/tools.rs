@@ -201,7 +201,7 @@ fn builtin() -> Vec<ToolDef> {
         ),
         def(
             "run_command",
-            "Run a shell command in the project's folder, without a terminal or input, and return its output. The user must approve the exact command first. Use for builds and tests, not for long-running servers.",
+            "Run a shell command in the user-selected command folder, without a terminal or input, and return its output. The user must approve the exact command first. Use for builds and tests, not for long-running servers.",
             json!({
                 "command": {"type": "string", "description": "The command line to run."},
                 "timeout_secs": {"type": "integer", "description": "Give up after this many seconds (the output so far is returned)."}

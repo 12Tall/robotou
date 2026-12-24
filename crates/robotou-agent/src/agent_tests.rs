@@ -1676,7 +1676,14 @@ fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
     fake.push(reply());
     send(&mut pane, "where am I");
     wait_idle(&mut pane);
-    let system = fake.requests()[0].system.clone();
+    assert!(fake.requests()[0]
+        .system
+        .contains("run_command and job_output use the local machine"));
+    assert!(pane.run_command("agent.command_mode", &["workspace".into()], &mut ctx));
+    fake.push(reply());
+    send(&mut pane, "where now");
+    wait_idle(&mut pane);
+    let system = fake.requests()[1].system.clone();
     assert!(
         system.contains("Project root: dev:/C:/work/app (a remote workspace"),
         "{system}"
@@ -1691,7 +1698,7 @@ fn in_a_remote_workspace_the_prompt_names_the_host_and_its_shell() {
     fake.push(reply());
     send(&mut pane, "and now");
     wait_idle(&mut pane);
-    let system = fake.requests()[1].system.clone();
+    let system = fake.requests()[2].system.clone();
     assert!(!system.contains("remote workspace"), "{system}");
     assert!(
         system.contains(&format!("Operating system: {}.", std::env::consts::OS)),

@@ -7972,10 +7972,96 @@ mod ssh_review {
         assert!(!app.files_root().join("README.md").exists());
     }
 
+    #[test]
+    fn agent_target_selection_keeps_files_on_the_workspace() {
+        let (_host, mut app, _) = setup("agent-target");
+        let cache = app.files_root();
+        assert!(app.agent_needs_local_folder());
+        assert!(app
+            .execute("agent.local", vec![cache.display().to_string()])
+            .is_err());
+        assert!(app.agent_needs_local_folder());
+        let local = scratch("agent-local");
+        app.execute("agent.local", vec![local.display().to_string()])
+            .unwrap();
+        assert_eq!(
+            app.agent_commands.folder,
+            Some(local.canonicalize().unwrap())
+        );
+        assert_eq!(app.files_root(), cache);
+        app.execute("agent.workspace", vec![]).unwrap();
+        assert!(app.agent_commands.workspace);
+        assert!(app.agent_command_place().is_err());
+        app.execute("agent.local", vec![]).unwrap();
+        assert!(!app.agent_commands.workspace);
+        assert!(!app.agent_needs_local_folder());
+        assert_eq!(app.files_root(), cache);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_commands_default_to_an_explicit_local_folder_and_keep_files_remote() {
+        let (host, mut app, fake) = setup("local-command");
+        let (_server, link) = crate::agent_remote::server_for_tests();
+        app.local_link = Some(link);
+        let folder = scratch("agent-shell").join("folder with spaces");
+        std::fs::create_dir(&folder).unwrap();
+        let input = json!({"command":"pwd; printf done > result"});
+        assert!(app.agent_needs_local_folder());
+        assert!(app.agent_command_place().is_err());
+        ask(&mut app, &fake, vec![("run", "run_command", input.clone())]);
+        wait_for_text(&mut app, "agent local");
+        assert!(matches!(app.mode, crate::modes::Mode::Palette(_)));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.agent_needs_local_folder());
+        assert!(app
+            .execute("agent.local", vec![app.files_root().display().to_string()])
+            .is_err());
+        app.open_palette(&format!(">agent local {}/", folder.display()));
+        wait_until(
+            &mut app,
+            "local folders did not load",
+            |app| matches!(&app.mode,crate::modes::Mode::Palette(state) if state.folder_choice && !state.loading && state.picker.as_ref().is_some_and(|picker| !picker.remote && picker.folders_only)),
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        let card = wait_for_text(&mut app, "[Run once]");
+        assert!(
+            card.contains("Local") && card.contains("$SHELL -c"),
+            "{card}"
+        );
+        assert!(!folder.join("result").exists());
+        press(&mut app, KeyCode::Enter);
+        wait_until(&mut app, "approved command did not reply", |_| {
+            fake.requests().len() >= 2
+        });
+        let answers = result_text(&fake, 1);
+        assert!(
+            !answers[0].0 && answers[0].1.contains("folder with spaces"),
+            "{answers:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("result")).unwrap(),
+            "done"
+        );
+        assert!(!host.root.join("result").exists());
+        assert!(app.remote.workspace.is_some());
+        assert!(app.command_place().is_none());
+        let (_, prior) = app.command_review(&input);
+        app.execute("agent.workspace", vec![]).unwrap();
+        assert!(
+            app.agent_command_place().is_err(),
+            "disconnected SSH must not fall back"
+        );
+        app.execute("agent.local", vec![]).unwrap();
+        assert!(app.agent_command_place().is_ok());
+        assert_ne!(prior, app.command_review(&input).1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn command_review_rejects_a_different_ssh_link_even_at_the_same_generation() {
         let (host, mut app, fake) = setup("command-review");
+        app.execute("agent.workspace", vec![]).unwrap();
         let (_server, first) = crate::agent_remote::server_for_tests();
         let (_other, second) = crate::agent_remote::server_for_tests();
         first.client().unwrap();
@@ -8779,6 +8865,7 @@ fn mvp_gate_on_a_real_host() {
     let run_log = on_host(&host, &format!("cat '{root}/run.log'"));
 
     // The agent edits and tests on the host.
+    app.execute("agent.workspace", vec![]).unwrap();
     let (edit_ok, edit) = agent_call(
         &mut app,
         "edit_file",
