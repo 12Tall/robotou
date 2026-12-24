@@ -1062,6 +1062,11 @@ pub trait Pane: std::any::Any {
     fn set_live_refresh(&mut self, _enabled: bool) {}
     /// Enable generic desktop alerts only for the active live-update owner.
     fn set_desktop_notifications(&mut self, _enabled: bool) {}
+    /// The focused media tab requests full-screen presentation.
+    fn fullscreen_preview(&self) -> bool {
+        false
+    }
+
     /// A hidden preview can discard derived pixels while retaining its reading position.
     /// Called before ticking previews, including those in parked workspaces.
     fn set_preview_visible(&mut self, _visible: bool) {}

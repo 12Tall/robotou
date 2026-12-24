@@ -1,4 +1,5 @@
 //! Desktop media tabs. Decode off the UI thread and use the editor's existing raster surface.
+mod blocks;
 mod player;
 mod playlist;
 mod process;
@@ -36,12 +37,20 @@ impl crate::app::App {
         {
             return Ok(());
         }
-        let reader = if self.remote.workspace.is_some() {
-            Some(self.preview_window_reader(&path)?)
-        } else {
-            None
-        };
-        let mut pane = Media::new(path.clone(), reader, false);
+        let mut pane = Media::new(path.clone(), false);
+        if self.remote.workspace.is_some() {
+            let generation = self.file_web.issue_document().id.0;
+            let (permit, relative, platform) =
+                self.issue_file_web_preview_permit(generation, &path)?;
+            let scoped =
+                robotou_core::scoped_fs::ScopedPath::parse(Path::new(relative.as_str()), platform)
+                    .map_err(|_| t!("Cannot read this media file."))?;
+            pane.remote = Some(std::sync::Arc::new(source::Remote {
+                permit: std::sync::Arc::new(permit),
+                scoped,
+                platform,
+            }));
+        }
         pane.load(None);
         self.preview_editor_mut(self.focused_id())?
             .show_preview(path, Box::new(pane));
@@ -56,7 +65,7 @@ impl crate::app::App {
         self.focus_preview_editor(&path)?;
         let editor = self.preview_editor_mut(self.focused_id())?;
         if !editor.select_preview(&path) {
-            editor.show_preview(path.clone(), Box::new(Media::new(path, None, true)));
+            editor.show_preview(path.clone(), Box::new(Media::new(path, true)));
         }
         Ok(())
     }
@@ -69,10 +78,12 @@ enum Button {
     Choose(usize),
     Connect,
     Retry,
+    Fullscreen,
+    Continuous,
 }
 struct Media {
     path: PathBuf,
-    reader: Option<ReadFile>,
+    remote: Option<std::sync::Arc<source::Remote>>,
     stream: bool,
     input: String,
     load: Option<Receiver<Result<Loaded, String>>>,
@@ -88,6 +99,9 @@ struct Media {
     size: (u32, u32),
     buttons: Vec<(Rect, Button)>,
     seek: Option<Rect>,
+    fullscreen: bool,
+    continuous: bool,
+    start_playing: bool,
     dragging: bool,
 }
 
@@ -114,7 +128,7 @@ fn screen_size(body: Rect) -> (u32, u32) {
     let (cw, ch) = graphics::cell_size().unwrap_or((9, 18));
     let w = f64::from(body.width) * f64::from(cw);
     let h = f64::from(body.height) * f64::from(ch);
-    let scale = (1280. / w.max(1.)).min(720. / h.max(1.)).min(1.);
+    let scale = (1920. / w.max(1.)).min(1080. / h.max(1.)).min(1.);
     (
         (w * scale).round().max(1.) as u32,
         (h * scale).round().max(1.) as u32,
@@ -132,10 +146,10 @@ fn text(buf: &mut Buffer, area: Rect, s: &str, color: Color) {
     }
 }
 impl Media {
-    fn new(path: PathBuf, reader: Option<ReadFile>, stream: bool) -> Self {
+    fn new(path: PathBuf, stream: bool) -> Self {
         Self {
             path,
-            reader,
+            remote: None,
             stream,
             input: String::new(),
             load: None,
@@ -151,10 +165,15 @@ impl Media {
             size: (640, 360),
             buttons: vec![],
             seek: None,
+            fullscreen: false,
+            continuous: false,
+            start_playing: false,
             dragging: false,
         }
     }
     fn reset(&mut self) {
+        self.start_playing = false;
+        self.fullscreen = false;
         self.decoder = None;
         self.suspended = None;
         self.frame = None;
@@ -174,14 +193,16 @@ impl Media {
         }
         self.reset();
         let path = self.path.clone();
-        let reader = self.reader.clone();
+        let remote = self.remote.clone();
         let (tx, rx) = mpsc::channel();
         self.load = Some(rx);
         std::thread::spawn(move || {
-            let result = if let Some(name) = entry {
-                source::entry(&path, reader.is_some(), &name)
+            let result = if let Some(remote) = remote {
+                remote.load(&path, entry.as_deref())
+            } else if let Some(name) = entry {
+                source::entry(&path, &name)
             } else {
-                source::load(&path, reader)
+                source::load(&path, None, None)
             };
             let _ = tx.send(result);
         });
@@ -231,12 +252,33 @@ impl Media {
                     self.load(Some(entry.source.clone()));
                 }
             }
+            Button::Fullscreen => self.fullscreen = !self.fullscreen,
+            Button::Continuous => self.continuous = !self.continuous,
             Button::Control(action) => {
                 if let Some(d) = self.decoder.as_mut() {
                     d.queue(action);
                 }
             }
         }
+    }
+    fn advance(&mut self) -> bool {
+        if !self.visible || !self.continuous || self.stream {
+            return false;
+        }
+        let Some(next) = self.entries.get(self.selected + 1) else {
+            return false;
+        };
+        // Channel lists are never authority to connect to a new network origin.
+        if next.source.contains("://") {
+            return false;
+        }
+        let name = next.source.clone();
+        self.selected += 1;
+        let fullscreen = self.fullscreen;
+        self.load(Some(name));
+        self.fullscreen = fullscreen;
+        self.start_playing = true;
+        true
     }
     fn form(&self) -> bool {
         self.stream && self.decoder.is_none()
@@ -319,6 +361,41 @@ impl Media {
         if self.stream || !self.entries.is_empty() {
             self.button(buf, row, x, &t!("Back"), Button::Back);
         }
+        if area.height >= 5 {
+            let extra = Rect::new(area.x, area.bottom() - 3, area.width, 1);
+            let mut x = self.button(buf, extra, extra.x, "⛶", Button::Fullscreen);
+            x = self.button(buf, extra, x, "−", Button::Control(Action::Speed(-1)));
+            x = self.button(
+                buf,
+                extra,
+                x,
+                &format!("{}×", s.speed.max(0.25)),
+                Button::Control(Action::Speed(0)),
+            );
+            x = self.button(buf, extra, x, "+", Button::Control(Action::Speed(1)));
+            x = self.button(
+                buf,
+                extra,
+                x,
+                &format!("{} {}", t!("Audio track"), s.aid),
+                Button::Control(Action::Audio),
+            );
+            x = self.button(
+                buf,
+                extra,
+                x,
+                &format!("{} {}", t!("Subtitles"), s.sid),
+                Button::Control(Action::Subtitles),
+            );
+            if !self.entries.is_empty() {
+                let name = if self.continuous {
+                    t!("Continuous on")
+                } else {
+                    t!("Continuous off")
+                };
+                self.button(buf, extra, x, &name, Button::Continuous);
+            }
+        }
         let y = area.bottom() - 2;
         if s.seekable && s.duration > 0. {
             let bar = Rect::new(area.x, y, area.width, 1);
@@ -342,6 +419,13 @@ impl Media {
                 &t!("Live or non-seekable stream"),
                 Color::Yellow,
             );
+        }
+    }
+}
+impl Drop for Media {
+    fn drop(&mut self) {
+        if let Some(remote) = self.remote.as_ref() {
+            remote.permit.revoke();
         }
     }
 }
@@ -454,7 +538,12 @@ impl Pane for Media {
                 Color::Cyan,
             );
         } else if self.decoder.is_some() {
-            let body = Rect::new(area.x, area.y, area.width, area.height - 2);
+            let body = Rect::new(
+                area.x,
+                area.y,
+                area.width,
+                area.height - if area.height >= 5 { 3 } else { 2 },
+            );
             self.size = screen_size(body);
             if let Some(frame) = &self.frame {
                 graphics::image(body, frame.size.0, frame.size.1, frame.rgba.clone());
@@ -477,11 +566,16 @@ impl Pane for Media {
             rect.y -= area.y;
         }
     }
+    fn fullscreen_preview(&self) -> bool {
+        self.fullscreen && self.error.is_none()
+    }
     fn set_preview_visible(&mut self, visible: bool) {
         if visible {
             self.hidden = None;
         }
         if self.visible && !visible {
+            self.start_playing = false;
+            self.fullscreen = false;
             self.hidden = Some(std::time::Instant::now());
             self.dragging = false;
             if let Some(player) = &mut self.decoder {
@@ -530,6 +624,14 @@ impl Pane for Media {
         match d.tick(self.size, self.visible) {
             Ok(Some((s, frame))) => {
                 let changed = s != self.status || frame.is_some();
+                if self.start_playing && self.visible && (s.video || s.audio) {
+                    self.start_playing = false;
+                    d.queue(Action::Play);
+                }
+                let advance = s.ended && !self.status.ended && !self.status.paused;
+                if advance && self.advance() {
+                    return true;
+                }
                 self.status = s;
                 if frame.is_some() {
                     self.frame = frame;
@@ -548,7 +650,7 @@ impl Pane for Media {
         true
     }
     fn esc_hint(&self) -> String {
-        if self.decoder.is_some() && (self.stream || !self.entries.is_empty()) {
+        if self.fullscreen || self.decoder.is_some() && (self.stream || !self.entries.is_empty()) {
             t!("Back")
         } else {
             t!("Close")
@@ -584,11 +686,20 @@ impl Pane for Media {
             return Handled::No;
         }
         if key.kind == KeyEventKind::Repeat
-            && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' '))
+            && matches!(
+                key.code,
+                KeyCode::Esc
+                    | KeyCode::Enter
+                    | KeyCode::Char(
+                        ' ' | 'f' | 'F' | 'a' | 'A' | 's' | 'S' | 'c' | 'C' | 'm' | 'M'
+                    )
+            )
+            && (!self.form() || matches!(key.code, KeyCode::Esc | KeyCode::Enter))
         {
             return Handled::Yes;
         }
         let button = match key.code {
+            KeyCode::Esc if self.fullscreen => Button::Fullscreen,
             KeyCode::Esc => Button::Back,
             KeyCode::F(5) => Button::Retry,
             KeyCode::Enter if self.form() => Button::Connect,
@@ -615,6 +726,15 @@ impl Pane for Media {
                 return Handled::Yes;
             }
             KeyCode::Char(' ') | KeyCode::Enter => Button::Control(Action::Toggle),
+            KeyCode::Char('f' | 'F') if self.decoder.is_some() => Button::Fullscreen,
+            KeyCode::Char('a' | 'A') if self.decoder.is_some() => Button::Control(Action::Audio),
+            KeyCode::Char('s' | 'S') if self.decoder.is_some() => {
+                Button::Control(Action::Subtitles)
+            }
+            KeyCode::Char('c' | 'C') if !self.entries.is_empty() => Button::Continuous,
+            KeyCode::Char('+' | '=') => Button::Control(Action::Speed(1)),
+            KeyCode::Char('-') => Button::Control(Action::Speed(-1)),
+            KeyCode::Char('0') => Button::Control(Action::Speed(0)),
             KeyCode::Char('m' | 'M') => Button::Control(Action::Mute),
             KeyCode::Left if self.status.seekable => Button::Control(Action::Seek(-5)),
             KeyCode::Right if self.status.seekable => Button::Control(Action::Seek(5)),
@@ -670,13 +790,28 @@ impl Pane for Media {
         if self.list() {
             return vec![("Enter".into(), t!("Open")), ("Esc".into(), t!("Close"))];
         }
-        vec![
+        let mut hints = vec![
             ("Space".into(), t!("Play or pause")),
             ("← →".into(), t!("Seek five seconds")),
             ("↑ ↓".into(), t!("Volume")),
             ("M".into(), t!("Mute")),
+            ("F".into(), t!("Fullscreen")),
+            ("− + 0".into(), t!("Playback speed")),
+            ("A".into(), t!("Audio track")),
+            ("S".into(), t!("Subtitles")),
             ("F5".into(), t!("Reload")),
-        ]
+        ];
+        if !self.entries.is_empty() {
+            hints.push((
+                "C".into(),
+                if self.continuous {
+                    t!("Continuous on")
+                } else {
+                    t!("Continuous off")
+                },
+            ));
+        }
+        hints
     }
 }
 

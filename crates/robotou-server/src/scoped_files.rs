@@ -379,6 +379,18 @@ fn cache_names(key: (String, String), names: HashMap<String, Option<String>>) {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn block(
+    root: &str,
+    path: &str,
+    offset: u64,
+) -> io::Result<(Vec<u8>, crate::proto::BlockStamp)> {
+    let root = open_root(root)?;
+    let path = relative(path, false)?;
+    root.read_block(&path, offset, crate::proto::MEDIA_BLOCK)
+        .map_err(fs_error)
+}
+
 pub fn read(root: &str, path: &str, limit: u64) -> io::Result<(Vec<u8>, FileVersion)> {
     if limit > MAX_SCOPED_FILE {
         return Err(invalid(format!(

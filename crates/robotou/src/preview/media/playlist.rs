@@ -7,7 +7,10 @@ const MAX_LABEL_BYTES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Playlist {
-    Hls,
+    Hls {
+        init: Option<String>,
+        segments: Vec<String>,
+    },
     Entries(Vec<Entry>),
 }
 
@@ -92,7 +95,8 @@ fn parse_m3u(lines: &[&str]) -> Result<Playlist, String> {
 
 fn parse_hls(lines: &[&str]) -> Result<Playlist, String> {
     let mut has_target_duration = false;
-    let mut segment_count = 0usize;
+    let mut init = None;
+    let mut segments = Vec::new();
     let mut pending_extinf = false;
 
     for &raw in lines {
@@ -113,12 +117,27 @@ fn parse_hls(lines: &[&str]) -> Result<Playlist, String> {
                     .to_string(),
             );
         }
-        if line.starts_with("#EXT-X-MAP")
-            || line.starts_with("#EXT-X-BYTERANGE")
-            || line.starts_with("#EXT-X-PART")
-        {
+        if line.starts_with("#EXT-X-MAP") {
+            let name = line
+                .strip_prefix("#EXT-X-MAP:URI=\"")
+                .and_then(|s| s.strip_suffix('"'))
+                .ok_or("invalid init map")?;
+            if init.is_some()
+                || !segments.is_empty()
+                || pending_extinf
+                || name.contains('"')
+                || !name.to_ascii_lowercase().ends_with(".mp4")
+                || name.len() > MAX_SOURCE_BYTES
+            {
+                return Err("expected one relative MP4 init map before segments".into());
+            }
+            validate_relative_path(name)?;
+            init = Some(name.to_owned());
+            continue;
+        }
+        if line.starts_with("#EXT-X-BYTERANGE") || line.starts_with("#EXT-X-PART") {
             return Err(
-                "local HLS playlists with init maps, byte-ranges, or partial segments are unsupported"
+                "local HLS playlists with byte-ranges or partial segments are unsupported"
                     .to_string(),
             );
         }
@@ -145,7 +164,7 @@ fn parse_hls(lines: &[&str]) -> Result<Playlist, String> {
             continue;
         }
 
-        if segment_count >= MAX_ENTRIES {
+        if segments.len() >= MAX_ENTRIES {
             return Err(format!(
                 "HLS playlist exceeds maximum of {MAX_ENTRIES} segments"
             ));
@@ -154,9 +173,16 @@ fn parse_hls(lines: &[&str]) -> Result<Playlist, String> {
         if !pending_extinf {
             return Err("missing segment duration".into());
         }
-        validate_hls_ts_segment(line)?;
+        if init.is_some() {
+            validate_relative_path(line)?;
+            if line.len() > MAX_SOURCE_BYTES || !line.to_ascii_lowercase().ends_with(".m4s") {
+                return Err("invalid fragmented MP4 segment".into());
+            }
+        } else {
+            validate_hls_ts_segment(line)?;
+        }
         pending_extinf = false;
-        segment_count += 1;
+        segments.push(line.to_owned());
     }
 
     if pending_extinf {
@@ -165,11 +191,11 @@ fn parse_hls(lines: &[&str]) -> Result<Playlist, String> {
     if !has_target_duration {
         return Err("local HLS media playlist is missing #EXT-X-TARGETDURATION".to_string());
     }
-    if segment_count == 0 {
-        return Err("local HLS media playlist contains no TS segments".to_string());
+    if segments.is_empty() {
+        return Err("local HLS media playlist contains no segments".to_string());
     }
 
-    Ok(Playlist::Hls)
+    Ok(Playlist::Hls { init, segments })
 }
 
 fn parse_extinf_title(rest: &str) -> Result<String, String> {
@@ -337,7 +363,7 @@ mod tests {
                      segments/part1.ts\n\
                      #EXT-X-ENDLIST\n";
 
-        assert_eq!(parse(input), Ok(Playlist::Hls));
+        assert!(matches!(parse(input),Ok(Playlist::Hls{init:None,segments}) if segments.len()==2));
     }
 
     #[test]

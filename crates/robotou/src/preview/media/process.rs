@@ -21,6 +21,10 @@ pub(super) enum Action {
     Percent(u8),
     Volume(i32),
     Mute,
+    Speed(i8),
+    Audio,
+    Subtitles,
+    Play,
 }
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub(super) struct Status {
@@ -28,6 +32,9 @@ pub(super) struct Status {
     pub muted: bool,
     pub ended: bool,
     pub volume: u8,
+    pub speed: f64,
+    pub aid: u32,
+    pub sid: u32,
     pub position: f64,
     pub duration: f64,
     pub seekable: bool,
@@ -86,6 +93,17 @@ fn perform(p: &mut Player, action: Action) {
             p.command(&["set", "volume", &volume.to_string()])
         }
         Mute => p.command(&["cycle", "mute"]),
+        Play => p.command(&["set", "pause", "no"]),
+        Speed(step) => {
+            let speed = if step == 0 {
+                1.0
+            } else {
+                (p.number("speed").unwrap_or(1.) + 0.25 * f64::from(step)).clamp(0.25, 4.)
+            };
+            p.command(&["set", "speed", &speed.to_string()])
+        }
+        Audio => p.command(&["cycle", "aid"]),
+        Subtitles => p.command(&["cycle", "sid"]),
     };
 }
 
@@ -94,6 +112,9 @@ fn status(p: &Player) -> Status {
         paused: p.flag("pause"),
         muted: p.flag("mute"),
         ended: p.flag("eof-reached"),
+        speed: p.number("speed").unwrap_or(1.),
+        aid: p.number("aid").unwrap_or(0.) as u32,
+        sid: p.number("sid").unwrap_or(0.) as u32,
         volume: p.number("volume").unwrap_or(0.) as u8,
         position: p.number("time-pos").unwrap_or(0.).max(0.),
         duration: p.number("duration").unwrap_or(0.).max(0.),
@@ -106,8 +127,20 @@ fn status(p: &Player) -> Status {
 pub(crate) fn helper() -> anyhow::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::BufWriter::new(io::stdout().lock());
-    let (source, network): (String, bool) = serde_json::from_str(&read_line(&mut input)?)?;
-    let mut p = match Player::open(&source, network) {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Init {
+        File(String, bool),
+        Blocks(String, i32, u64),
+    }
+    let (source, network, blocks) = match serde_json::from_str(&read_line(&mut input)?)? {
+        Init::File(source, network) => (source, network, false),
+        Init::Blocks(source, fd, len) => {
+            super::blocks::init(fd, len)?;
+            (source, false, true)
+        }
+    };
+    let mut p = match Player::open(&source, network, blocks) {
         Ok(p) => p,
         Err(err) => {
             writeln!(
@@ -130,7 +163,7 @@ pub(crate) fn helper() -> anyhow::Result<()> {
             size: (w, h),
             actions,
         } = serde_json::from_str(&line)?;
-        anyhow::ensure!((1..=1280).contains(&w) && (1..=720).contains(&h));
+        anyhow::ensure!((1..=1920).contains(&w) && (1..=1080).contains(&h));
         for action in actions {
             if let Action::Resume(time) = action {
                 resume = Some(time);
@@ -183,7 +216,14 @@ impl Drop for Decoder {
 }
 impl Decoder {
     pub fn start(track: Track) -> io::Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        let init = if let Some(blocks) = &track.blocks {
+            let (fd, len) = blocks.attach(&mut command)?;
+            serde_json::to_string(&(&track.source, fd, len))?
+        } else {
+            serde_json::to_string(&(&track.source, track.network))?
+        };
+        let mut child = command
             .arg("__media_v1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -194,7 +234,7 @@ impl Decoder {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let (send, requests) = mpsc::sync_channel::<Request>(1);
         let (replies, recv) = mpsc::sync_channel(1);
-        let init = serde_json::to_string(&(&track.source, track.network))?;
+
         let decoder = Self {
             child: Some(child),
             send,

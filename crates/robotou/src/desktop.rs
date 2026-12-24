@@ -167,6 +167,13 @@ impl View {
         })
     }
     fn draw(&mut self, app: &mut App, compose: &ime::Preedit, zoom: f64) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if app.fullscreen_preview() != self.window.fullscreen().is_some() {
+            self.window.set_fullscreen(
+                app.fullscreen_preview()
+                    .then_some(winit::window::Fullscreen::Borderless(None)),
+            );
+        }
         let size = self.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());

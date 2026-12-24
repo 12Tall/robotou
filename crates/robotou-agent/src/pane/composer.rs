@@ -42,6 +42,10 @@ pub(super) fn controls(
         return Vec::new();
     };
     let mut out = vec![(right, send.to_string(), send_action)];
+    if streaming && right >= 6 {
+        right -= 2;
+        out.push((right, "↑".into(), Action::Submit));
+    }
     if right < cells(ADD) {
         return out;
     }

@@ -149,6 +149,21 @@ impl FileWebPreviewPermit {
     pub(crate) fn active(&self) -> bool {
         self.state.active.load(Ordering::Acquire)
     }
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    pub(crate) fn media_block(
+        &self,
+        path: &ScopedPath,
+        offset: u64,
+    ) -> Result<Option<(Vec<u8>, robotou_server::proto::BlockStamp)>, String> {
+        self.check_path(path)?;
+        let data = self
+            .files
+            .scoped_block(path, offset)
+            .map_err(|e| e.to_string())?;
+        self.check_path(path)?;
+        Ok(data)
+    }
+
     pub(crate) fn image_frame(
         &self,
         path: &ScopedPath,

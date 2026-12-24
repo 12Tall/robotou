@@ -124,6 +124,19 @@ pub(super) fn render(
     ])
     .areas(inner);
 
+    let chat = &pane.chats[pane.active];
+    let queued = !chat.queue.is_empty() && chat.run.batch.is_none();
+    let count = if focused && pane.token().is_some() {
+        pane.suggestions.rows.len().min(4)
+    } else {
+        0
+    };
+    let [full_msg_area, queue_area, suggestions] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(queued)),
+        Constraint::Length(count as u16),
+    ])
+    .areas(full_msg_area);
     let (lines, buttons) = if empty_desktop {
         (desktop_welcome(width, note.as_deref()), Vec::new())
     } else {
@@ -200,6 +213,61 @@ pub(super) fn render(
         })
         .collect();
 
+    if !queue_area.is_empty() {
+        let state = if chat.queue_scope.is_some() {
+            t!("Message queue")
+        } else {
+            t!("Paused drafts")
+        };
+        let hint = format!(
+            "↑ {state} {} · {}",
+            chat.queue.len(),
+            chat.queue
+                .front()
+                .map(|(text, _)| text.lines().next().unwrap_or(""))
+                .unwrap_or("")
+        );
+        Paragraph::new(Span::styled(hint, accent())).render(queue_area, buf);
+        pane.hits.push(Hit {
+            x0: queue_area.x - area.x,
+            x1: queue_area.right() - area.x,
+            row: queue_area.y - area.y,
+            action: CardAction::Recall(chat.id),
+        });
+    }
+    if !suggestions.is_empty() {
+        let height = usize::from(suggestions.height);
+        let start = pane.suggestions.index / height * height;
+        for (index, (value, file)) in pane
+            .suggestions
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+        {
+            let y = suggestions.y + (index - start) as u16;
+            let style = if pane.suggestions.index == index {
+                accent().add_modifier(Modifier::REVERSED)
+            } else {
+                accent()
+            };
+            let marker = if *file { "@ " } else { "  " };
+            buf.set_stringn(
+                suggestions.x,
+                y,
+                format!("{marker}{value}"),
+                usize::from(suggestions.width),
+                style,
+            );
+            pane.hits.push(Hit {
+                x0: suggestions.x - area.x,
+                x1: suggestions.right() - area.x,
+                row: y - area.y,
+                action: CardAction::Suggest(chat.id, index),
+            });
+        }
+    }
     draw_references(pane, references_area, area, buf);
     if framed {
         draw_controls(pane, footer, area, buf);
@@ -293,10 +361,7 @@ fn draw_controls(pane: &mut AgentPane, area: Rect, parent: Rect, buf: &mut Buffe
     for (start, label, action) in controls {
         let style = match action {
             Action::Stop => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            Action::Submit
-                if chat.is_busy()
-                    || (chat.input.trim().is_empty() && chat.draft_references.is_empty()) =>
-            {
+            Action::Submit if chat.input.trim().is_empty() && chat.draft_references.is_empty() => {
                 dim()
             }
             Action::Permission if chat.auto_approval.is_some() => Style::default()

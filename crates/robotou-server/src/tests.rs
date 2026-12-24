@@ -3718,3 +3718,33 @@ fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
         .is_err());
     assert!(client.scoped_stat(&root, "test.png").unwrap().is_some());
 }
+
+#[cfg(unix)]
+#[test]
+fn scoped_media_blocks_seek_beyond_legacy_limit_and_refuse_links() {
+    use std::io::{Seek, SeekFrom, Write};
+    let server = TestServer::start();
+    let client = server.client();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let path = dir.path().join("media.mp4");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let offset = 5_u64 << 30;
+    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.write_all(b"tail").unwrap();
+    let (first, stamp) = client.scoped_block(root, "media.mp4", 0).unwrap();
+    assert_eq!(first.len(), crate::proto::MEDIA_BLOCK);
+    assert_eq!(stamp[0], offset + 4);
+    assert_eq!(
+        client.scoped_block(root, "media.mp4", offset).unwrap(),
+        (b"tail".to_vec(), stamp)
+    );
+    assert!(client.scoped_block(root, "media.mp4", u64::MAX).is_err());
+    std::os::unix::fs::symlink(&path, dir.path().join("sym")).unwrap();
+    for name in ["sym", "../media.mp4", ".git/config", "."] {
+        assert!(client.scoped_block(root, name, 0).is_err());
+    }
+    std::fs::rename(&path, dir.path().join("old")).unwrap();
+    std::fs::write(&path, b"replaced").unwrap();
+    assert_ne!(client.scoped_block(root, "media.mp4", 0).unwrap().1, stamp);
+}

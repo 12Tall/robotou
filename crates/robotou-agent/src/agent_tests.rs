@@ -2319,3 +2319,64 @@ fn full_access_cannot_follow_a_binding_or_survive_restore() {
     pane.check_auto_approval(pane.shell_chat(), "stale", Some([2; 32]), &mut Ctx::new());
     assert!(!screen(&mut pane, 82, 14).contains("Full access"));
 }
+
+#[test]
+fn queued_turns_restore_only_as_drafts_and_never_cross_targets() {
+    let fake = Fake::new();
+    let (tx, rx) = channel();
+    fake.push(Reply {
+        steps: vec![Step::Wait(rx)],
+        turn: turn(vec![Block::Text("ok".into())], StopReason::EndTurn, None),
+    });
+    let mut pane = fake_pane(&fake);
+    send(&mut pane, "first");
+    for i in 0..5 {
+        type_text(&mut pane, &format!("follow {i}"));
+        pane.enqueue(Some([1; 32])).unwrap();
+    }
+    type_text(&mut pane, "草稿");
+    assert!(pane.enqueue(Some([1; 32])).is_err());
+    let state = pane.save_state();
+    let mut other = fake_pane(&fake);
+    other.enter_global("other".into(), &[state]).unwrap();
+    assert_eq!(other.chats()[0].input, "草稿");
+    assert_eq!(other.chats()[0].cursor, 2);
+    assert!(other.next_queued(Some([1; 32])).is_none());
+    press(&mut other, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut other, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(other.chats()[0].input, "follow 0");
+    tx.send(()).unwrap();
+    let req = collect_until(&mut pane, "reply", idle);
+    assert!(req
+        .iter()
+        .any(|r| matches!(r,Request::Run{command,..} if command.as_str()=="agent.queue_next")));
+    assert!(pane.next_queued(Some([2; 32])).is_none());
+    assert!(pane.next_queued(Some([1; 32])).is_none());
+    assert_eq!(pane.chats()[0].queue.len(), 5);
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
+fn composer_suggestions_only_edit_unicode_drafts_on_tab() {
+    let fake = Fake::new();
+    let mut pane = fake_pane(&fake);
+    type_text(&mut pane, "/mo");
+    assert!(screen(&mut pane, 60, 12).contains("/model"));
+    press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(pane.chats()[0].input, "/model");
+    press(&mut pane, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut pane, "解释 @资料");
+    let (tx, rx) = channel();
+    pane.suggest_files(rx);
+    tx.send(vec!["目录/资料 表.md".into()]).unwrap();
+    pane.tick();
+    assert!(screen(&mut pane, 60, 12)
+        .replace(' ', "")
+        .contains("资料表.md"));
+    let mut ctx = press(&mut pane, KeyCode::Tab, KeyModifiers::NONE);
+    assert!(
+        matches!(ctx.take_requests().as_slice(),[Request::Run{command,args}] if command.as_str()=="agent.attach_candidate" && args[0]=="目录/资料 表.md")
+    );
+    assert_eq!(pane.chats()[0].input, "解释 ");
+    assert!(fake.requests().is_empty());
+}

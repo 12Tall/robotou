@@ -1445,11 +1445,19 @@ impl App {
         }
     }
 
+    pub(crate) fn fullscreen_preview(&self) -> bool {
+        self.focus == Focus::Center
+            && self
+                .panes
+                .get(&self.focused_id())
+                .is_some_and(|pane| pane.fullscreen_preview())
+    }
+
     /// Rectangles of every visible pane for a screen of size `screen`.
     pub fn pane_rects(&self, screen: Rect) -> Vec<(PaneId, Rect)> {
         let tab = self.ws.active_tab();
         let geo = self.geometry(screen);
-        if self.zoomed && self.focus == Focus::Center {
+        if self.fullscreen_preview() || (self.zoomed && self.focus == Focus::Center) {
             return vec![(tab.focus, geo.body)];
         }
         let mut out = Vec::new();
@@ -1472,7 +1480,7 @@ impl App {
     /// The dividers the user can drag on a screen of size `screen`, each with its 2-cell
     /// boundary and the area it divides. Empty while a pane is zoomed.
     pub fn dividers(&self, screen: Rect) -> Vec<(DividerId, Rect, Rect)> {
-        if self.zoomed && self.focus == Focus::Center {
+        if self.fullscreen_preview() || (self.zoomed && self.focus == Focus::Center) {
             return Vec::new();
         }
         let tab = self.ws.active_tab();
@@ -2178,6 +2186,23 @@ impl App {
                                 self.alert(error.to_string());
                             }
                         }
+                    }
+                }
+                Request::Run { command, args }
+                    if origin == Some(self.docks.agent)
+                        && matches!(
+                            command.as_str(),
+                            "agent.file_candidates" | "agent.attach_candidate"
+                        ) =>
+                {
+                    self.agent_file_candidates(args.first().map(String::as_str));
+                }
+                Request::Run { command, args }
+                    if origin == Some(self.docks.agent)
+                        && matches!(command.as_str(), "agent.enqueue" | "agent.queue_next") =>
+                {
+                    if let Some(id) = args.first().and_then(|s| s.parse::<u64>().ok()) {
+                        self.process_agent_queue(id, command.as_str() == "agent.enqueue");
                     }
                 }
                 Request::Run { command, args } => self.run_command(command.as_str(), args),

@@ -342,6 +342,9 @@ pub struct Chat {
     pub input: String,
     /// Cursor as a char index into `input`.
     pub cursor: usize,
+    pub(crate) queue: std::collections::VecDeque<(String, Vec<AgentDraftReference>)>,
+    pub(crate) queue_scope: Option<[u8; 32]>,
+    pub(crate) sending_queued: bool,
     /// Structured file and editor references waiting with this draft.
     pub draft_references: Vec<AgentDraftReference>,
     /// First reference on screen and the last rendered page size. Local to this chat.
@@ -380,6 +383,9 @@ impl Chat {
             state: ChatState::Idle,
             input: String::new(),
             cursor: 0,
+            queue: Default::default(),
+            queue_scope: None,
+            sending_queued: false,
             draft_references: Vec::new(),
             reference_first: 0,
             reference_rows: 0,
@@ -610,6 +616,7 @@ impl Chat {
     }
 
     pub(crate) fn revoke_remote_access(&mut self, workspace_commands: bool) {
+        self.queue_scope = None;
         if self.remote_access {
             for call in &mut self.run.calls {
                 if call.result.is_none() && tools::uses_workspace(&call.name, workspace_commands) {

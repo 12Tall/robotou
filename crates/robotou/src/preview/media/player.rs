@@ -89,6 +89,7 @@ macro_rules! api {
 }
 
 api! {
+    stream_cb_add_ro: fn(*mut c_void,*const c_char,*mut c_void,super::blocks::Open)->c_int;
     client_api_version: fn() -> c_ulong;
     error_string: fn(c_int) -> *const c_char;
     create: fn() -> *mut c_void;
@@ -201,8 +202,13 @@ pub(super) struct Player {
 
 impl Player {
     /// Starts loading, paused. Load errors and the first frame arrive via `poll`.
-    pub(super) fn open(source: &str, network: bool) -> Result<Self, String> {
-        let target = if network {
+    pub(super) fn open(source: &str, network: bool, blocks: bool) -> Result<Self, String> {
+        let target = if blocks {
+            if !source.starts_with("rtmedia://track.") || network {
+                return Err("invalid media block source".into());
+            }
+            cstring(source)?
+        } else if network {
             http_url(source)?
         } else {
             local_file(source)?
@@ -237,16 +243,31 @@ impl Player {
                 format!("{FORMATS},hls,webvtt"),
             )
         } else {
-            ("file", FORMATS.to_owned())
+            (if blocks { "rtmedia" } else { "file" }, FORMATS.to_owned())
         };
         let demuxer = format!("protocol_whitelist=[{protocols}],format_whitelist=[{formats}]");
         player.option("demuxer-lavf-o", &demuxer, true)?;
-        let stream = format!("protocol_whitelist=[{protocols}]");
+        let mut stream = format!("protocol_whitelist=[{protocols}]");
+        if network {
+            // Limit retries to interrupted transfers. Never loop a completed VOD at EOF.
+            stream.push_str(",reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+        }
         player.option("stream-lavf-o", &stream, true)?;
 
         // SAFETY: live handle, initialized exactly once.
         api.check("mpv initialization", unsafe { (api.initialize)(mpv) })?;
 
+        if blocks {
+            // SAFETY: the process owns the static callback table and stream until exit.
+            api.check("media block stream", unsafe {
+                (api.stream_cb_add_ro)(
+                    mpv,
+                    c"rtmedia".as_ptr(),
+                    ptr::null_mut(),
+                    super::blocks::open,
+                )
+            })?;
+        }
         let mut params = [
             Param {
                 kind: PARAM_API_TYPE,

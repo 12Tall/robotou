@@ -2116,6 +2116,10 @@ impl Pane for EditorPane {
             .map(|(path, _)| path.clone())
     }
 
+    fn fullscreen_preview(&self) -> bool {
+        self.preview().is_some_and(|view| view.fullscreen_preview())
+    }
+
     fn set_preview_visible(&mut self, visible: bool) {
         let active = self.active_buffer().map(Buffer::identity);
         for (&id, (_, p)) in &mut self.previews {

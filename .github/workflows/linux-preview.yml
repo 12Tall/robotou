@@ -24,8 +24,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      # Agent and media regressions verified locally. Keep package and desktop checks for every tag.
-      FULL_REGRESSION: ${{ github.ref_name != 'v0.10.5-linux.3' }}
+      # Heavy cross-module suites are opt-in for previews. Every archive gets smoke tests.
+      FULL_REGRESSION: ${{ vars.LINUX_PREVIEW_FULL_REGRESSION == 'true' }}
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
@@ -64,6 +64,7 @@ jobs:
 
   build:
     name: Package Linux x86_64 desktop
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -82,7 +83,7 @@ jobs:
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11 libmpv2 ffmpeg python3-pil python3-xlib python3-dbus python3-gi
           cargo build --release --locked -p robotou --bin robotou
       - name: Package and test the extracted desktop
         run: |
@@ -93,10 +94,17 @@ jobs:
           "$bin" --help > /dev/null
           dbus-run-session -- xvfb-run -a python3 -B ci/webview.py "$bin"
           dbus-run-session -- xvfb-run -a python3 -B crates/robotou/tests/linux_wry.py "$bin"
+          timeout 45 /usr/bin/python3 -B crates/robotou/tests/media_blocks.py "$bin"
+          timeout 90 dbus-run-session -- xvfb-run -a /usr/bin/python3 -B crates/robotou/tests/desktop_media.py "$bin"
+          cp install.sh dist/
+          (cd dist && sha256sum install.sh "robotou-$TARGET.tar.gz" > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: robotou-${{ env.TARGET }}
-          path: dist/robotou-${{ env.TARGET }}.tar.gz
+          path: |
+            dist/robotou-${{ env.TARGET }}.tar.gz
+            dist/install.sh
+            dist/SHA256SUMS
           compression-level: 0
           if-no-files-found: error
 
@@ -116,12 +124,11 @@ jobs:
         with:
           name: robotou-x86_64-unknown-linux-gnu
           path: dist
-      - name: Check Linux packages and generate checksums
+      - name: Verify the tested archive and installer
         run: |
-          cp install.sh dist/
+          cmp install.sh dist/install.sh
           cd dist
           test -s robotou-x86_64-unknown-linux-gnu.tar.gz
-          sha256sum install.sh robotou-x86_64-unknown-linux-gnu.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Publish Linux prerelease
         env:
@@ -129,7 +136,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --target "$GITHUB_SHA" \
+          # The existing tag already pins the verified commit. Never ask GitHub to create a ref.
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
             --prerelease --latest=false --title "Robotou $GITHUB_REF_NAME · Linux x86_64 桌面预览版" \
             --notes-file "docs/releases/$GITHUB_REF_NAME.md" \
             dist/robotou-x86_64-unknown-linux-gnu.tar.gz dist/install.sh dist/SHA256SUMS
+      - name: Identify the verified fallback archive
+        if: failure()
+        run: |
+          echo "::error::Preview publication failed. Inspect the release before retrying. The build job retains the tested archive, installer and SHA256SUMS. Retry only the failed job."

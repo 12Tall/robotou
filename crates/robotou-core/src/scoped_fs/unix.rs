@@ -288,6 +288,49 @@ impl ScopedRoot {
         limit: usize,
         after_read: impl FnOnce(),
     ) -> Result<ScopedRead, ScopedFsError> {
+        self.with_stable_file(path, |file| {
+            let read = stable_read(file, path, limit)?;
+            after_read();
+            Ok(read)
+        })
+    }
+
+    /// Bounded random access for media. Never instantiate a special file or follow a link.
+    pub fn read_block(
+        &self,
+        path: &ScopedPath,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Vec<u8>, [u64; 7]), ScopedFsError> {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        self.with_stable_file(path, |file| {
+            let error = |e| ScopedFsError::io(path.to_string(), e);
+            let meta = file.metadata().map_err(error)?;
+            if offset > meta.len() || len > 1024 * 1024 {
+                return Err(error(invalid_input("invalid media block")));
+            }
+            let mut data = vec![0; (meta.len() - offset).min(len as u64) as usize];
+            file.read_exact_at(&mut data, offset).map_err(error)?;
+            Ok((
+                data,
+                [
+                    meta.len(),
+                    meta.dev(),
+                    meta.ino(),
+                    meta.mtime() as u64,
+                    meta.mtime_nsec() as u64,
+                    meta.ctime() as u64,
+                    meta.ctime_nsec() as u64,
+                ],
+            ))
+        })
+    }
+
+    fn with_stable_file<T>(
+        &self,
+        path: &ScopedPath,
+        read: impl FnOnce(&mut File) -> Result<T, ScopedFsError>,
+    ) -> Result<T, ScopedFsError> {
         use std::os::unix::fs::MetadataExt as _;
         let capability = self.open_capability(path)?;
         let metadata = metadata_for(&capability, path)?;
@@ -306,8 +349,7 @@ impl ScopedRoot {
             .map_err(|error| ScopedFsError::io(path.to_string(), error))?;
         let mut file = File::open(descriptor_path(capability.as_raw_fd()))
             .map_err(|error| ScopedFsError::io(path.to_string(), error))?;
-        let read = stable_read(&mut file, path, limit)?;
-        after_read();
+        let read = read(&mut file)?;
         let current = self.open_capability(path)?;
         let current = current
             .metadata()
@@ -316,6 +358,8 @@ impl ScopedRoot {
             || identity.ino() != current.ino()
             || identity.len() != current.len()
             || identity.modified().ok() != current.modified().ok()
+            || identity.ctime() != current.ctime()
+            || identity.ctime_nsec() != current.ctime_nsec()
         {
             return Err(ScopedFsError::io(
                 path.to_string(),

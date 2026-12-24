@@ -1319,6 +1319,34 @@ impl Client {
         Ok((crate::pixels::unpack(&bytes, shape, reuse)?, opened.version))
     }
 
+    pub fn scoped_block(
+        &self,
+        root: &str,
+        path: &str,
+        offset: u64,
+    ) -> io::Result<(Vec<u8>, crate::proto::BlockStamp)> {
+        use crate::proto::{BlockOpened, CAN_SCOPED_BLOCK, MEDIA_BLOCK};
+        self.require_scoped_files()?;
+        if !self.can(CAN_SCOPED_BLOCK) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (channel, reply) = self.open(Op::ScopedBlock {
+            root: root.into(),
+            path: path.into(),
+            offset,
+        })?;
+        let opened: BlockOpened = serde_json::from_value(reply).map_err(io::Error::other)?;
+        let len = opened.stamp[0]
+            .checked_sub(offset)
+            .ok_or(io::ErrorKind::InvalidData)?
+            .min(MEDIA_BLOCK as u64);
+        let data = read_bounded_channel(&channel, len, path)?;
+        if data.len() as u64 != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok((data, opened.stamp))
+    }
+
     /// Reads a confined regular file and returns the version of exactly the returned bytes.
     pub fn scoped_read(
         &self,

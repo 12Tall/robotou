@@ -1409,12 +1409,16 @@ The application starts without the library and explains how to install it when n
   The decoder can follow redirects and request segments from other hosts.
 - A local M3U or M3U8 channel list stays offline until you open an entry. Choose a row with
   the mouse or ↑/↓ and Enter. Esc returns to the list. Relative paths stay within the list directory.
-- Local HLS files support unencrypted, relative TS segments, up to 512 MiB in total.
-  Use the stream URL for live, adaptive or fragmented MP4 HLS. Playlist files must be UTF-8
-  and at most 256 KiB with up to 1,024 entries.
-- Standalone SSH media is read into a temporary file on this computer, up to 128 MiB or
-  the server's lower read limit. For a relative reference in an SSH playlist, open the file
-  in the tree. Closing the tab removes the temporary copy.
+- On Linux, a compatible SSH server reads single media files on demand in blocks of up to
+  512 KiB. Seeking requests the new position directly. A file replacement stops further reads.
+  Older hosts use a temporary copy limited to 128 MiB or the server's lower read limit.
+  Close the tab to remove it. Relative entries in SSH playlists stay on that host.
+- Local and SSH HLS playlists support relative, unencrypted TS segments or a single MP4 init
+  map followed by M4S segments. These are assembled before playback, up to 512 MiB total.
+  SSH segments are limited to 32 MiB each. For live or adaptive HLS use a trusted stream URL.
+  Playlists must be UTF-8, at most 256 KiB with up to 1,024 entries.
+- Video rendering scales to the pane, up to 1920 × 1080. For interrupted HTTP transfers the
+  player requests reconnects from the decoder. Press F5 to retry manually.
 
 | Playback | Keyboard or mouse |
 | --- | --- |
@@ -1422,6 +1426,10 @@ The application starts without the library and explains how to install it when n
 | Seek when supported | ←/→ for five seconds, click or drag the timeline |
 | Adjust volume | ↑/↓, mouse wheel or the −/+ buttons |
 | Mute or unmute | M or click the volume indicator |
+| Full screen | F or ⛶. Esc exits full screen first. |
+| Playback speed | − or + in 0.25× steps from 0.25× to 4×. Press 0 or click the speed to reset. |
+| Embedded audio and subtitles | A cycles audio tracks. S cycles subtitles. Zero means off. |
+| Continuous playback | C or the continuous playback button. Off by default. Stops before a network URL. |
 | Reload or leave | F5 or Esc |
 
 Playback starts paused. Switching away pauses playback. After ten seconds hidden, the tab
@@ -2816,6 +2824,19 @@ Narrow layouts move extra controls to **⋯**. Enter a shortcut on its own line 
 | **Manual** or the current permission | `/permissions` | Review permissions or request automatic approval. |
 | **⋯** | `/` | Open actions, including `/new`, `/chats` and `/review`. |
 | **↑** and **■** | **Enter** and **Esc** | Send or stop a streaming reply. **Shift+Enter** inserts a newline. |
+
+Type `/` at the start of a draft or `@` before a word to see suggestions. Use ↑/↓ and Tab,
+or click a suggestion. Enter completes a partial match. An exact command runs on Enter.
+Esc closes the suggestions first. File suggestions require workspace access and cover up to
+5,000 local files or files already synchronized to the SSH cache. Choosing a file adds a reference.
+
+During a reply, **Enter** or **↑** in the footer queues up to five follow-ups. Each starts
+after a normal reply in the same active chat on the same target. Click the queue row or press
+↑ in an empty composer to take the oldest message back for editing. Stopping the reply,
+switching chats or changing targets pauses automatic delivery. A failed attachment stays queued.
+
+Unsent text is saved with chat history. After restart, queued text remains paused for review.
+Reattach any files or selected text before sending. Draft attachments and grants are not saved.
 
 ### Review commands
 

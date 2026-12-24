@@ -33,7 +33,8 @@ fn remote_media_is_held_only_by_its_tab() {
         assert_eq!(limit, 128 * 1024 * 1024);
         Ok(vec![11, 22])
     });
-    let Loaded::Track(track) = source::load(Path::new("clip.mp4"), Some(read)).unwrap() else {
+    let Loaded::Track(track) = source::load(Path::new("clip.mp4"), Some(read), None).unwrap()
+    else {
         panic!()
     };
     let path = PathBuf::from(&track.source);
@@ -49,7 +50,7 @@ fn local_hls_reads_only_listed_sibling_segments() {
     fs::write(root.path().join("one.ts"), b"a").unwrap();
     fs::write(root.path().join("two.ts"), b"b").unwrap();
     fs::write(&list,"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2,\none.ts\n#EXTINF:2,\ntwo.ts\n#EXT-X-ENDLIST\n").unwrap();
-    let Loaded::Track(track) = source::load(&list, None).unwrap() else {
+    let Loaded::Track(track) = source::load(&list, None, None).unwrap() else {
         panic!()
     };
     assert_eq!(fs::read(&track.source).unwrap(), b"ab");
@@ -60,13 +61,30 @@ fn local_hls_reads_only_listed_sibling_segments() {
         root.path().join("outside.ts"),
     )
     .unwrap();
-    assert!(source::entry(&list, false, "outside.ts").is_err());
-    assert!(source::entry(&list, true, "one.ts").is_err());
+    assert!(source::entry(&list, "outside.ts").is_err());
+    fs::write(root.path().join("init.mp4"), b"header").unwrap();
+    fs::write(root.path().join("one.m4s"), b"part").unwrap();
+    let hls = |name: &str| {
+        format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{name}\"\n#EXTINF:2,\none.m4s\n#EXT-X-ENDLIST\n")
+    };
+    fs::write(&list, hls("init.mp4")).unwrap();
+    let Loaded::Track(track) = source::load(&list, None, None).unwrap() else {
+        panic!()
+    };
+    assert_eq!(fs::read(&track.source).unwrap(), b"headerpart");
+    for bad in [
+        "../init.mp4",
+        "https://invalid/init.mp4",
+        "/etc/init.mp4",
+        "init.mp4\",BYTERANGE=\"1@0",
+    ] {
+        assert!(playlist::parse(&hls(bad)).is_err());
+    }
 }
 
 #[test]
 fn list_selection_and_paste_never_auto_connect_or_show_url_parameters() {
-    let mut view = Media::new("test.m3u".into(), None, false);
+    let mut view = Media::new("test.m3u".into(), false);
     let entries = vec![
         Entry {
             source: "https://example.invalid/test.m3u8?key=private".into(),
@@ -92,7 +110,7 @@ fn list_selection_and_paste_never_auto_connect_or_show_url_parameters() {
     view.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut ctx);
     assert_eq!(view.selected, 1);
     assert!(view.decoder.is_none() && view.load.is_none());
-    let mut stream = Media::new("stream".into(), None, true);
+    let mut stream = Media::new("stream".into(), true);
     stream.popup_paste("https://example.invalid/feed?key=private", &mut ctx);
     let mut buf = Buffer::empty(area);
     stream.render(area, &mut buf, true, &mut vec![]);
@@ -109,7 +127,7 @@ fn list_selection_and_paste_never_auto_connect_or_show_url_parameters() {
 
 #[test]
 fn playback_surface_scales_and_does_not_overdraw_small_editor_tabs() {
-    let mut view = Media::new("test.mp4".into(), None, false);
+    let mut view = Media::new("test.mp4".into(), false);
     for (w, h) in [(1, 1), (5, 5), (15, 6), (65, 10), (110, 24)] {
         let area = Rect::new(4, 5, w, h);
         let mut buf = Buffer::empty(area);
@@ -127,7 +145,7 @@ fn playback_surface_scales_and_does_not_overdraw_small_editor_tabs() {
             .iter()
             .all(|(r, _)| area.contains((r.x, r.y).into()) && r.right() <= area.right()));
         let (x, y) = screen_size(area);
-        assert!((1..=1280).contains(&x) && (1..=720).contains(&y));
+        assert!((1..=1920).contains(&x) && (1..=1080).contains(&y));
     }
     assert_eq!(clock(3751.), "1:02:31");
 }
@@ -177,4 +195,28 @@ fn media_uses_one_editor_tab_and_stream_does_not_persist_url() {
         .to_string()
         .contains("private"));
     assert_eq!(app.ws.active_tab().layout.pane_ids(), before);
+}
+
+#[test]
+fn sequential_playback_is_opt_in_never_connects_and_pauses_when_hidden() {
+    let mut media = Media::new("list.m3u".into(), false);
+    media.entries = ["intro.wav", "https://example.invalid/stream", "outro.wav"]
+        .into_iter()
+        .map(|s| Entry {
+            title: String::new(),
+            source: s.to_owned(),
+        })
+        .collect();
+    assert!(!media.advance());
+    media.continuous = true;
+    assert!(!media.advance());
+    media.selected = 1;
+    media.visible = false;
+    assert!(!media.advance());
+    media.visible = true;
+    assert!(media.advance());
+    assert_eq!(media.selected, 2);
+    assert!(media.start_playing);
+    media.set_preview_visible(false);
+    assert!(!media.start_playing);
 }

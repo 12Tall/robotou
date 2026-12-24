@@ -11,6 +11,7 @@ fn empty(chat: &Chat) -> bool {
     !chat.is_busy()
         && chat.view.is_empty()
         && chat.messages.is_empty()
+        && chat.queue.is_empty()
         && chat.input.is_empty()
         && chat.draft_references.is_empty()
         && chat.log.is_empty()
@@ -49,6 +50,7 @@ impl AgentPane {
                 for chat in state.chats {
                     let mut item = Chat::new(chat.title, chat.provider, chat.model, chat.effort);
                     item.id = next_id();
+                    item.restore_drafts(chat.draft, chat.queued);
                     item.messages = chat.messages;
                     item.view = settled(chat.view);
                     item.log = chat.log;
@@ -68,7 +70,11 @@ impl AgentPane {
 
     pub fn can_move_chat(&self) -> bool {
         let c = self.active_chat();
-        !c.is_busy() && c.restoring == 0 && c.run.batch.is_none() && c.draft_references.is_empty()
+        !c.is_busy()
+            && c.queue.iter().all(|(_, refs)| refs.is_empty())
+            && c.restoring == 0
+            && c.run.batch.is_none()
+            && c.draft_references.is_empty()
     }
 
     pub fn choose_chat(&mut self, id: u64) -> bool {
@@ -90,6 +96,7 @@ impl AgentPane {
         if name.is_some() && self.global_session.as_deref() != name {
             return Err(t!("Choose an open session."));
         }
+        self.suggestions = Default::default();
         let chat = self.active_chat_mut();
         if name.is_none() {
             chat.run.batch = None;
@@ -111,6 +118,7 @@ impl AgentPane {
             if chat.is_busy()
                 || chat.restoring != 0
                 || chat.run.batch.is_some()
+                || chat.queue.iter().any(|(_, refs)| !refs.is_empty())
                 || !chat.draft_references.is_empty()
             {
                 keep.push(chat);

@@ -9,6 +9,7 @@ mod batch;
 mod composer;
 mod draw;
 mod global;
+mod suggest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,10 @@ struct SavedChat {
     provider: String,
     model: String,
     effort: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    draft: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    queued: Vec<String>,
     messages: Vec<Message>,
     view: Vec<ViewItem>,
     #[serde(default)]
@@ -79,6 +84,8 @@ struct Hit {
 /// What a card button does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CardAction {
+    Suggest(u64, usize),
+    Recall(u64),
     Composer(u64, composer::Action),
     InputRow {
         chat: u64,
@@ -158,6 +165,7 @@ pub struct AgentPane {
     host: Option<(String, bool)>,
     workspace_commands: bool,
     global_session: Option<String>,
+    suggestions: suggest::Suggestions,
     target_width: u16,
     /// Counts ticks while something streams; drives the spinner.
     frame: usize,
@@ -181,6 +189,89 @@ pub struct AgentPane {
     selection: Option<Selection>,
     shown: Shown,
     clipboard: Clipboard,
+}
+
+impl Chat {
+    fn restore_drafts(&mut self, draft: String, queued: Vec<String>) {
+        self.input = draft;
+        self.cursor = char_len(&self.input);
+        self.queue = queued
+            .into_iter()
+            .take(5)
+            .map(|text| (text, vec![]))
+            .collect();
+    }
+}
+
+impl AgentPane {
+    pub fn enqueue(&mut self, scope: Option<[u8; 32]>) -> Result<(), String> {
+        let chat = self.active_chat_mut();
+        if !chat.is_busy()
+            || chat.run.reason_for.is_some()
+            || (chat.input.trim().is_empty() && chat.draft_references.is_empty())
+        {
+            return Ok(());
+        }
+        if chat.queue.len() >= 5 {
+            return Err(t!("Queue full. Your draft was kept."));
+        }
+        if chat.queue.is_empty() {
+            chat.queue_scope = scope;
+        } else if chat.queue_scope != scope {
+            chat.queue_scope = None;
+        }
+        chat.queue.push_back((
+            std::mem::take(&mut chat.input),
+            std::mem::take(&mut chat.draft_references),
+        ));
+        chat.cursor = 0;
+        chat.reference_first = 0;
+        Ok(())
+    }
+
+    fn recall(&mut self, ctx: &mut Ctx) {
+        let chat = self.active_chat_mut();
+        if !chat.input.is_empty() || !chat.draft_references.is_empty() {
+            ctx.notify(t!("Finish this draft before recalling a queued message."));
+            return;
+        }
+        if let Some((text, references)) = chat.queue.pop_front() {
+            chat.queue_scope = None;
+            chat.input = text;
+            chat.cursor = char_len(&chat.input);
+            chat.draft_references = references;
+            chat.reference_first = 0;
+        }
+    }
+
+    /// The app resolves attachments synchronously, with the same checks as a manual send.
+    pub fn next_queued(
+        &mut self,
+        scope: Option<[u8; 32]>,
+    ) -> Option<(String, Vec<robotou_core::AgentDraftReference>)> {
+        let chat = self.active_chat_mut();
+        if chat.is_busy() || scope.is_none() || chat.queue_scope != scope || chat.sending_queued {
+            chat.queue_scope = None;
+            return None;
+        }
+        let (text, refs) = chat.queue.front()?.clone();
+        chat.sending_queued = true;
+        Some((text.trim().to_owned(), refs))
+    }
+    pub fn finish_queued(&mut self) {
+        let chat = self.active_chat_mut();
+        if !std::mem::take(&mut chat.sending_queued) {
+            return;
+        }
+        if chat.is_streaming() {
+            chat.queue.pop_front();
+        } else {
+            chat.queue_scope = None;
+        }
+        if chat.queue.is_empty() {
+            chat.queue_scope = None;
+        }
+    }
 }
 
 impl AgentPane {
@@ -225,6 +316,7 @@ impl AgentPane {
         for chat in saved.chats {
             let mut restored = Chat::new(chat.title, chat.provider, chat.model, chat.effort);
             restored.id = pane.alloc_id();
+            restored.restore_drafts(chat.draft, chat.queued);
             restored.messages = chat.messages;
             restored.view = settled(chat.view);
             restored.log = chat.log;
@@ -253,6 +345,7 @@ impl AgentPane {
             host: None,
             workspace_commands: false,
             global_session: None,
+            suggestions: Default::default(),
             target_width: 0,
             frame: 0,
             strip_offset: 0,
@@ -295,6 +388,9 @@ impl AgentPane {
         }
         self.default_effort = Some(settings.effort);
         self.max_tool_rounds = settings.max_tool_rounds;
+        if self.root != root {
+            self.suggestions = Default::default();
+        }
         self.root = root.to_path_buf();
         // Apply the startup default once. Restored conversations and later
         // configuration reloads retain each chat's provider, model and effort.
@@ -480,6 +576,16 @@ impl AgentPane {
             return true;
         }
         match hit {
+            CardAction::Suggest(id, index) => {
+                if self.shell_chat() == id {
+                    self.accept_suggestion(index, ctx)
+                }
+            }
+            CardAction::Recall(id) => {
+                if self.shell_chat() == id {
+                    self.recall(ctx);
+                }
+            }
             CardAction::InputRow {
                 chat,
                 start,
@@ -641,7 +747,11 @@ impl AgentPane {
 
     fn activate(&mut self, index: usize) {
         if index < self.chats.len() {
+            if self.active != index && self.active < self.chats.len() {
+                self.active_chat_mut().queue_scope = None;
+            }
             self.hits.clear();
+            self.suggestions = Default::default();
             self.active = index;
         }
     }
@@ -890,7 +1000,15 @@ impl AgentPane {
         if self.chats[index].on_done(result, self.max_tool_rounds) {
             self.dispatch(index, ctx);
         } else if reply {
+            let chat = &mut self.chats[index];
+            if index == self.active && chat.queue_scope.is_some() && !chat.queue.is_empty() {
+                ctx.run("agent.queue_next", vec![chat.id.to_string()]);
+            } else {
+                chat.queue_scope = None;
+            }
             ctx.notify(t!("Agent replied in chat {n}", n = index + 1));
+        } else {
+            self.chats[index].queue_scope = None;
         }
     }
 
@@ -1118,7 +1236,7 @@ impl AgentPane {
         match self.launch(index) {
             Ok(()) => {
                 let chat = &mut self.chats[index];
-                if chat.input.trim() == display.trim() {
+                if !chat.sending_queued && chat.input.trim() == display.trim() {
                     chat.input.clear();
                     chat.cursor = 0;
                     chat.draft_references.clear();
@@ -1131,6 +1249,7 @@ impl AgentPane {
 
     /// Asks the active chat to stop its reply. The partial reply is kept and marked.
     fn cancel_active(&mut self) -> bool {
+        self.active_chat_mut().queue_scope = None;
         match &self.active_chat().state {
             ChatState::Streaming { cancel, .. } => {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1247,6 +1366,9 @@ impl AgentPane {
         } else if let Some(handled) = self.card_key(key, ctx) {
             return handled;
         }
+        if self.suggestion_key(key, ctx) {
+            return Handled::Yes;
+        }
         let shift_or_alt = key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -1261,14 +1383,27 @@ impl AgentPane {
                     self.active_chat_mut().cursor = 0;
                 }
             }
-            KeyCode::Char(' ') if ctrl => ctx.run("agent.actions", vec![]),
+            KeyCode::Char(' ') if ctrl => {
+                self.suggestions.dismissed = false;
+                self.update_suggestions();
+                if self.suggestions.rows.is_empty() {
+                    ctx.run("agent.actions", vec![])
+                }
+            }
             KeyCode::Enter if !shift_or_alt && key.kind == KeyEventKind::Repeat => {
                 return Handled::Yes
             }
             KeyCode::Enter if shift_or_alt => self.insert('\n'),
             KeyCode::Enter => self.submit(ctx),
             KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.insert(c)
+                self.insert(c);
+                self.suggestions.dismissed = false;
+                if c == '@' && self.active_chat().input.split_whitespace().next_back() == Some("@")
+                {
+                    self.suggestions = Default::default();
+                    ctx.run("agent.file_candidates", vec![]);
+                }
+                self.update_suggestions();
             }
             KeyCode::Backspace => self.edit(|chat| {
                 if chat.cursor > 0 {
@@ -1287,6 +1422,11 @@ impl AgentPane {
             }),
             KeyCode::Home => self.edit(|chat| chat.cursor = line_start(&chat.input, chat.cursor)),
             KeyCode::End => self.edit(|chat| chat.cursor = line_end(&chat.input, chat.cursor)),
+            KeyCode::Up
+                if self.active_chat().input.is_empty() && !self.active_chat().queue.is_empty() =>
+            {
+                self.recall(ctx)
+            }
             KeyCode::Up => return self.up(),
             KeyCode::Down => self.edit(|chat| chat.cursor = move_line(&chat.input, chat.cursor, 1)),
             KeyCode::F(6)
@@ -1305,6 +1445,8 @@ impl AgentPane {
     /// Runs an edit of the active chat's input box.
     fn edit(&mut self, f: impl FnOnce(&mut Chat)) {
         f(self.active_chat_mut());
+        self.suggestions.dismissed = false;
+        self.update_suggestions();
     }
 
     fn insert(&mut self, c: char) {
@@ -1315,6 +1457,7 @@ impl AgentPane {
 
     /// Enter: asks the app to send the input (after expanding its mentions).
     fn submit(&mut self, ctx: &mut Ctx) {
+        self.suggestions = Default::default();
         let chat = self.active_chat();
         let text = chat.input.trim().to_string();
         // Only exact commands are local actions. Paths and prose remain literal prompts.
@@ -1341,7 +1484,13 @@ impl AgentPane {
             return;
         }
         if chat.is_busy() {
-            ctx.notify(t!("a reply is still running: Esc stops it"));
+            if !text.is_empty() || !chat.draft_references.is_empty() {
+                ctx.run("agent.enqueue", vec![chat.id.to_string()]);
+            }
+            return;
+        }
+        if text.is_empty() && chat.draft_references.is_empty() && !chat.queue.is_empty() {
+            self.recall(ctx);
             return;
         }
         if chat.draft_references.is_empty() {
@@ -1740,6 +1889,9 @@ impl Pane for AgentPane {
     }
 
     fn popup_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.suggestion_key(key, ctx) {
+            return Handled::Yes;
+        }
         if self.active_chat().run.batch.is_some()
             && key.modifiers == KeyModifiers::CONTROL
             && matches!(key.code, KeyCode::Char('s' | 'z'))
@@ -2028,6 +2180,7 @@ impl Pane for AgentPane {
             CardAction::Composer(_, action) => {
                 use composer::Action::*;
                 Some(vec![match action {
+                    Submit if self.active_chat().is_streaming() => t!("Queue message"),
                     Submit => t!("Send message"),
                     Stop => t!("Agent: stop reply"),
                     Add => t!("Add context…"),
@@ -2131,6 +2284,13 @@ impl Pane for AgentPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
+        if !self.suggestions.rows.is_empty() && self.token().is_some() {
+            return vec![
+                ("↑↓".into(), t!("choose")),
+                ("Tab".into(), t!("Accept suggestion")),
+                ("Esc".into(), t!("Back")),
+            ];
+        }
         let chat = self.active_chat();
         if let Some(batch) = &chat.run.batch {
             return batch::hints(chat, batch);
@@ -2202,6 +2362,17 @@ impl Pane for AgentPane {
                     provider: chat.provider.clone(),
                     model: chat.model.clone(),
                     effort: chat.effort.clone(),
+                    draft: if chat.run.reason_for.is_none() {
+                        chat.input.clone()
+                    } else {
+                        String::new()
+                    },
+                    queued: chat
+                        .queue
+                        .iter()
+                        .map(|(text, _)| text.clone())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
                     messages: trim_history(&chat.messages[..keep]),
                     view: settled(chat.view[view_from..].to_vec()),
                     log: chat.log.clone(),
@@ -2221,7 +2392,7 @@ impl Pane for AgentPane {
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_files();
         let mut streaming = false;
         for index in 0..self.chats.len() {
             while let ChatState::Streaming { rx, .. } = &self.chats[index].state {

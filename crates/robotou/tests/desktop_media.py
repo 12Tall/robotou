@@ -47,6 +47,11 @@ def verify(exe, home):
         x11.wait_for(lambda: contains(0), "missing paused video")
         time.sleep(1.8)
         assert contains(0), "unexpected autoplay"
+        x11.key("f")
+        time.sleep(.4)
+        x11.key("Escape")
+        time.sleep(.4)
+        assert contains(0), "first Escape should exit full screen without closing the tab"
         x11.key("space")
         x11.wait_for(lambda: contains(2), "Space did not advance video")
         x11.key("space")

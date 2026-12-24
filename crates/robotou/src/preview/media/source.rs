@@ -1,9 +1,12 @@
-//! Local files are streamed directly. SSH copies stay private and live only as long as the tab.
+//! Prefer confined random reads. Only old hosts require a temporary whole-file copy.
+use super::blocks::{Blocks, ReadBlock};
 use super::{
     playlist::{self, Entry, Playlist},
     ReadFile,
 };
+use robotou_core::scoped_fs::{EndpointPlatform, ScopedPath};
 use robotou_core::t;
+use std::sync::Arc;
 use std::{
     fs,
     io::Read,
@@ -18,6 +21,7 @@ pub(super) enum Loaded {
 pub(super) struct Track {
     pub source: String,
     pub network: bool,
+    pub blocks: Option<Arc<Blocks>>,
     _copy: Option<NamedTempFile>,
 }
 
@@ -58,6 +62,7 @@ pub(super) fn network(input: &str) -> Result<Track, String> {
     Ok(Track {
         source,
         network: true,
+        blocks: None,
         _copy: None,
     })
 }
@@ -68,6 +73,7 @@ fn local(path: &Path, copy: Option<NamedTempFile>) -> Result<Track, String> {
     Ok(Track {
         source: path.to_str().ok_or_else(unreadable)?.to_owned(),
         network: false,
+        blocks: None,
         _copy: copy,
     })
 }
@@ -85,12 +91,9 @@ fn relative(base: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(super) fn entry(base: &Path, remote: bool, name: &str) -> Result<Loaded, String> {
+pub(super) fn entry(base: &Path, name: &str) -> Result<Loaded, String> {
     if name.starts_with("https://") || name.starts_with("http://") {
         return network(name).map(Loaded::Track);
-    }
-    if remote {
-        return Err(t!("Open the referenced file from the SSH file tree."));
     }
     let path = relative(base, name)?;
     if matches!(format(&path), None | Some("playlist")) {
@@ -99,7 +102,11 @@ pub(super) fn entry(base: &Path, remote: bool, name: &str) -> Result<Loaded, Str
     local(&path, None).map(Loaded::Track)
 }
 
-pub(super) fn load(path: &Path, reader: Option<ReadFile>) -> Result<Loaded, String> {
+pub(super) fn load(
+    path: &Path,
+    reader: Option<ReadFile>,
+    remote: Option<&Remote>,
+) -> Result<Loaded, String> {
     let kind = format(path).ok_or_else(invalid)?;
     if kind == "playlist" {
         if reader.is_none() && !path.is_file() {
@@ -114,26 +121,31 @@ pub(super) fn load(path: &Path, reader: Option<ReadFile>) -> Result<Loaded, Stri
         let text = std::str::from_utf8(&data).map_err(|_| invalid())?;
         return match playlist::parse(text).map_err(|_| invalid())? {
             Playlist::Entries(entries) => Ok(Loaded::Entries(entries)),
-            Playlist::Hls if reader.is_some() => Err(t!(
-                "Open local HLS segments together or enter the stream URL."
-            )),
-            Playlist::Hls => {
-                // Never pass a workspace manifest to a network-enabled decoder. Only read
-                // the validated TS segments, with a single aggregate bound.
+            Playlist::Hls { init, segments } => {
+                // A manifest never goes to a network-enabled decoder. Every segment is validated.
                 let mut file = tempfile::Builder::new()
-                    .suffix(".m2ts")
+                    .suffix(if init.is_some() { ".mp4" } else { ".m2ts" })
                     .tempfile()
                     .map_err(|_| unreadable())?;
                 let mut left = 512_u64 * 1024 * 1024;
-                for line in text
-                    .trim_start_matches('\u{feff}')
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
-                {
-                    let src = fs::File::open(relative(path, line)?).map_err(|_| unreadable())?;
-                    let n = std::io::copy(&mut src.take(left + 1), &mut file)
-                        .map_err(|_| unreadable())?;
+                for line in init.into_iter().chain(segments) {
+                    let n = if let Some(host) = remote {
+                        use std::io::Write as _;
+                        let chunk = host
+                            .permit
+                            .read(&host.sibling(&line)?, left.min(32 << 20))
+                            .map_err(|_| unreadable())?;
+                        file.write_all(&chunk.bytes).map_err(|_| unreadable())?;
+                        chunk.bytes.len() as u64
+                    } else {
+                        if reader.is_some() {
+                            return Err(invalid());
+                        }
+                        let src =
+                            fs::File::open(relative(path, &line)?).map_err(|_| unreadable())?;
+                        std::io::copy(&mut src.take(left + 1), &mut file)
+                            .map_err(|_| unreadable())?
+                    };
                     left = left.checked_sub(n).ok_or_else(invalid)?;
                 }
                 local(&file.path().to_owned(), Some(file)).map(Loaded::Track)
@@ -161,4 +173,68 @@ pub(super) fn load(path: &Path, reader: Option<ReadFile>) -> Result<Loaded, Stri
         local(path, None)?
     };
     Ok(Loaded::Track(track))
+}
+
+pub(super) struct Remote {
+    pub permit: Arc<crate::remote_file_ops::FileWebPreviewPermit>,
+    pub scoped: ScopedPath,
+    pub platform: EndpointPlatform,
+}
+
+impl Remote {
+    fn sibling(&self, name: &str) -> Result<ScopedPath, String> {
+        let mut path = self.scoped.to_path_buf();
+        path.set_file_name(name);
+        ScopedPath::parse(&path, self.platform).map_err(|_| invalid())
+    }
+    pub fn load(&self, base: &Path, name: Option<&str>) -> Result<Loaded, String> {
+        let scoped = if let Some(name) = name {
+            let name = playlist::validate_m3u_source(name).map_err(|_| invalid())?;
+            if name.starts_with("https://") || name.starts_with("http://") {
+                return network(&name).map(Loaded::Track);
+            }
+            if matches!(format(Path::new(&name)), None | Some("playlist")) {
+                return Err(invalid());
+            }
+            self.sibling(&name)?
+        } else {
+            self.scoped.clone()
+        };
+        let path = name.map(Path::new).unwrap_or(base);
+        if format(path) != Some("playlist") {
+            let permit = self.permit.clone();
+            let file = scoped.clone();
+            let read: ReadBlock = Arc::new(move |offset| permit.media_block(&file, offset));
+            if let Some((first, stamp)) = read(0).map_err(|_| unreadable())? {
+                if first.is_empty() {
+                    return Err(unreadable());
+                }
+                let suffix = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(invalid)?;
+                return Ok(Loaded::Track(Track {
+                    source: format!("rtmedia://track.{suffix}"),
+                    network: false,
+                    blocks: Some(Arc::new(Blocks {
+                        read,
+                        first: first.into(),
+                        stamp,
+                    })),
+                    _copy: None,
+                }));
+            }
+        }
+        let permit = self.permit.clone();
+        load(
+            path,
+            Some(Arc::new(move |limit| {
+                permit
+                    .read(&scoped, limit)
+                    .map(|r| r.bytes)
+                    .map_err(std::io::Error::other)
+            })),
+            Some(self),
+        )
+    }
 }

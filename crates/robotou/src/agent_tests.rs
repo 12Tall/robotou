@@ -1797,3 +1797,50 @@ fn full_access_handles_pending_files_and_follow_up_commands_after_one_consent() 
     wait_for_text(&mut app, "[Approve all]");
     assert!(!fixture.root().join("later.txt").exists());
 }
+
+#[test]
+fn agent_composer_queue_sends_once_after_reply_and_preserves_new_input() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fake.push(Reply {
+        steps: vec![robotou_agent::testing::Step::Wait(rx)],
+        turn: turn(vec![Block::Text("ok".into())], StopReason::EndTurn, None),
+    });
+    fake.push(Reply::text(&["second response"]));
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "first");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    type_text(&mut app, "next");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        screen(&mut app).contains("Message queue"),
+        "{}",
+        screen(&mut app)
+    );
+    type_text(&mut app, "next");
+    tx.send(()).unwrap();
+    wait_idle(&mut app);
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(app.agent_pane().unwrap().chats()[0].input, "next");
+    assert!(screen(&mut app).contains("second response"));
+}
+
+#[test]
+fn agent_composer_at_matches_file_and_adds_without_sending() {
+    let fixture = Fixture::new();
+    let fake = Fake::new();
+    let mut app = agent_app(&fixture, &fake);
+    type_text(&mut app, "check @main.rs");
+    let start = Instant::now();
+    while !screen(&mut app).contains("src/main.rs") {
+        app.tick();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    let chat = &app.agent_pane().unwrap().chats()[0];
+    assert_eq!(chat.input, "check ");
+    assert_eq!(chat.draft_references.len(), 1);
+    assert!(fake.requests().is_empty());
+}

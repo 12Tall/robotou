@@ -55,6 +55,15 @@ pub const CAN_NETWORK_ADDRESSES: &str = "network-addresses-v1";
 
 /// [`Welcome::can`]: confined host file operations are available for previews and transfers.
 pub const CAN_SCOPED_FILES: &str = "scoped-files";
+pub const CAN_SCOPED_BLOCK: &str = "scoped-block-v1";
+pub const MEDIA_BLOCK: usize = 512 * 1024;
+/// Size, device, inode, modification and change timestamps (seconds and nanoseconds).
+pub type BlockStamp = [u64; 7];
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BlockOpened {
+    pub channel: u32,
+    pub stamp: BlockStamp,
+}
 /// A versioned draft can outlive any of its editing clients.
 pub const CAN_COLLAB: &str = "collab-v1";
 /// The host can confirm an earlier edit/save without resending it.
@@ -93,6 +102,8 @@ pub const CAN: &[&str] = &[
     #[cfg(unix)]
     CAN_NETWORK_ADDRESSES,
     CAN_SESSION_LABELS,
+    #[cfg(unix)]
+    CAN_SCOPED_BLOCK,
     CAN_SCOPED_FILES,
     crate::pixels::CAP,
     crate::pixels::PAN_CAP,
@@ -794,6 +805,12 @@ pub enum Op {
         root: String,
         path: String,
         limit: u64,
+    },
+    /// Fixed-size block or shorter final block. Only sent to a capable host.
+    ScopedBlock {
+        root: String,
+        path: String,
+        offset: u64,
     },
     /// One bounded set of visible image tiles, using the same scope as ScopedRead.
     ScopedImage {

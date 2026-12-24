@@ -1215,6 +1215,22 @@ impl RemoteFiles for ServerFiles {
             .map_err(|error| ScopedError::from_io(error, false))
     }
 
+    fn scoped_block(
+        &self,
+        path: &ScopedPath,
+        offset: u64,
+    ) -> Result<Option<(Vec<u8>, robotou_server::proto::BlockStamp)>, ScopedError> {
+        let path = wire_path(path);
+        self.link
+            .with(|client| {
+                if !client.can(robotou_server::proto::CAN_SCOPED_BLOCK) {
+                    return Ok(None);
+                }
+                client.scoped_block(&self.root, &path, offset).map(Some)
+            })
+            .map_err(|e| ScopedError::from_io(e, false))
+    }
+
     fn scoped_image(
         &self,
         path: &ScopedPath,

@@ -228,6 +228,68 @@ fn severity_word(severity: Severity) -> &'static str {
 }
 
 impl App {
+    pub(crate) fn agent_file_candidates(&mut self, selected: Option<&str>) {
+        if (self.desk.explicit_agent_target() || self.remote.workspace.is_some())
+            && !self.agent_pane().is_some_and(|p| p.remote_access())
+        {
+            return;
+        }
+        if let Some(path) = selected {
+            if let Err((_, error)) = self.add_paths_to_agent_draft(&[self.files_root().join(path)])
+            {
+                self.notify(error.to_string());
+            }
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(p) = self.shell_pane() {
+            p.suggest_files(rx);
+        }
+        if let Some(ws) = &self.remote.workspace {
+            let mut names = ws
+                .copies
+                .entries
+                .keys()
+                .take(5000)
+                .cloned()
+                .collect::<Vec<_>>();
+            names.sort();
+            let _ = tx.send(names);
+        } else {
+            let files = self.listed_files();
+            std::thread::spawn(move || {
+                if let Ok(paths) = files.list_files(5000) {
+                    let _ = tx.send(paths.into_iter().map(|p| p.as_str().to_owned()).collect());
+                }
+            });
+        }
+    }
+
+    pub(crate) fn process_agent_queue(&mut self, id: u64, enqueue: bool) {
+        if self.agent_pane().map(|p| p.shell_chat()) != Some(id) {
+            return;
+        }
+        self.ensure_agent_command_link(id);
+        let scope = if self.desk.parked {
+            None
+        } else {
+            self.shell_scope(id).ok().map(|s| s.0)
+        };
+        let Some(pane) = self.shell_pane() else {
+            return;
+        };
+        if enqueue {
+            if let Err(error) = pane.enqueue(scope) {
+                self.notify(error);
+            }
+        } else if let Some((text, refs)) = pane.next_queued(scope) {
+            self.send_to_agent(text, refs);
+            if let Some(pane) = self.shell_pane() {
+                pane.finish_queued();
+            }
+        }
+    }
+
     /// Sends a message of the agent. Its mentions are expanded first; a mention that cannot be
     /// read is reported and nothing is sent. Otherwise the agent pane gets the expanded message.
     pub(crate) fn send_to_agent(&mut self, text: String, references: Vec<AgentDraftReference>) {

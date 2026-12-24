@@ -158,6 +158,15 @@ pub trait RemoteFiles: FileSystemBackend {
         Err(scoped_host_too_old())
     }
 
+    /// Only absent capability allows a bounded whole-file fallback.
+    fn scoped_block(
+        &self,
+        _path: &ScopedPath,
+        _offset: u64,
+    ) -> Result<Option<(Vec<u8>, robotou_server::proto::BlockStamp)>, ScopedError> {
+        Ok(None)
+    }
+
     /// None requests the legacy bounded file path. Never fall back on access errors.
     fn scoped_image(
         &self,

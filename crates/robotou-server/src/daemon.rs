@@ -2423,6 +2423,25 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             });
             Ok(())
         }
+        #[cfg(unix)]
+        Op::ScopedBlock { root, path, offset } => {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(
+                move || match crate::scoped_files::block(&root, &path, offset) {
+                    Ok((bytes, stamp)) => send_scoped_bytes(&conn, rid, bytes, |channel| {
+                        crate::proto::BlockOpened { channel, stamp }
+                    }),
+                    Err(e) => {
+                        let _ = conn.reply(&io_error(rid, &e));
+                    }
+                },
+            );
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        Op::ScopedBlock { .. } => {
+            conn.reply(&io_error(rid, &io::Error::from(io::ErrorKind::Unsupported)))
+        }
         Op::ScopedRead { root, path, limit } => {
             let conn = Arc::clone(conn);
             std::thread::spawn(move || scoped_download(&conn, rid, &root, &path, limit));
