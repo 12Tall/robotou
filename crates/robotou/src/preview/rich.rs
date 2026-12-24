@@ -13,6 +13,7 @@ use ratatui::style::{Color, Style};
 use robotou_core::{t, Ctx, Handled, Pane, PaneKind};
 
 use super::{hosts::ReadFile, FILE_LIMIT};
+mod live;
 
 const MAX_PIXELS: usize = 16_000_000;
 const MAX_HEADER: u64 = 256 * 1024;
@@ -28,6 +29,9 @@ enum Kind {
     Pdf,
 }
 
+pub(crate) fn is_markdown(path: &Path) -> bool {
+    matches!(Kind::for_path(path), Ok(Kind::Markdown))
+}
 impl Kind {
     fn for_path(path: &Path) -> Result<Self, String> {
         match path
@@ -62,6 +66,30 @@ struct Link {
     h: u32,
     anchor: Option<u32>,
 }
+impl Picture {
+    fn link_at(&self, column: u16, row: u16, top: u32) -> Option<usize> {
+        let (cw, ch) = robotou_core::graphics::cell_size()?;
+        let x = u32::from(column) * u32::from(cw);
+        let y = (u32::from(row) * u32::from(ch)).saturating_add(top);
+        self.links
+            .iter()
+            .enumerate()
+            .filter_map(|(index, link)| {
+                let w = x
+                    .saturating_add(cw.into())
+                    .min(link.x.saturating_add(link.w))
+                    .saturating_sub(x.max(link.x));
+                let h = y
+                    .saturating_add(ch.into())
+                    .min(link.y.saturating_add(link.h))
+                    .saturating_sub(y.max(link.y));
+                (w > 0 && h > 0).then_some((index, w * h))
+            })
+            .max_by_key(|(_, area)| *area)
+            .map(|(index, _)| index)
+    }
+}
+
 struct Picture {
     anchors: std::collections::HashMap<String, u32>,
     links: Vec<Link>,
@@ -112,8 +140,9 @@ impl Snapshot {
         data: Arc<[u8]>,
         request: RenderRequest,
         images: Option<(Arc<ImageCache>, robotou_core::graphics::MailImages)>,
+        events: Option<Receiver<serde_json::Value>>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&cancel);
         std::thread::spawn(move || {
@@ -128,6 +157,12 @@ impl Snapshot {
             } else {
                 data
             };
+            if let Some(events) = events {
+                if let Err(error) = live::run(data, request, &stopped, events, tx.clone()) {
+                    let _ = tx.send(Err(error));
+                }
+                return;
+            }
             let result = rasterize(kind, data, request, &stopped);
             let _ = tx.send(result);
         });
@@ -158,6 +193,7 @@ pub(crate) struct RichPane {
     load: Option<Receiver<Result<Vec<u8>, String>>>,
     data: Option<Arc<[u8]>>,
     snapshot: Option<Snapshot>,
+    live: Option<live::Live>,
     picture: Option<Picture>,
     rendered_request: Option<RenderRequest>,
     resize: Option<(RenderRequest, Instant)>,
@@ -233,6 +269,7 @@ impl RichPane {
             load: None,
             data: None,
             snapshot: None,
+            live: None,
             picture: None,
             rendered_request: None,
             resize: None,
@@ -357,11 +394,19 @@ impl RichPane {
             } else {
                 self.kind
             };
-            self.snapshot = Some(Snapshot::start(kind, data.clone(), request, cache));
+            let events = (kind == Kind::ScriptedHtml).then(|| {
+                let (live, events) = live::Live::new();
+                self.live = Some(live);
+                events
+            });
+            self.snapshot = Some(Snapshot::start(kind, data.clone(), request, cache, events));
         }
     }
 
     fn cancel_render(&mut self) {
+        if self.live.take().is_some() {
+            self.rendered_request = None;
+        }
         self.resize = None;
         if let Some(snapshot) = self.snapshot.take() {
             snapshot.stop();
@@ -388,6 +433,10 @@ impl RichPane {
     }
 
     fn jump_to(&mut self, y: u32) {
+        if let Some(live) = &self.live {
+            live.send(serde_json::json!({"t":"jump","y":y}));
+            return;
+        }
         if let Some(picture) = self
             .picture
             .as_ref()
@@ -482,6 +531,13 @@ impl RichPane {
                 true,
             );
         }
+        if cfg!(feature = "desktop") && self.path.as_deref().is_some_and(is_markdown) {
+            add(
+                format!(" v {} ", t!("Visual edit")),
+                Some(KeyCode::Char('v')),
+                true,
+            );
+        }
         if offer_scripts {
             let label = if self.scripts_disabled {
                 t!("Run scripts")
@@ -542,7 +598,7 @@ impl RichPane {
                 format!(" F5 {} ", t!("Render again"))
             },
             Some(KeyCode::F(5)),
-            self.data.is_some() && self.snapshot.is_none(),
+            self.data.is_some() && (self.snapshot.is_none() || self.live.is_some()),
         );
         if max_scroll > 0 {
             add(" ↑ ".into(), Some(KeyCode::PageUp), self.scroll > 0);
@@ -555,6 +611,9 @@ impl RichPane {
     }
 
     fn follow(&mut self, index: usize, ctx: &mut Ctx) {
+        if self.check_lock() {
+            return;
+        }
         if self.memo {
             self.clear_link();
         }
@@ -564,7 +623,11 @@ impl RichPane {
         if let Some(y) = link.anchor {
             self.jump_to(y);
         } else if !link.href.starts_with('#') {
-            if self.memo {
+            if self.mail_generation.is_some() {
+                if !robotou_core::links::open_in_system_browser(&link.href) {
+                    ctx.notify(t!("Cannot open this web link."));
+                }
+            } else if self.memo {
                 ctx.run("file.follow_memo_link", vec![link.href.clone()]);
             } else if let Some(path) = &self.path {
                 ctx.run(
@@ -602,6 +665,21 @@ pub(crate) fn mail_body(
 
 #[cfg(feature = "mail")]
 impl robotou_core::graphics::HtmlBody for RichPane {
+    fn link_at(
+        &self,
+        column: u16,
+        row: u16,
+        top: usize,
+    ) -> Option<robotou_core::graphics::HtmlLink> {
+        use robotou_core::graphics::HtmlLink;
+        let picture = self.picture.as_ref()?;
+        let link = &picture.links[picture.link_at(column, row, top.try_into().ok()?)?];
+        Some(match link.anchor {
+            Some(y) => HtmlLink::Anchor(y as usize),
+            None => HtmlLink::Url(link.href.clone()),
+        })
+    }
+
     fn tick(&mut self) -> bool {
         Pane::tick(self)
     }
@@ -728,10 +806,54 @@ impl Pane for RichPane {
         );
     }
 
+    fn wants_esc(&self) -> bool {
+        self.live.as_ref().is_some_and(live::Live::focus)
+    }
+
+    fn popup_key(&mut self, key: KeyEvent, _: &mut Ctx) -> Handled {
+        if let Some(live) = self.live.as_mut().filter(|l| l.focus()) {
+            return live.key(key);
+        }
+        Handled::No
+    }
+
+    fn popup_paste(&mut self, text: &str, ctx: &mut Ctx) -> Handled {
+        if let Some(live) = self.live.as_ref().filter(|l| l.focus()) {
+            if text.len() <= 4096 {
+                live.send(serde_json::json!({"t":"paste","text":text}));
+            } else {
+                ctx.notify(t!("Paste up to 4 KiB at a time in an HTML preview."));
+            }
+            return Handled::Yes;
+        }
+        Handled::No
+    }
+
     fn handle_key(&mut self, key: KeyEvent, ctx: &mut Ctx) -> Handled {
+        let scroll = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+        );
+        let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && !self.has_links();
+        if let Some(live) = self
+            .live
+            .as_mut()
+            .filter(|live| live.focus() || scroll || tab)
+        {
+            if live.key(key) == Handled::Yes {
+                return Handled::Yes;
+            }
+        }
         let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
         match key.code {
-            KeyCode::Tab | KeyCode::BackTab if self.path.is_some() || self.memo => {
+            KeyCode::Tab | KeyCode::BackTab
+                if self.path.is_some() || self.memo || self.mail_generation.is_some() =>
+            {
                 let Some(p) = &self.picture else {
                     return Handled::No;
                 };
@@ -762,6 +884,15 @@ impl Pane for RichPane {
                 self.image_cache = Some(Default::default());
                 self.invalidate();
             }
+            #[cfg(feature = "desktop")]
+            KeyCode::Char('v')
+                if key.modifiers.is_empty() && self.path.as_deref().is_some_and(is_markdown) =>
+            {
+                ctx.run(
+                    "file.edit_markdown",
+                    vec![self.path.as_ref().unwrap().to_string_lossy().into_owned()],
+                );
+            }
             KeyCode::Char('e') if key.modifiers.is_empty() && self.kind != Kind::Pdf => {
                 let Some(path) = &self.path else {
                     return Handled::No;
@@ -787,7 +918,11 @@ impl Pane for RichPane {
             )),
             KeyCode::Left | KeyCode::Char('[') => self.turn(-1),
             KeyCode::Right | KeyCode::Char(']') => self.turn(1),
-            KeyCode::F(5) if self.data.is_some() && self.snapshot.is_none() => self.invalidate(),
+            KeyCode::F(5)
+                if self.data.is_some() && (self.snapshot.is_none() || self.live.is_some()) =>
+            {
+                self.invalidate()
+            }
             _ => return Handled::No,
         }
         Handled::Yes
@@ -795,6 +930,29 @@ impl Pane for RichPane {
 
     fn handle_mouse(&mut self, event: MouseEvent, ctx: &mut Ctx) -> Handled {
         let line = robotou_core::graphics::cell_size().map_or(24, |(_, height)| u32::from(height));
+        if let Some(live) = &mut self.live {
+            let pressed = event.kind == MouseEventKind::Down(MouseButton::Left);
+            if pressed && event.row == 0 {
+                live.blur();
+            } else {
+                if pressed {
+                    self.selected_link = None;
+                    // Only a physical click can request workspace navigation.
+                    // Hash links remain in the page so its own handlers run.
+                    let link = self.picture.as_ref().and_then(|pic| {
+                        let i = pic.link_at(event.column, event.row - 1, 0)?;
+                        (!pic.links[i].href.starts_with('#')).then_some(i)
+                    });
+                    if let Some(i) = link {
+                        if !ctx.double_click() {
+                            self.follow(i, ctx);
+                        }
+                        return Handled::Yes;
+                    }
+                }
+                return live.mouse(event, ctx.double_click());
+            }
+        }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) if event.row == 0 => {
                 if let Some(key) = self
@@ -806,19 +964,14 @@ impl Pane for RichPane {
                     return self.handle_key(key.into(), ctx);
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if self.path.is_some() || self.memo => {
-                if let (Some(pic), Some((cw, ch))) =
-                    (&self.picture, robotou_core::graphics::cell_size())
-                {
-                    let x = u32::from(event.column) * u32::from(cw);
-                    let y = u32::from(event.row.saturating_sub(1)) * u32::from(ch) + self.scroll;
-                    if let Some(i) = pic.links.iter().position(|l| {
-                        x < l.x.saturating_add(l.w)
-                            && x + u32::from(cw) > l.x
-                            && y < l.y.saturating_add(l.h)
-                            && y + u32::from(ch) > l.y
+            MouseEventKind::Down(MouseButton::Left)
+                if self.path.is_some() || self.memo || self.mail_generation.is_some() =>
+            {
+                if !ctx.double_click() {
+                    if let Some(index) = self.picture.as_ref().and_then(|pic| {
+                        pic.link_at(event.column, event.row.saturating_sub(1), self.scroll)
                     }) {
-                        self.follow(i, ctx);
+                        self.follow(index, ctx);
                     }
                 }
             }
@@ -832,6 +985,10 @@ impl Pane for RichPane {
     fn set_preview_visible(&mut self, visible: bool) {
         if visible {
             self.hidden_since = None;
+            return;
+        }
+        if self.live.is_some() {
+            self.discard_pixels();
             return;
         }
         self.cancel_render();
@@ -890,7 +1047,17 @@ impl Pane for RichPane {
             .map(|snapshot| (snapshot.request, snapshot.rx.try_recv()));
         match rendered {
             Some((request, Ok(Ok(picture)))) => {
-                self.selected_link = None;
+                if self.live.is_none()
+                    || self.selected_link.is_some_and(|i| {
+                        self.picture
+                            .as_ref()
+                            .and_then(|p| p.links.get(i))
+                            .map(|l| &l.href)
+                            != picture.links.get(i).map(|l| &l.href)
+                    })
+                {
+                    self.selected_link = None;
+                }
                 self.page_count = picture.pages;
                 let anchor = self
                     .fragment
@@ -901,7 +1068,9 @@ impl Pane for RichPane {
                 }
                 self.picture = Some(picture);
                 self.rendered_request = Some(request);
-                self.snapshot = None;
+                if self.live.is_none() {
+                    self.snapshot = None;
+                }
                 self.scroll = self.scroll.min(self.max_scroll());
                 if let Some(top) = anchor {
                     self.jump_to(top);
@@ -925,14 +1094,20 @@ impl Pane for RichPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
+        if self.wants_esc() {
+            return vec![
+                ("Esc".into(), t!("Return to preview controls")),
+                ("F5".into(), t!("Render again")),
+            ];
+        }
         let mut hints = vec![
             ("↑/↓".into(), t!("Scroll document")),
             ("F5".into(), t!("Render again")),
         ];
+        if (self.path.is_some() || self.mail_generation.is_some()) && self.has_links() {
+            hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
+        }
         if self.path.is_some() && self.kind != Kind::Pdf {
-            if self.has_links() {
-                hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
-            }
             hints.insert(0, ("e".into(), t!("Edit source")));
             if self.script_document() {
                 hints.push((
@@ -952,6 +1127,9 @@ impl Pane for RichPane {
     }
 
     fn status(&self) -> Option<String> {
+        if self.live.as_ref().is_some_and(live::Live::focus) {
+            return Some(t!("Interactive HTML · Esc returns to preview controls"));
+        }
         if let Some(l) = self
             .selected_link
             .and_then(|i| self.picture.as_ref()?.links.get(i))
@@ -974,7 +1152,11 @@ impl Pane for RichPane {
                 t!("←/→ change page · ↑/↓ scroll · F5 reload")
             ))
         } else {
-            Some(t!("read only · ↑/↓ scroll · F5 reload"))
+            Some(if self.live.is_some() {
+                t!("Click to interact · F5 reload")
+            } else {
+                t!("read only · ↑/↓ scroll · F5 reload")
+            })
         }
     }
 
@@ -1012,6 +1194,18 @@ fn renderer() -> std::io::Result<Command> {
         child.creation_flags(0x08000000);
     }
     Ok(child)
+}
+
+fn terminate(child: &mut std::process::Child) {
+    // This worker owns an isolated group. Reap Poppler and WebKit
+    // helpers too, before the child PID can be reused.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{kill_process_group, Pid, Signal};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn rasterize(
@@ -1056,15 +1250,7 @@ fn rasterize(
     });
     loop {
         if cancel.load(Ordering::Acquire) || started.elapsed() > Duration::from_secs(35) {
-            // This worker owns an isolated group. Reap Poppler and WebKit
-            // helpers too, before the child PID can be reused.
-            #[cfg(target_os = "linux")]
-            {
-                use rustix::process::{kill_process_group, Pid, Signal};
-                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate(&mut child);
             return Err(t!("Rich preview stopped."));
         }
         match child.try_wait() {
@@ -1120,6 +1306,15 @@ fn rasterize(
 fn read_picture(input: impl Read) -> Result<Picture, String> {
     let invalid = || t!("Rich preview returned invalid pixels.");
     let mut reader = BufReader::new(input);
+    let picture = read_frame(&mut reader)?;
+    if !reader.fill_buf().map_err(|_| invalid())?.is_empty() {
+        return Err(invalid());
+    }
+    Ok(picture)
+}
+
+fn read_frame(reader: &mut impl BufRead) -> Result<Picture, String> {
+    let invalid = || t!("Rich preview returned invalid pixels.");
     let mut line = Vec::new();
     reader
         .by_ref()
@@ -1147,9 +1342,6 @@ fn read_picture(input: impl Read) -> Result<Picture, String> {
         .ok_or_else(|| t!("Rich preview returned too many pixels."))?;
     let mut rgba = vec![0; len];
     reader.read_exact(&mut rgba).map_err(|_| invalid())?;
-    if !reader.fill_buf().map_err(|_| invalid())?.is_empty() {
-        return Err(invalid());
-    }
     Ok(Picture {
         anchors: serde_json::from_value(header["anchors"].clone()).unwrap_or_default(),
         links: serde_json::from_value(header["links"].clone()).unwrap_or_default(),
@@ -1167,7 +1359,7 @@ impl crate::app::App {
                 || robotou_core::links::preview_image_mime(path).is_some())
     }
 
-    pub(super) fn focus_preview_editor(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn focus_preview_editor(&mut self, path: &Path) -> Result<(), String> {
         if !self.allow_leave_focused() {
             return Err(t!("Not available now"));
         }
@@ -1548,6 +1740,32 @@ mod tests {
         pane.rendered_request = Some((800, 480, 1));
         pane.scroll = 120;
         pane
+    }
+
+    #[test]
+    fn live_html_keeps_typing_in_the_page_and_releases_it_when_hidden() {
+        let mut pane = ready_page();
+        pane.path = Some("demo.html".into());
+        let (live, inputs) = live::Live::new();
+        pane.live = Some(live);
+        let mut ctx = Ctx::new();
+        assert_eq!(pane.handle_key(KeyCode::Tab.into(), &mut ctx), Handled::Yes);
+        assert!(pane.wants_esc());
+        assert_eq!(inputs.try_recv().unwrap()["key"], "Tab");
+        for c in ['e', 'i', 'j'] {
+            assert_eq!(
+                pane.popup_key(KeyCode::Char(c).into(), &mut ctx),
+                Handled::Yes
+            );
+            assert_eq!(inputs.try_recv().unwrap()["key"], c.to_string());
+        }
+        assert!(ctx.take_requests().is_empty());
+        assert!(!pane.scripts_disabled);
+        assert_eq!(pane.popup_key(KeyCode::Esc.into(), &mut ctx), Handled::Yes);
+        assert!(!pane.wants_esc());
+        pane.set_preview_visible(false);
+        assert!(pane.picture.is_none() && pane.live.is_none() && pane.rendered_request.is_none());
+        assert_eq!(inputs.into_iter().count(), 2);
     }
 
     #[test]

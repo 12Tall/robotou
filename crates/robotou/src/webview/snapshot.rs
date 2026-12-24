@@ -36,13 +36,53 @@ pub(super) fn measure(width: u32, page: u32) -> String {
         .replace("PAGE_NUMBER", &page.to_string())
 }
 
+// Only the application writes this pipe. No JS IPC handler or file server is
+// registered. The page only sees DOM events, never a reference to the host.
+pub(super) fn read_inputs(mut deliver: impl FnMut(Option<String>) -> bool + Send + 'static) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if input.by_ref().take(65536).read_line(&mut line).is_err() || !line.ends_with('\n') {
+                break;
+            }
+            let Ok(events) = serde_json::from_str::<Vec<serde_json::Value>>(&line) else {
+                break;
+            };
+            if events.len() > 32 || !deliver(Some(serde_json::to_string(&events).unwrap())) {
+                break;
+            }
+        }
+        deliver(None);
+    });
+}
+
+pub(super) fn live_script(events: &str) -> String {
+    format!("({})({events})", include_str!("live.js"))
+}
+
 #[cfg(any(windows, target_os = "macos"))]
-pub(super) fn run(source: &str, width: u32, height: u32, page: u32, scripts: bool) -> Result<()> {
-    super::portable::preview(document(source, scripts), width, height, page)
+pub(super) fn run(
+    source: &str,
+    width: u32,
+    height: u32,
+    page: u32,
+    scripts: bool,
+    live: bool,
+) -> Result<()> {
+    super::portable::preview(document(source, scripts), width, height, page, live)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn run(source: &str, width: u32, height: u32, page: u32, scripts: bool) -> Result<()> {
+pub(super) fn run(
+    source: &str,
+    width: u32,
+    height: u32,
+    page: u32,
+    scripts: bool,
+    live: bool,
+) -> Result<()> {
     gtk::init()?;
     let window = gtk::OffscreenWindow::new();
     let stride = (15_000_000 / width).min(10_000);
@@ -57,57 +97,133 @@ pub(super) fn run(source: &str, width: u32, height: u32, page: u32, scripts: boo
         .with_navigation_handler(|url| url == "about:blank")
         .build_gtk(&window)?;
     let web = configure(&wry, scripts)?;
+    if live {
+        // Keep the isolated world alive across WebKit evaluations so pointer
+        // capture and the mutation observer survive separate input frames.
+        use webkit2gtk::{
+            UserContentInjectedFrames, UserContentManagerExt, UserScript, UserScriptInjectionTime,
+        };
+        web.user_content_manager()
+            .context("missing content manager")?
+            .add_script(&UserScript::for_world(
+                "globalThis.__robotouPreviewState = {dirty:true};",
+                UserContentInjectedFrames::TopFrame,
+                UserScriptInjectionTime::Start,
+                "robotou-measure",
+                &[],
+                &[],
+            ));
+    }
     web.set_zoom_level(1.0 / f64::from(scale));
     let done = Rc::new(Cell::new(false));
-    let success = done.clone();
     let started = Cell::new(false);
+    let ready = Rc::new(Cell::new(false));
+    if live {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        read_inputs(move |event| tx.send(event).is_ok());
+        let ready = ready.clone();
+        let web = web.clone();
+        glib::timeout_add_local(Duration::from_millis(12), move || {
+            if ready.get() {
+                match rx.try_recv() {
+                    Ok(Some(events)) => {
+                        ready.set(false);
+                        capture(&web, live_script(&events), width, true, ready.clone());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    _ => {
+                        gtk::main_quit();
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    let success = done.clone();
     web.connect_load_changed(move |web, event| {
         if event != LoadEvent::Finished || started.replace(true) {
             return;
         }
         let web = web.clone();
-        let success = success.clone();
+        let result = if live { ready.clone() } else { success.clone() };
         let delay = if scripts { 150 } else { 0 };
         glib::timeout_add_local_once(Duration::from_millis(delay), move || {
-            let script = measure(width, page);
-            let settings = WebViewExt::settings(&web).unwrap();
-            // Measurement uses a separate script world. Markup stays disabled
-            // for mail, Markdown, memos and scriptless HTML.
-            settings.set_enable_javascript(true);
-            let target = web.clone();
-            web.evaluate_javascript(
-                &script,
-                Some("robotou-measure"),
-                None,
-                gio::Cancellable::NONE,
-                move |result| {
-                    settings.set_enable_javascript(false);
-                    let Ok(value) = result else {
-                        gtk::main_quit();
-                        return;
-                    };
-                    let metrics = value.to_str();
-                    target.snapshot(
-                        SnapshotRegion::FullDocument,
-                        SnapshotOptions::NONE,
-                        gio::Cancellable::NONE,
-                        move |result| {
-                            if let Ok(surface) = result {
-                                success.set(emit(surface, &metrics, width as usize).is_ok());
-                            }
-                            gtk::main_quit();
-                        },
-                    );
-                },
-            );
+            let script = if live {
+                live_script("[]")
+            } else {
+                measure(width, page)
+            };
+            capture(&web, script, width, live, result);
         });
     });
     window.show_all();
     wry.load_html(&document(source, scripts))?;
-    glib::timeout_add_seconds_local_once(20, gtk::main_quit);
+    if !live {
+        glib::timeout_add_seconds_local_once(20, gtk::main_quit);
+    }
     gtk::main();
-    ensure!(done.get(), "WebKit did not produce a snapshot");
+    ensure!(live || done.get(), "WebKit did not produce a snapshot");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn capture(
+    web: &webkit2gtk::WebView,
+    script: String,
+    width: u32,
+    live: bool,
+    ready: Rc<Cell<bool>>,
+) {
+    let settings = WebViewExt::settings(web).unwrap();
+    // Measurement and input run in an isolated world. Static previews
+    // continue to have page JavaScript disabled.
+    settings.set_enable_javascript(true);
+    let target = web.clone();
+    web.evaluate_javascript(
+        &script,
+        Some("robotou-measure"),
+        None,
+        gio::Cancellable::NONE,
+        move |result| {
+            if !live {
+                settings.set_enable_javascript(false);
+            }
+            let Ok(value) = result else {
+                gtk::main_quit();
+                return;
+            };
+            let metrics = value.to_str();
+            if live && metrics.is_empty() {
+                if io::stdout()
+                    .write_all(b"\n")
+                    .and_then(|_| io::stdout().flush())
+                    .is_err()
+                {
+                    gtk::main_quit();
+                }
+                ready.set(true);
+                return;
+            }
+            target.snapshot(
+                if live {
+                    SnapshotRegion::Visible
+                } else {
+                    SnapshotRegion::FullDocument
+                },
+                SnapshotOptions::NONE,
+                gio::Cancellable::NONE,
+                move |result| {
+                    let ok =
+                        result.is_ok_and(|surface| emit(surface, &metrics, width as usize).is_ok());
+                    ready.set(ok);
+                    if !live || !ok {
+                        gtk::main_quit();
+                    }
+                },
+            );
+        },
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -168,7 +284,7 @@ pub(super) fn write_header(
         .filter(|(name, _)| name.len() <= 384)
         .collect();
     links.truncate(256);
-    links.retain(|l| l["href"].as_str().is_some_and(|s| s.len() <= 384));
+    links.retain(|l| l["href"].as_str().is_some_and(|s| s.len() <= 8192));
     loop {
         let header = serde_json::to_vec(
             &json!({"width":width,"height":height,"pages":pages,"links":links,"anchors":anchors}),

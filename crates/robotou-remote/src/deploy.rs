@@ -1,10 +1,11 @@
 //! Puts robotou's terminal server on a host (M7.6-4), once the user asked for it: the binary goes
-//! over SFTP to a temporary name in `~/.robotou/bin`, its SHA-256 is checked on the host, it must
+//! via a verified host download or SFTP to a temporary name in `~/.robotou/bin`, its SHA-256 is checked on the host, it must
 //! answer `server status` there, and only then is it renamed into place. Nothing runs as root and
 //! nothing outside `~/.robotou` is touched. Where the binary comes from (a release download,
 //! checked against the release's own digest) is the caller's business.
 
 mod delta;
+mod download;
 pub use delta::serve as serve_delta;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +95,75 @@ pub fn install_with(
     cancel: &AtomicBool,
     uploaded: &mut dyn FnMut(u64, u64),
 ) -> Result<String, String> {
+    install_package(
+        transport,
+        open,
+        destination,
+        home,
+        windows,
+        Package::Upload {
+            binary,
+            sha256,
+            uploaded,
+        },
+        cancel,
+    )?
+    .ok_or_else(|| t!("stopped"))
+}
+
+/// Try the client's pinned release on the host. None requests an SFTP fallback.
+/// Cancellation or a failed final rename must never start another transfer.
+#[allow(clippy::too_many_arguments)]
+pub fn install_direct(
+    transport: &dyn Transport,
+    open: impl FnOnce() -> Result<Sftp, SftpError>,
+    destination: &str,
+    home: &str,
+    windows: bool,
+    url: &str,
+    sha256: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    install_package(
+        transport,
+        open,
+        destination,
+        home,
+        windows,
+        Package::Download { url, sha256 },
+        cancel,
+    )
+}
+
+enum Package<'a> {
+    Upload {
+        binary: &'a [u8],
+        sha256: &'a str,
+        uploaded: &'a mut dyn FnMut(u64, u64),
+    },
+    Download {
+        url: &'a str,
+        sha256: &'a str,
+    },
+}
+
+fn install_package(
+    transport: &dyn Transport,
+    open: impl FnOnce() -> Result<Sftp, SftpError>,
+    destination: &str,
+    home: &str,
+    windows: bool,
+    package: Package<'_>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(t!("stopped"))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     if !home.starts_with('/') {
         return Err(t!("the host did not say where its home folder is"));
     }
@@ -125,64 +195,74 @@ pub fn install_with(
                 .map_err(|e| t!("cannot create {folder} on the host: {e}", folder, e))?;
         }
     }
-    // This role is served by the installed executable, independently of any live daemon.
-    // An old build that does not know delta-v1 simply gets a normal upload.
-    let check_cancel = || {
-        if cancel.load(Ordering::Relaxed) {
-            Err(t!("stopped"))
-        } else {
-            Ok(())
+    let direct = matches!(&package, Package::Download { .. });
+    let prepared = match package {
+        Package::Download { url, sha256 } => {
+            let archive = format!("{dir}/.robotou.archive-{nonce}");
+            let result = host.download(&archive, &temp, url, sha256);
+            let _ = sftp.client().remove(&archive);
+            result
         }
-    };
-    check_cancel()?;
-    let candidate = if (delta::MIN..=delta::LIMIT).contains(&binary.len())
-        && client
-            .lstat(&path)
-            .is_ok_and(|a| a.is_file() && a.size.is_some_and(|s| s <= delta::LIMIT as u64))
-    {
-        host.delta(&path, None)
-            .and_then(|index| delta::plan(&index, binary, cancel))
-    } else {
-        None
-    };
-    check_cancel()?;
-    let mut send = |sftp: &mut Sftp, name: &str, data: &[u8]| {
-        let size = data.len() as u64;
-        uploaded(0, size);
-        check_cancel()?;
-        sftp.client()
-            .write_file_with(name, data, 0o600, true, &mut |done| {
-                uploaded(done, size);
-                !cancel.load(Ordering::Relaxed)
-            })
-            .map_err(|e| t!("cannot upload to {temp}: {e}", temp = name, e))
-    };
-    let mut staged = false;
-    if let Some(patch) = candidate {
-        let patch_name = format!("{dir}/.robotou.delta-{nonce}");
-        send(&mut sftp, &patch_name, &patch)?;
-        let client = sftp.client();
-        let applied = !cancel.load(Ordering::Relaxed) && host.delta(&path, Some(&nonce)).is_some();
-        let _ = client.remove(&patch_name);
-        if applied && !cancel.load(Ordering::Relaxed) && host.check_digest(&temp, sha256).is_ok() {
-            staged = true;
-        } else {
-            let _ = client.remove(&temp);
-        }
-    }
-    if !staged {
-        check_cancel()?;
-        send(&mut sftp, &temp, binary)?;
-    }
-    let client = sftp.client();
-    let checked = check_cancel()
-        .and_then(|()| {
-            if staged {
+        Package::Upload {
+            binary,
+            sha256,
+            uploaded,
+        } => {
+            (|| {
+                // This role is served by the installed executable, independently of any live daemon.
+                // An old build that does not know delta-v1 simply gets a normal upload.
+                check_cancel()?;
+                let candidate = if (delta::MIN..=delta::LIMIT).contains(&binary.len())
+                    && sftp.client().lstat(&path).is_ok_and(|a| {
+                        a.is_file() && a.size.is_some_and(|s| s <= delta::LIMIT as u64)
+                    }) {
+                    host.delta(&path, None)
+                        .and_then(|index| delta::plan(&index, binary, cancel))
+                } else {
+                    None
+                };
+                check_cancel()?;
+                let mut send = |sftp: &mut Sftp, name: &str, data: &[u8]| {
+                    let size = data.len() as u64;
+                    uploaded(0, size);
+                    check_cancel()?;
+                    sftp.client()
+                        .write_file_with(name, data, 0o600, true, &mut |done| {
+                            uploaded(done, size);
+                            !cancel.load(Ordering::Relaxed)
+                        })
+                        .map_err(|e| t!("cannot upload to {temp}: {e}", temp = name, e))
+                };
+                let mut staged = false;
+                if let Some(patch) = candidate {
+                    let patch_name = format!("{dir}/.robotou.delta-{nonce}");
+                    send(&mut sftp, &patch_name, &patch)?;
+                    let client = sftp.client();
+                    let applied = !cancel.load(Ordering::Relaxed)
+                        && host.delta(&path, Some(&nonce)).is_some();
+                    let _ = client.remove(&patch_name);
+                    if applied
+                        && !cancel.load(Ordering::Relaxed)
+                        && host.check_digest(&temp, sha256).is_ok()
+                    {
+                        staged = true;
+                    } else {
+                        let _ = client.remove(&temp);
+                    }
+                }
+                if !staged {
+                    check_cancel()?;
+                    send(&mut sftp, &temp, binary)?;
+                    check_cancel()?;
+                    host.check_digest(&temp, sha256)?;
+                }
                 Ok(())
-            } else {
-                host.check_digest(&temp, sha256)
-            }
-        })
+            })()
+        }
+    };
+    let client = sftp.client();
+    let checked = prepared
+        .and_then(|()| check_cancel())
         .and_then(|()| {
             client
                 .set_permissions(&temp, 0o755)
@@ -192,7 +272,8 @@ pub fn install_with(
         .and_then(|()| check_cancel());
     if let Err(why) = checked {
         let _ = client.remove(&temp);
-        return Err(why);
+        check_cancel()?;
+        return if direct { Ok(None) } else { Err(why) };
     }
     let mut aside = None;
     if windows {
@@ -229,7 +310,7 @@ pub fn install_with(
         // A Windows process can still hold this file. A later upgrade retries cleanup.
         let _ = client.remove(&old);
     }
-    Ok(reported_path(home, windows))
+    Ok(Some(reported_path(home, windows)))
 }
 
 /// The host the checks run on.

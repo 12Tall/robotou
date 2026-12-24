@@ -3,6 +3,23 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
+/// Window titles inherit the border colour, including warning and error colours.
+pub fn window_block<'a>() -> ratatui::widgets::Block<'a> {
+    ratatui::widgets::Block::bordered()
+        .border_style(Style::default().fg(Color::Cyan))
+        .title_style(Style::default().add_modifier(Modifier::BOLD))
+}
+
+/// Use the same focus indication for panes, stacks, tabs and open launchers.
+pub fn header_style(active: bool) -> Style {
+    let base = Style::default().add_modifier(Modifier::BOLD);
+    if active {
+        base.fg(Color::Black).bg(Color::Cyan)
+    } else {
+        base.fg(Color::Gray)
+    }
+}
+
 /// Track and thumb styles for a scrollbar. The different characters keep it legible without
 /// colour; an unfocused pane stays quiet.
 pub fn scrollbar_styles(focused: bool) -> (Style, Style) {
@@ -67,6 +84,23 @@ pub fn style_for_capture(name: &str) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_window_titles_are_bold_and_keep_warning_colours() {
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+        let area = Rect::new(0, 0, 15, 3);
+        for color in [Color::Cyan, Color::Yellow, Color::Red] {
+            let mut buf = Buffer::empty(area);
+            window_block()
+                .border_style(Style::default().fg(color))
+                .title(" Test ")
+                .render(area, &mut buf);
+            assert_eq!(buf[(2, 0)].symbol(), "T");
+            assert_eq!(buf[(2, 0)].fg, color);
+            assert!(buf[(2, 0)].modifier.contains(Modifier::BOLD));
+            assert!(!buf[(2, 1)].modifier.contains(Modifier::BOLD));
+        }
+    }
 
     #[test]
     fn groups_and_exact_names_resolve() {

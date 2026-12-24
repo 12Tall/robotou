@@ -1,6 +1,7 @@
 //! Editor hand-off between independent SSH workspaces. The job lives on the
 //! workspace, so leaving the project drops both its reply and pending layout.
 mod automatic;
+mod history;
 use crate::app::App;
 use crate::modes::Mode;
 use crate::remote_file_ops::FetchPurpose;
@@ -22,11 +23,13 @@ pub(crate) struct Job {
 }
 
 enum Phase {
+    History(Receiver<std::io::Result<Vec<robotou_server::workspace_layout::Revision>>>),
     Request {
         saved: Option<[u8; 32]>,
         rx: Receiver<std::io::Result<Option<Snapshot>>>,
     },
     Files {
+        historical: bool,
         snapshot: Snapshot,
         queue: VecDeque<String>,
         waiting: bool,
@@ -268,6 +271,21 @@ impl App {
         else {
             return false;
         };
+        if let Phase::History(rx) = &job.phase {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) if job.started.elapsed().as_secs() < 30 => {
+                    self.remote.workspace.as_mut().unwrap().layout_job = Some(job);
+                    return false;
+                }
+                Err(_) => self.alert(t!("No layout reply from the host. Check your connection.")),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::Unsupported => self.alert(t!(
+                    "Workspace layouts require an updated host server. Run remote server install."
+                )),
+                Ok(Err(e)) => self.alert(t!("Could not access the editor layout ({e})", e)),
+                Ok(Ok(entries)) => self.show_layout_history(entries, job.focus),
+            }
+            return true;
+        }
         if let Phase::Request { saved, rx } = &job.phase {
             match rx.try_recv() {
                 Err(TryRecvError::Empty) if job.started.elapsed().as_secs() < 30 => {
@@ -302,18 +320,7 @@ impl App {
                     return true;
                 }
                 Ok(Ok(Some(snapshot))) => {
-                    let queue = snapshot
-                        .paths()
-                        .expect("validated by client")
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect();
-                    job.phase = Phase::Files {
-                        snapshot,
-                        queue,
-                        waiting: false,
-                        ready: HashMap::new(),
-                    };
+                    job.phase = Phase::files(snapshot, false);
                 }
             }
         }
@@ -338,6 +345,7 @@ impl App {
             }
         }
         let Phase::Files {
+            historical,
             snapshot,
             mut ready,
             ..
@@ -347,7 +355,7 @@ impl App {
         };
         ready.retain(|_, p| self.layout_path_available(p));
         let total = snapshot.paths().expect("validated by client").len();
-        self.apply_remote_layout(snapshot, &ready, job.focus, total);
+        self.apply_remote_layout(snapshot, &ready, job.focus, total, historical);
         true
     }
 
@@ -355,13 +363,14 @@ impl App {
         &mut self,
         view: View,
         ready: &HashMap<String, PathBuf>,
+        moved: &mut HashMap<String, robotou_editor::buffer::Buffer>,
         focus: &mut Option<PaneId>,
         count: &mut usize,
     ) -> Option<Layout> {
         match view {
             View::Split { dir, ratio, a, b } => combine(
-                self.restore_view(*a, ready, focus, count),
-                self.restore_view(*b, ready, focus, count),
+                self.restore_view(*a, ready, moved, focus, count),
+                self.restore_view(*b, ready, moved, focus, count),
                 |a, b| Layout::Split {
                     dir,
                     ratio: ratio as f32 / 1000.,
@@ -377,6 +386,14 @@ impl App {
                 let (mut stack, shown) = retained(groups, active, |group| {
                     let mut editor = EditorPane::new();
                     let (opened, selected) = retained(group.files, group.active, |file| {
+                        if let Some(buffer) = moved.remove(&file.path) {
+                            editor.insert_remote_tab(
+                                buffer,
+                                (file.line as usize, file.col as usize),
+                                (file.top as usize, file.left as usize),
+                            );
+                            return Some(());
+                        }
                         let path = ready.get(&file.path)?;
                         editor
                             .restore_remote_position(
@@ -413,20 +430,44 @@ impl App {
         ready: &HashMap<String, PathBuf>,
         original: PaneId,
         total: usize,
+        historical: bool,
     ) {
-        let mut count = 0;
         let Some(index) = self.ws.tabs.iter().position(|t| t.name == "code") else {
             return;
         };
+        let mut count = 0;
+        let mut moved = HashMap::new();
+        if historical
+            && self.focused_id() == original
+            && self.modal.is_none()
+            && matches!(self.mode, Mode::Normal)
+        {
+            if ready.is_empty() && self.unsaved_files().is_empty() {
+                moved = self.take_matching_tabs(index, &snapshot);
+            }
+            if moved.is_empty() {
+                count = self.reposition_existing(&snapshot.view);
+            }
+        }
         let revision = snapshot.revision();
         let mut focus = None;
-        let Some(layout) = self.restore_view(snapshot.view, ready, &mut focus, &mut count) else {
+        let Some(layout) =
+            self.restore_view(snapshot.view, ready, &mut moved, &mut focus, &mut count)
+        else {
+            if count > 0 {
+                self.notify(t!(
+                    "Restored {count} of {total} files. Existing tabs were kept.",
+                    count,
+                    total
+                ));
+                return;
+            }
             self.notify(t!(
                 "No files restored. Files already open, unavailable or unsent are skipped."
             ));
             return;
         };
-        if count == total {
+        if count == total && !historical {
             self.resume_auto_layout(revision);
         }
         let target = focus.expect("each restored leaf has an editor");

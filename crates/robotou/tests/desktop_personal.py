@@ -67,7 +67,10 @@ def verify(exe, home, output):
         assert app.poll() is None
         image = frame()
         if output:
-            image.save(output / (name + ".png"))
+            # Documentation captures omit the host name and live metrics.
+            g = window.get_geometry()
+            ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(0, 0, g.width, g.height - 40)).save(
+                output / (name + ".png"))
         return image
 
     def resize(width, height):
@@ -146,9 +149,10 @@ def verify(exe, home, output):
         x11.wait_for(lambda: bar(frame(), selected, 70) == day, "today not restored")
         x11.key("n")
         draft = snapshot("event")
-        # Click the second toolbar directly while an event form has focus.
-        click(388, 9)
-        assert bar(frame(), selected, 500), "Todo did not open on first click"
+        # A direct command can switch away from an unsaved form. The shared
+        # Calendar launcher brings the original form back.
+        command("todo")
+        assert bar(frame(), selected, 500), "Todo command did not open the list"
         click(305, 9)
         returned = snapshot("event-return")
         assert draft.crop((45, 54, 740, 350)).tobytes() == returned.crop(
@@ -159,19 +163,33 @@ def verify(exe, home, output):
         command("todo")
         todo = snapshot("todo-compact")
         x, y = bar(todo, selected, 500)
-        click(x + 13, y + 8)
+        # The first column starts a batch. Esc cancels without writing.
+        click(x + 4, y + 8)
+        snapshot("todo-selection")
         x11.key("Escape")
         assert not completed()
+        # The checkbox completes only the row under the pointer.
         click(x + 13, y + 26)
-        snapshot("todo-selection")
-        click(70, 100)
         x11.wait_for(lambda: completed() == [("整理设计评审记录",)], "wrong task completed")
         snapshot("todo-completed")
         x11.key("4")
-        snapshot("todo-done")
-        click(185, 100)
+        done = snapshot("todo-done")
+        dx, dy = bar(done, selected, 500)
+        click(dx + 13, dy + 8)
         x11.wait_for(lambda: not completed(), "task not reopened")
         snapshot("todo-reopened")
+        x11.key("1")
+        # Both view tabs and the calendar checkbox should update the same store.
+        time.sleep(.2)
+        click(625, 81)
+        x11.wait_for(lambda: bar(frame(), selected, 70) == day, "calendar tab did not restore today")
+        click(agenda[0] + 31, agenda[1] + 8)
+        x11.wait_for(lambda: completed() == [("整理设计评审记录",)], "wrong linked task completed")
+        click(320, 81)
+        x11.key("4")
+        dx, dy = x11.wait_for(lambda: bar(frame(), selected, 500), "missing linked task")
+        click(dx + 13, dy + 8)
+        x11.wait_for(lambda: not completed(), "linked task not reopened")
         x11.key("1")
         resize(1350, 810)
         snapshot("todo")

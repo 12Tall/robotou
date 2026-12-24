@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use ratatui::widgets::{Clear, Paragraph, Widget};
 
 use crate::cells;
 use crate::i18n::tr;
@@ -765,7 +765,7 @@ impl SuggestionList {
             field.y.saturating_sub(height).max(screen.y)
         };
         let area = Rect::new(x, y, width, height);
-        let mut block = Block::bordered().border_style(Style::default().fg(Color::Cyan));
+        let mut block = crate::theme::window_block();
         if let Some(kind) = self.picker {
             block = block.title(format!(" {} ", kind.title()));
             if width < 72 {

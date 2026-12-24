@@ -132,3 +132,81 @@ fn a_wrong_digest_or_a_binary_that_does_not_run_installs_nothing() {
     );
     assert_eq!(bin(home.path()), ["robotou"]);
 }
+
+/// Run the real download and extraction commands against an offline fixture.
+struct HostDownload<'a>(&'a Path);
+impl Transport for HostDownload<'_> {
+    fn run(
+        &self,
+        dest: &str,
+        cmd: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RunOutput, SshError> {
+        let env = format!("PATH={}:$PATH; ", self.0.display());
+        LocalShell.run(dest, &(env + cmd), timeout, cancel)
+    }
+}
+
+#[test]
+#[ignore = "needs ROBOTOU_TEST_SFTP_SERVER"]
+fn direct_download_checks_the_archive_and_preserves_the_installed_copy_on_failure() {
+    use robotou_remote::deploy::install_direct;
+    let work = tempfile::tempdir().unwrap();
+    let make = |name: &str, bytes: &[u8]| {
+        let path = work.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    make(
+        "curl",
+        br#"#!/bin/sh
+while [ "$1" != "-o" ]; do shift || exit 1; done
+cp "$(dirname "$0")/archive" "$2"
+"#,
+    );
+    let folder = "robotou-x86_64-unknown-linux-musl";
+    std::fs::create_dir(work.path().join(folder)).unwrap();
+    let home = work.path().join("user's home");
+    std::fs::create_dir(&home).unwrap();
+    let url =
+        format!("https://github.com/12Tall/robotou/releases/download/v0.10.3/{folder}.tar.gz");
+    let direct = |hash: &str, stop: bool| {
+        install_direct(
+            &HostDownload(work.path()),
+            open,
+            "host",
+            home.to_str().unwrap(),
+            false,
+            &url,
+            hash,
+            &AtomicBool::new(stop),
+        )
+    };
+    let pack = |bytes: &[u8]| {
+        make(&format!("{folder}/robotou"), bytes);
+        assert!(Command::new("tar")
+            .current_dir(work.path())
+            .args(["-czf", "archive", folder])
+            .status()
+            .unwrap()
+            .success());
+        sha256(&std::fs::read(work.path().join("archive")).unwrap())
+    };
+    let verified = pack(GOOD);
+    let installed = direct(&verified, false).unwrap().unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), GOOD);
+    let next = [GOOD, b"# version two\n"].concat();
+    let newer = pack(&next);
+    assert!(direct(&verified, false).unwrap().is_none());
+    assert!(direct(&newer, true).is_err());
+    assert_eq!(std::fs::read(&installed).unwrap(), GOOD);
+    assert!(direct(&newer, false).unwrap().is_some());
+    assert!(direct(&pack(BROKEN), false).unwrap().is_none());
+    make("curl", b"#!/bin/sh\nexit 28\n");
+    assert!(direct(&verified, false).unwrap().is_none());
+    assert_eq!(std::fs::read(&installed).unwrap(), next);
+    assert_eq!(bin(&home), ["robotou"]);
+    deploy(&home, GOOD, &sha256(GOOD)).unwrap();
+    assert_eq!(std::fs::read(&installed).unwrap(), GOOD);
+}

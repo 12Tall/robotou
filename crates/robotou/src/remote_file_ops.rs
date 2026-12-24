@@ -27,6 +27,8 @@ use crate::replace_files::{process_remote_replace_fetch, ReplaceFetchPlan, Repla
 /// What a fetch into the cache is for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FetchPurpose {
+    #[cfg(feature = "desktop")]
+    EditMarkdown,
     Open,
     Preview,
     Layout,

@@ -1,6 +1,8 @@
 //! One bounded recovery record per dirty file under the private daemon directory.
 //! No workspace file is touched until a client explicitly requests a checked save.
+mod sealed;
 use super::*;
+pub(super) use sealed::Secret;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -49,13 +51,8 @@ fn records(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(complete)
 }
 
-fn load(file: &Path) -> io::Result<Record> {
-    let meta = file.symlink_metadata()?;
-    const MAX: u64 = 2 * 1024 * 1024;
-    if !meta.is_file() || meta.len() > MAX {
-        return Err(invalid("invalid collaboration checkpoint"));
-    }
-    let record: Record = serde_json::from_reader(fs::File::open(file)?.take(MAX + 1))?;
+fn load(file: &Path, secret: &Secret, migrate: bool) -> io::Result<Record> {
+    let (record, legacy) = sealed::read(file, secret)?;
     validate_project(&record.key.root, &record.key.session)?;
     validate_path(&record.key.path)?;
     validate_text(&record.text)?;
@@ -66,24 +63,47 @@ fn load(file: &Path) -> io::Result<Record> {
     {
         return Err(invalid("invalid collaboration checkpoint"));
     }
+    if path(
+        file.parent().ok_or_else(|| invalid("missing directory"))?,
+        &record.key,
+    )? != file
+    {
+        return Err(invalid("incorrect checkpoint name"));
+    }
+    if legacy {
+        if !migrate {
+            return Err(invalid("plaintext checkpoint after migration"));
+        }
+        sealed::write(file, &record, secret)?;
+    }
     Ok(record)
 }
 
 impl Hub {
     pub(crate) fn persistent(dir: &Path) -> io::Result<Self> {
+        let files = records(dir)?;
+        // Terminals remain usable if the draft key is unavailable.
         let hub = Self {
+            recovery_key: sealed::key(dir, &files).ok(),
             directory: Some(dir.into()),
             ..Self::default()
         };
         let mut recent = Vec::new();
-        for file in records(dir)? {
+        let Some(secret) = hub.recovery_key.as_ref() else {
+            return Ok(hub);
+        };
+        let marker = dir.join("collab-v2.ready");
+        let migrate = !marker.try_exists()?;
+        let mut complete = true;
+        for file in files {
             if recent.len() >= MAX_DOCUMENTS {
+                complete = false;
                 break;
             }
-            let Ok(r) = load(&file) else { continue };
-            if path(dir, &r.key)? != file {
+            let Ok(r) = load(&file, secret, migrate) else {
+                complete = false;
                 continue;
-            }
+            };
             let progress = Progress {
                 path: r.key.path.clone(),
                 version: r.version,
@@ -114,6 +134,9 @@ impl Hub {
                 }),
             )?;
             hub.dirty_documents.fetch_add(1, Ordering::Release);
+        }
+        if migrate && complete {
+            replace_private(&marker, b"v2")?;
         }
         recent.sort_by_key(|r| std::cmp::Reverse(r.0));
         let mut seen = std::collections::HashSet::new();
@@ -162,32 +185,11 @@ impl Hub {
                 .as_nanos(),
         };
         let dest = path(dir, key)?;
-        let temp = dest.with_extension("tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        // The daemon holds the place lock and the document mutex.
-        remove(&temp)?;
-        let mut file = options.open(&temp)?;
-        let result = (|| {
-            file.write_all(&serde_json::to_vec(&record)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &dest)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result?;
-        #[cfg(unix)]
-        if let Ok(directory) = fs::File::open(dir) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
+        let secret = self
+            .recovery_key
+            .as_ref()
+            .ok_or_else(|| io::Error::other("collaboration recovery key unavailable"))?;
+        sealed::write(&dest, &record, secret)
     }
 
     pub(super) fn forget(&self, key: &Key) -> io::Result<()> {
@@ -211,6 +213,35 @@ impl Hub {
         Ok(())
     }
 }
+fn replace_private(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temp = dest.with_extension("tmp");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // The daemon holds the place lock and the document mutex.
+    remove(&temp)?;
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, dest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result?;
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(dest.parent().unwrap()) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 fn remove(file: &Path) -> io::Result<()> {
     match fs::remove_file(file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -286,6 +317,72 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_import_is_atomic_and_never_downgrades() {
+        let run = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (mut request, version) = edited(run.path(), project.path());
+        let file = records(run.path()).unwrap().pop().unwrap();
+        let key = sealed::key(run.path(), &[]).unwrap();
+        let sealed = fs::read(&file).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("草稿"));
+        assert!(!String::from_utf8_lossy(&sealed).contains("a.txt"));
+        let legacy = serde_json::to_vec(&load(&file, &key, false).unwrap()).unwrap();
+        fs::remove_file(run.path().join("collab-v2.ready")).unwrap();
+        fs::remove_file(run.path().join(sealed::KEY_FILE)).unwrap();
+        fs::write(&file, &legacy).unwrap();
+        let hub = Hub::persistent(run.path()).unwrap();
+        request.known = None;
+        assert_eq!(hub.handle(request.clone(), None).unwrap().version, version);
+        drop(hub);
+        let migrated = fs::read(&file).unwrap();
+        assert_ne!(migrated, legacy);
+        assert!(!String::from_utf8_lossy(&migrated).contains("草稿"));
+        fs::write(&file, legacy).unwrap();
+        assert!(Hub::persistent(run.path())
+            .unwrap()
+            .handle(request, None)
+            .is_err());
+    }
+
+    #[test]
+    fn lost_key_or_tampering_cannot_overwrite_a_saved_record() {
+        let run = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (mut request, _) = edited(run.path(), project.path());
+        let file = records(run.path()).unwrap().pop().unwrap();
+        let key = run.path().join(sealed::KEY_FILE);
+        let original = fs::read(&file).unwrap();
+        let mut tampered = original.clone();
+        let i = tampered.len() / 2;
+        tampered[i] = if tampered[i] == b'a' { b'b' } else { b'a' };
+        fs::write(&file, &tampered).unwrap();
+        request.known = None;
+        assert!(Hub::persistent(run.path())
+            .unwrap()
+            .handle(request.clone(), None)
+            .is_err());
+        assert_eq!(fs::read(&file).unwrap(), tampered);
+        fs::write(&file, &original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(Hub::persistent(run.path())
+                .unwrap()
+                .handle(request.clone(), None)
+                .is_err());
+        }
+        fs::remove_file(&key).unwrap();
+        assert!(Hub::persistent(run.path())
+            .unwrap()
+            .handle(request, None)
+            .is_err());
+        assert!(!key.exists());
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
     fn a_failed_checkpoint_never_advances_the_version_or_receipt() {
         let run = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -308,7 +405,12 @@ mod tests {
         let original = hub.handle(request, None).unwrap();
         assert_eq!(original.version, version);
         assert_eq!(original.text.as_deref(), Some("草稿"));
-        assert_eq!(load(&record).unwrap().version, version);
+        assert_eq!(
+            load(&record, hub.recovery_key.as_ref().unwrap(), false)
+                .unwrap()
+                .version,
+            version
+        );
     }
 
     #[test]

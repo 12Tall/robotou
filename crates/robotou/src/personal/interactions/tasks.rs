@@ -249,7 +249,7 @@ fn mouse_marks_only_filtered_tasks_and_does_not_overwrite_stale_details() -> Res
         p.popup_paste("购买", &mut ctx);
         p.apply(KeyCode::Enter)?;
         paint(&mut p, 35, 12);
-        p.handle_mouse(click(1, 3), &mut ctx);
+        p.handle_mouse(click(0, 3), &mut ctx);
         let buf = paint(&mut p, 35, 12);
         assert!(buf.content.iter().any(|c| c.symbol() == "选"));
         p.handle_mouse(click(1, 4), &mut ctx);
@@ -386,5 +386,124 @@ fn list_shortcuts_do_not_run_the_former_single_letter_actions() -> Result<()> {
     p.input(KeyCode::Esc.into());
     p.input(KeyCode::F(5).into());
     assert!(p.sync_panel.is_some());
+    Ok(())
+}
+
+#[test]
+fn checkbox_completes_once_after_repaint_and_reopens_from_done() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut p = Planner::<Tasks>::new(Some(home.path().to_owned()));
+    for title in ["First", "Second"] {
+        p.board.save(p.db.as_ref().unwrap(), None, title)?;
+    }
+    p.refresh();
+    let mut ctx = Ctx::new();
+    let buf = paint(&mut p, 34, 10);
+    let hit = checkbox(&p);
+    assert_eq!(buf[(9 + hit.x, 5 + hit.y)].symbol(), "□");
+    let first = p.rows[0].key.unwrap().0;
+    assert_eq!(p.handle_mouse(click(hit.x, hit.y), &mut ctx), Handled::Yes);
+    assert_eq!(p.rows.len(), 1);
+    assert_ne!(p.rows[0].key.unwrap().0, first);
+    paint(&mut p, 34, 10);
+    ctx.set_double_click(true);
+    p.handle_mouse(click(hit.x, hit.y), &mut ctx);
+    assert_eq!(p.rows.len(), 1);
+    assert!(matches!(p.mode, Mode::Browse));
+    ctx.set_double_click(false);
+    p.apply(KeyCode::Char('4'))?;
+    let buf = paint(&mut p, 80, 12);
+    let hit = checkbox(&p);
+    assert_eq!(buf[(9 + hit.x, 5 + hit.y)].symbol(), "☑");
+    assert_eq!(p.rows[0].key.unwrap().0, first);
+    p.last_check = None;
+    p.handle_mouse(click(hit.x, hit.y), &mut ctx);
+    assert!(p.rows.is_empty());
+    p.apply(KeyCode::Char('1'))?;
+    assert_eq!(p.rows.len(), 2);
+    Ok(())
+}
+
+fn checkbox<B: Board>(p: &Planner<B>) -> Rect {
+    p.hits
+        .iter()
+        .find_map(|(rect, hit)| matches!(hit, view::Hit::Complete(..)).then_some(*rect))
+        .expect("clickable task checkbox")
+}
+
+#[test]
+fn linked_checkboxes_match_calendar_glyphs_and_reject_stale_writes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    crate::addons::set_runtime_enabled("todo", true).unwrap();
+    let path = home.path().join("todo");
+    let db = open(&path, Tasks::SCHEMA)?;
+    let tasks = Tasks::default();
+    let today = Local::now().date_naive();
+    tasks.save(&db, None, &format!("Read | {today}"))?;
+    let mut p = Planner::<Calendar>::new(Some(home.path().join("calendar")));
+    let mut ctx = Ctx::new();
+    for (view, width) in [('1', 130), ('1', 70), ('2', 78), ('3', 36), ('4', 50)] {
+        p.apply(KeyCode::Char(view))?;
+        let buf = paint(&mut p, width, 32);
+        let checks: Vec<_> = p
+            .hits
+            .iter()
+            .filter(|(_, hit)| matches!(hit, view::Hit::Complete(..)))
+            .collect();
+        assert_eq!(checks.len(), if view == '1' { 2 } else { 1 }, "view {view}");
+        for (hit, _) in checks {
+            assert_eq!(buf[(9 + hit.x, 5 + hit.y)].symbol(), "□", "view {view}");
+        }
+    }
+    let hit = checkbox(&p);
+    tasks.save(
+        &db,
+        tasks.rows(&db, &path)?[0].key,
+        &format!("Updated | {today}"),
+    )?;
+    p.handle_mouse(click(hit.x, hit.y), &mut ctx);
+    assert!(!p.message.is_empty());
+    assert_eq!(tasks.rows(&db, &path)?.len(), 1);
+    p.refresh();
+    p.last_check = None;
+    paint(&mut p, 50, 32);
+    let hit = checkbox(&p);
+    p.handle_mouse(click(hit.x, hit.y), &mut ctx);
+    assert!(tasks.rows(&db, &path)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sibling_view_uses_the_existing_command_and_respects_disabled_and_popup_modes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut p = Planner::<Calendar>::new(Some(home.path().join("calendar")));
+    let mut ctx = Ctx::new();
+    crate::addons::set_runtime_enabled("todo", true).unwrap();
+    paint(&mut p, 24, 12);
+    let target = p
+        .hits
+        .iter()
+        .find(|(_, h)| matches!(h, view::Hit::Sibling))
+        .unwrap()
+        .0;
+    assert!(target.right() <= 24);
+    assert!(Pane::menu(&p)
+        .iter()
+        .any(|item| item.command.as_str() == "todo.open"));
+    p.handle_mouse(click(target.x + 2, target.y), &mut ctx);
+    assert!(
+        matches!(&ctx.take_requests()[..],[robotou_core::Request::Run{command,..}] if command.as_str()=="todo.open")
+    );
+    crate::addons::set_runtime_enabled("todo", false).unwrap();
+    p.handle_mouse(click(target.x + 2, target.y), &mut ctx);
+    assert!(ctx.take_requests().is_empty());
+    assert!(p.sibling().is_none());
+    crate::addons::set_runtime_enabled("todo", true).unwrap();
+    p.day_popup = true;
+    paint(&mut p, 60, 16);
+    assert!(!p
+        .hits
+        .iter()
+        .any(|(_, h)| matches!(h, view::Hit::Sibling | view::Hit::Complete(..))));
     Ok(())
 }

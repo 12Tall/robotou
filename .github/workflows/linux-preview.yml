@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
     steps:
@@ -45,7 +46,7 @@ jobs:
       - name: Test file tree, database and desktop preview
         run: |
           cargo test --locked -p robotou-files -p robotou-sql --lib
-          cargo test --locked -p robotou --bin robotou -- preview sql sqlite --test-threads=2
+          cargo test --locked -p robotou --bin robotou -- preview sql sqlite webview:: visual_markdown memo:: --test-threads=2
 
   build:
     name: Package ${{ matrix.target }}
@@ -67,6 +68,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       # Stable automatic updates are enabled by ROBOTOU_COMMIT. Keep previews opt-in.
       ROBOTOU_PREVIEW: '1'
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@v4
         with:

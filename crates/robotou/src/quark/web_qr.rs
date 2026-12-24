@@ -5,7 +5,7 @@ use qrcode::{render::unicode::Dense1x2, EcLevel, QrCode};
 use ratatui::{
     layout::Rect,
     style::{Color, Style},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
     Frame,
 };
 use robotou_core::clipboard::{Clipboard, Copied};
@@ -97,7 +97,7 @@ impl Picker {
         let title = page
             .notice
             .unwrap_or_else(|| tr("Quark · scan to authorize"));
-        let panel = Block::bordered().title(format!(" {title} "));
+        let panel = robotou_core::theme::window_block().title(format!(" {title} "));
         let inner = panel.inner(area);
         frame.render_widget(Clear, area);
         frame.render_widget(panel, area);

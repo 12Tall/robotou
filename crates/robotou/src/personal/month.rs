@@ -1,4 +1,4 @@
-//! Each date owns one rectangular hit target, including its lunar label and preview.
+//! A date owns the whole cell except for the checkbox of a named task preview.
 use super::{
     almanac,
     china_schedule::DayKind,
@@ -221,6 +221,22 @@ pub(super) fn draw(
             } else {
                 format!(" {text}")
             };
+            // The heading marker summarizes the day. Only a named preview
+            // identifies one task and may be completed from the grid.
+            if n == 2 && !text.is_empty() {
+                let bounds = Rect::new(
+                    (col * width) as u16,
+                    (top + n) as u16,
+                    (width - gap) as u16,
+                    1,
+                );
+                hits.extend(super::view::due_check(
+                    &rows[day.index],
+                    day.index,
+                    &content,
+                    bounds,
+                ));
+            }
             lines[top + n].push_span(Span::styled(fit(&content, width - gap), ink));
             if gap != 0 {
                 lines[top + n].push_span(" ");
@@ -339,6 +355,14 @@ impl<B: super::Board> super::Planner<B> {
                     .unwrap_or(&row.label);
                 format!("{} {label}", if active { "›" } else { " " })
             };
+            if !self.day_popup {
+                self.hits.extend(super::view::due_check(
+                    row,
+                    i,
+                    &text,
+                    Rect::new(x, y as u16 + u16::from(expanded), width, 1),
+                ));
+            }
             if desktop && row.schedule.is_some() {
                 let bg = if active {
                     Color::Rgb(34, 74, 91)

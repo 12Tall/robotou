@@ -37,7 +37,7 @@ pub(crate) fn dialog_area(screen: Rect) -> Rect {
 }
 
 pub(crate) fn dialog_block(title: String, informational: bool) -> Block<'static> {
-    Block::bordered()
+    robotou_core::theme::window_block()
         .border_style(Style::default().fg(if informational {
             Color::Cyan
         } else {

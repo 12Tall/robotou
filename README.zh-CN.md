@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux、Windows 与 macOS** · [下载 v0.10.2 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.2)
+> **Linux 预览版** · [下载 v0.10.3-linux.1 和查看升级说明](https://github.com/12Tall/robotou/releases/tag/v0.10.3-linux.1)
 
 [English](README.md) | 简体中文
 
@@ -34,6 +34,8 @@
 - Mac 桌面窗口中，左 Option 用作 Alt，右 Option 输入特殊字符。Fn+↑/↓ 翻页，⌘+Shift+[ 或 ] 切换标签页。
 - Mac 键盘可在「设置 → 按键」选择 `mac` 并重启。先按 **F12**，再按字母代替 Alt 组合键，或按 ↑/↓ 翻页、按 `[` 或 `]` 切换标签页。**Esc** 取消。
 - 按 **Alt+N** [搜索文件、操作和设置](docs/usage.md#the-palette)，按 **Alt+A** 只搜操作。可以输入「日历同步」「重试失败项」或快捷键 `Alt+S`。
+- 同时启用日历和待办后，从工具栏「日历」切换到「待办」。点击方框即可完成任务，在「已完成」里再点可恢复。
+- **Alt+M** 打开消息中心，按 **Enter** 跳到来源，**Ctrl+C** 复制选中消息的详情。分享前请检查隐私信息。
 - 打开邮件、日历或待办，在窗口右上角点「操作」新建或管理当前插件的内容。也可在插件窗口按 **Alt+A** 查找操作。
 - 表单按屏幕顺序移动。用 **Tab / Shift+Tab** 前后切换，**Ctrl+空格** 查看可用候选，**↑↓** 选择，**Tab** 补全，**Esc** 先关闭候选。
 - 在待办的「今天」「明天」中按 **n**，输入标题后回车，截止日期会自动填好。待办和新建日程也能点「今天」「明天」「一周后」选日期。
@@ -122,11 +124,12 @@ Windows 使用当前用户的 DPAPI 加密密钥文件。异常退出后用
 普通 SSH 工作区会自动保存文件标签、光标和拆分布局。设置 `ROBOTOU_NO_AUTO_LAYOUT=1` 可改为手动保存。
 另一台设备用相同账号打开同一项目，选择「文件 → 从主机恢复编辑器布局」。也可使用
 `remote layout-save` 和 `remote layout-restore`。只同步布局，文件内容需另行保存。
-每个项目保留一份布局，旧主机端需先运行 `remote server install` 更新。
+更新后的主机按项目保留最近 8 份不同布局。在「文件 → 编辑器布局历史」中，可保留当前布局或在本地恢复某一份。
+v0.10.2 主机只保留一份布局，协作草稿仍为明文。请用 `remote server install` 升级主机端。
 
 两台设备可用同一 SSH 账号运行 `robotou collab work dev@box:/srv/project notes.txt`，共同编辑主机上的已有文件。
 换设备后可用 `robotou collab work dev@box:/srv/project --resume` 接续主机最近接受的编辑，版本一致时恢复编辑位置。
-v0.10.2 起，主机在用户私有目录保存未保存协作草稿的明文恢复文件。保存或明确丢弃草稿后会删除恢复文件。
+更新后的主机会加密保存当前协作草稿。密钥保存在主机私有目录中。保存或明确丢弃草稿后会删除恢复文件。
 各自的光标和文件视图独立。断线时输入暂存在本端内存中。重连后，一端增删整行、另一端修改保留段落的编辑可以自动合并。
 核对内容后按 **Ctrl+S** 保存。若同一行被一端删除、另一端修改，先按 **Alt+Q** 复制本端草稿，在外部确认副本后再退出。
 
@@ -155,14 +158,14 @@ cargo run --no-default-features --features mail
 - [审查文件修改](docs/architecture/desktop-agent.png)时，按 Enter 批准，Esc 拒绝。等待期间本地文件或编辑器内容有变化时，需重新审查。选「全部批准」会放行本次对话中同一工具的后续调用。
 - 按 **Alt+9** 查看[彩色 Git 历史](docs/architecture/desktop-git.png)。文件树打开且空间足够时，Git 横跨文件树和编辑区下方。打开终端后，Git 回到左栏。
 - 右键选择「在工作区预览」打开 PNG、JPEG 或 GIF 首帧。滚轮缩放，拖动平移，F 适应窗口，1 显示原始像素。
-- Linux [邮件阅读区](docs/architecture/desktop-mail-body.png)可直接显示 HTML 正文，默认阻止远程图片。按 **h** 切换文本，按 **o** 在工作区预览。仅登录授权会打开系统浏览器。
+- Linux [邮件阅读区](docs/architecture/desktop-mail-body.png)可直接显示 HTML 正文，默认阻止远程图片。按 **h** 切换文本，按 **o** 在工作区预览。点击邮件正文或预览中的 HTTP、HTTPS 链接可用系统浏览器打开。
 - [拖动窗口](docs/architecture/desktop-mail-body-resize.png)时，邮件正文和 HTML、PDF 预览会保留当前页不超过 4 MiB 的画面，停下后按最终尺寸重排。
 - 阅读时，空闲的邮件代理收成一行，点击或按 **Ctrl+J** 展开。[窄窗](docs/architecture/desktop-mail-body-compact.png)可点击标签或按 **F6** 切换列表、正文和邮件代理。
 - HTML 邮件、HTML 文件和 PDF 也可在工作区预览。用工具栏或左右键翻页。文件预览与源码共用编辑器标签。
 - 三端的[文档预览和备忘录编辑](docs/usage.md#rich-preview-setup)使用系统 WebView，无需 Python 或 Qt。
 - 图片标签隐藏时释放解码缓存，切回后重新读取，保留缩放和平移位置。SSH 图片可能需要再次传输。
 - Linux 桌面程序启动需要 GTK 3 和 WebKitGTK 4.1。Windows 需 WebView2 运行时，macOS 使用 WKWebView。
-- 桌面版默认执行[本地和 SSH 的 HTML 预览](docs/architecture/desktop-workspace-ux-preview.png)脚本。按 **j** 切换当前标签的脚本开关。
+- 桌面版默认执行[本地和 SSH 的 HTML 预览](docs/architecture/desktop-workspace-ux-preview.png)脚本。可直接点击、输入和滚动。按 **Esc** 返回预览操作，按 **j** 切换脚本。
 - 内置终端支持部分 Kitty 图片指令。完整范围、安装方法和实测见[桌面方案](docs/architecture/desktop.md)。
 
 从交互式命令行启动桌面版后，可继续使用原终端。加 `--wait` 可等待窗口退出。
@@ -213,7 +216,7 @@ Markdown 和 HTML 预览按 **e** 原位编辑。点击文件链接或按 Tab �
 
 没有连接、终端、保留进程和未保存的共享草稿后，服务连续空闲 60 秒会退出。协议不兼容时会另启服务进程，已有会话仍归原服务管理。
 
-客户端仍下载完整发行包。已支持增量更新的服务端会在本机重建新版。首次安装、旧版不支持、差异过大或重建校验失败时，自动全量上传。
+远程主机优先从 GitHub 下载稳定版，校验 SHA-256 后解压。失败时由客户端下载同一版本，再通过 SFTP 增量或全量上传。指定 `--from` 时仍使用本地安装包。
 
 ## 在文件面板粘贴
 

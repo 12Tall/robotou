@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 use robotou_core::i18n::tr;
@@ -1286,7 +1286,7 @@ pub fn render_card(frame: &mut Frame, screen: Rect, app: &App, state: &MetricsCa
     let bg = Style::default().fg(Color::White).bg(Color::Black);
     let border = Style::default().fg(Color::Cyan).bg(Color::Black);
     frame.render_widget(Clear, layout.area);
-    let block = Block::bordered()
+    let block = robotou_core::theme::window_block()
         .title(format!(" {} ", tr("Host monitor")))
         .style(bg)
         .border_style(border);

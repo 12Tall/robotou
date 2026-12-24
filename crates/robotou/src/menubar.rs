@@ -61,6 +61,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 list.push(("USB mapping: inspect local devices", "remote.usb", Always));
             }
             if app.remote.workspace.is_some() {
+                list.push(("Editor layout history…", "remote.layout_history", Always));
                 list.push(("Save editor layout on host", "remote.layout_save", Always));
                 list.push((
                     "Restore editor layout from host",
@@ -172,6 +173,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                         "file.preview_image" | "file.preview_web" | "files.preview_web"
                     )
                 });
+                #[cfg(feature = "desktop")]
+                list.push(("Edit Markdown visually", "file.edit_markdown", Always));
                 list.push(("Edit source", "file.edit_source", Always));
             }
             let at = 3.min(list.len());
@@ -263,6 +266,7 @@ pub fn chrome(app: &App) -> Vec<&'static str> {
     }
     out.extend([
         "Ports: forward one here…",
+        "Editor layout history…",
         "Save editor layout on host",
         "Restore editor layout from host",
         "Terminal on the host",

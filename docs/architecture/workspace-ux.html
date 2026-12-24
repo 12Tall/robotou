@@ -52,6 +52,7 @@ section,aside,article{min-width:0;min-height:0;display:flex;flex-direction:colum
 #view{position:relative;min-height:0;overflow:hidden;flex:1;display:flex;align-items:center;justify-content:center;background:var(--bg)}
 #art{image-rendering:pixelated;cursor:grab;touch-action:none;flex:none}
 #art:active{cursor:grabbing}
+#motion{position:absolute;bottom:8px;right:8px;background:#10161fe0;border:1px solid #526276;font-size:12px;padding:4px 9px}
 .tools{border-top:1px solid var(--line);padding:4px 12px;gap:4px;font-size:12px;flex-wrap:wrap}
 .tools button{padding:4px 7px}
 .tools .mono{font-size:12px}
@@ -120,8 +121,8 @@ main,.title,.row,textarea{font-family:var(--mono)}
   .snapshot a{color:#80c7ff}
  </style>
  <div class="snapshot">
-  <a href="workspace-ux.png"><img src="workspace-ux.png" alt="桌面工作区的山湖图片预览、文件树、Agent 草稿与 Git 历史"></a>
-  <p>静态预览 · <a href="workspace-ux.png">查看原图</a> · <a href="workspace-ux-review.png">查看修改审批</a> · <a href="workspace-ux-tui.png">查看字符界面</a></p>
+  <a href="workspace-ux.png"><picture><source media="(prefers-reduced-motion: reduce)" srcset="stills/workspace-ux.png"><img src="workspace-ux.png" alt="桌面工作区的山湖图片预览、文件树、Agent 草稿与 Git 历史"></picture></a>
+  <p>动态演示 · <a href="workspace-ux.png">图片缩放</a> · <a href="workspace-ux-review.png">修改审批</a> · <a href="workspace-ux-tui.png">字符界面</a></p>
   <p>在浏览器中打开此 HTML 文件可体验缩放、拖放和面板切换。</p>
  </div>
 </noscript>
@@ -205,18 +206,21 @@ function lines(n){return esc(code(n)).split('\n').map((l,i)=>'<span class="ln">'
 
 // Draw a small pixel landscape locally so the demo works without external media.
 function dusk(){
- const el=document.createElement('canvas'), w=el.width=360,h=el.height=200, c=el.getContext('2d')
+ const layer=()=>Object.assign(document.createElement('canvas'),{width:360,height:200})
+ const el=layer(), w=el.width,h=el.height, hills=layer(), shore=layer()
+ let c=el.getContext('2d')
  let seed=8701
  const rnd=()=>((seed=seed*16807%2147483647)/2147483647)
  const rect=(x,y,w,h,col)=>{c.fillStyle=col;c.fillRect(Math.floor(x),Math.floor(y),Math.ceil(w),Math.ceil(h))}
  const sky=c.createLinearGradient(0,0,0,130)
  ;['#47447e','#a365a0','#ef8594','#ffb785','#ffe0a0'].forEach((s,i)=>sky.addColorStop(i/4,s))
- rect(0,0,w,h,sky)
- for(let i=0;i<65;i++)rect(rnd()*360,rnd()*55,1,1,'#ffe2c8')
+ const stars=Array.from({length:65},()=>[rnd()*360,rnd()*55])
+ const clouds=[]
  for(let i=0;i<32;i++){
    let a=rnd()*380-20,b=rnd()*64+22
-   for(let j=0;j<7;j++)rect(a+rnd()*33,b+rnd()*4,rnd()*36+4,1,'#ffb59855')
+   for(let j=0;j<7;j++)clouds.push([a+rnd()*33,b+rnd()*4,rnd()*36+4])
  }
+ c=hills.getContext('2d')
  for(let j=-23;j<=23;j++){
   let r=Math.round(Math.sqrt(23**2-j**2))
   rect(223-r,76+j,r*2+1,1,'#fff4bd')
@@ -243,28 +247,86 @@ function dusk(){
    if(i>1&&rnd()<.37)tree(x,y+1,2+rnd()*i*2,col)
   }
  })
- for(let i=0;i<60;i++){
-  let j=rnd()*4
-  c.drawImage(el,0,139-i*1.3,360,1,j-2,140+i,364,1)
-  rect(0,140+i,w,1,'#7876ba44')
-  for(let k=0;k<8;k++)rect(rnd()*360,140+i,rnd()*23+1,1,'#fdaab42a')
-  if(rnd()<.85)rect(221+rnd()*28-14-i*.25,140+i,rnd()*(15+i*.35)+1,1,i%3?'#ffab84':'#ffe298')
- }
+ const ripples=Array.from({length:60},(_,i)=>({
+  offset:rnd()*4,
+  waves:Array.from({length:8},()=>[rnd()*360,rnd()*23+1]),
+  glint:rnd()<.85?[221+rnd()*28-14-i*.25,rnd()*(15+i*.35)+1]:null
+ }))
+ c=shore.getContext('2d')
  for(let x=0;x<w;x++){
   let y=150+Math.sin(x*.034)*6+Math.min(x,w-x)*.37
   rect(x,y,1,210,'#19263e')
   if(rnd()<.11)tree(x,y+4,7+rnd()*Math.max(4,74-Math.min(x,w-x)*.67),'#19263e')
  }
  for(let a of [10,28,55,68,92,317,332,355])tree(a,189,48+rnd()*90,'#101c32')
+ // A level campsite connected to the left bank, in front of the rippling lake.
+ for(let i=0;i<28;i++){
+  const edge=[139,149,157,165,169,173,170,163,156,152,145,141,138,137,137,138][i]??138+(i-16)*2
+  const start=Math.max(0,88-i*4)
+  rect(start,172+i,edge-start,1,i<2?'#795060':i<6?'#49394e':i<9?'#282841':'#101c32')
+ }
+ for(let i=0;i<36;i++)rect(81+rnd()*72,174+rnd()*9,1+rnd()*6,1,'#f58b5630')
+ for(let a of [82,86,90,136,140,142,148]){
+  const height=2+rnd()*5
+  rect(a,175-height,1,height,'#202539')
+  rect(a-1,174-height*.6,3,2,'#202539')
+ }
+ rect(99,177,40,2,'#271f33')
  for(let i=0;i<17;i++){
   rect(113-i,159+i,2*i+1,1,'#ffbb66')
   rect(113+i*.24,159+i,1+i*.84,1,'#eb694a')
   rect(113-i*.49,159+i,1,1,'#fff6b0')
  }
- rect(95,176,38,2,'#0e192d')
- return el
+ rect(95,176,38,1,'#0e192d')
+ // Cache the detailed silhouettes. Only the sky and reflections vary over the loop.
+ c=el.getContext('2d')
+ c.imageSmoothingEnabled=false
+ return seconds=>{
+  const t=seconds*Math.PI/5, sin=Math.sin
+  rect(0,0,w,h,sky)
+  for(const [a,b] of stars){
+   c.globalAlpha=.65+.35*sin(t*3+a)
+   rect(a,b,1,1,'#ffe2c8')
+  }
+  c.globalAlpha=1
+  for(const [a,b,len] of clouds)rect(a+6*sin(t+b*.025),b,len,1,'#ffb59855')
+  c.drawImage(hills,0,0)
+  for(const [dx,dy] of [[0,0],[-13,5],[-24,2]]){
+   const a=(seconds%10)*41-10+dx,b=38+dy+5*sin(t+dx*.04)
+   for(let i=-4;i<=4;i++)rect(a+i,b+sin(t*12+dx)*Math.abs(i)*.55,1,1,'#342f51')
+  }
+  ripples.forEach(({offset,waves,glint},i)=>{
+   const shift=Math.round(2*sin(t*3-i*.5+offset))
+   c.drawImage(el,0,139-Math.round(i*1.3),w,1,shift-4,140+i,w+8,1)
+   rect(0,140+i,w,1,'#7876ba44')
+   for(const [a,len] of waves)rect(a+shift,140+i,len,1,'#fdaab42a')
+   if(glint)rect(glint[0]+shift,140+i,glint[1]*(1+.32*sin(t*5-i)),1,i%3?'#ffab84':'#ffe298')
+  })
+  c.drawImage(shore,0,0)
+  return el
+ }
 }
 const landscape=dusk()
+const reduced=matchMedia('(prefers-reduced-motion: reduce)')
+let playing=!reduced.matches, elapsed=0, timer
+function drawFrame(){
+ const art=$('#art')
+ art.getContext('2d').drawImage(landscape(elapsed),0,0,art.width,art.height)
+}
+function syncMotion(){
+ clearInterval(timer)
+ const button=$('#motion')
+ if(!button)return
+ button.textContent=playing?'Ⅱ 暂停':'▶ 播放'
+ button.setAttribute('aria-label',playing?'暂停山湖动画':'播放山湖动画')
+ if(!playing||document.hidden||small()&&page!=='editor')return
+ timer=setInterval(()=>{
+  elapsed=(elapsed+.1)%10
+  drawFrame()
+ },100)
+}
+reduced.addEventListener('change',()=>{playing=!reduced.matches;syncMotion()})
+document.addEventListener('visibilitychange',syncMotion)
 function paint(){
  const art=$('#art')
  if(!art||small()&&page!=='editor')return
@@ -273,8 +335,7 @@ function paint(){
  const cols=Math.max(12,Math.floor(w/8))
  art.width=text?cols:360;art.height=text?Math.round(cols/1.8):200
  art.style.width=w+'px';art.style.height=h+'px'
- const ctx=art.getContext('2d')
- ctx.drawImage(landscape,0,0,art.width,art.height)
+ drawFrame()
  x=Math.sign(x)*Math.min(Math.abs(x),Math.max(0,(w-view.clientWidth)/2))
  y=Math.sign(y)*Math.min(Math.abs(y),Math.max(0,(h-view.clientHeight)/2))
  art.style.transform=`translate(${x}px,${y}px)`
@@ -299,7 +360,7 @@ function render(){
  document.querySelectorAll('.tree [data-act^="open"]').forEach(el=>{el.draggable=mode==='gui';el.title=mode==='gui'?'拖到 Agent 加入草稿':'右键添加引用'})
  $('#editor').innerHTML=`<div class="tabbar">${btn('open0',icon('image','mint')+names[0],!file?'active':'')}${btn('open'+source,icon('code','gold')+names[source],file?'active':'')}${space}${btn('add',icon('agent','ai'),'','title="在 Agent 中查看或添加引用" aria-label="在 Agent 中查看或添加引用"')}</div>`+
  (file?`<pre class="scroll">${lines(file)}</pre><div class="tools">${files[file]} ${space}${file===1?btn('selection','引用第 8–11 行','ai btn'):''}</div>`:
- `<div id="view"><canvas id="art" aria-label="日落时分的山湖与帐篷"></canvas></div>
+ `<div id="view"><canvas id="art" aria-label="日落时分的山湖与帐篷"></canvas><button type="button" id="motion" data-act="motion"></button></div>
  <div class="tools"><span class="mono ${text?'gold':'mint'}">${text?'tmux · 字符':mode==='gui'?(host==='本机'?'PNG · 本机':'PNG · SSH'):'Kitty'}</span><span class="mono mut"> · 1080×600</span>${space}
  ${btn('out','−','','aria-label="缩小"')}<span id="scale"></span>${btn('in','+','','aria-label="放大"')}${btn('fit',icon('fit')+'F','', 'aria-label="适配窗口"')}${text?'':btn('pixel','1:1')}</div>`)
  agent();git()
@@ -307,6 +368,7 @@ function render(){
  btn('agent',phase==='review'?'◆ 等待批准':`◆ ${context.length} 项引用`,phase==='review'?'gold':'ai')
  $('footer').innerHTML='<span><kbd>Alt+1</kbd> 文件</span><span><kbd>Alt+9</kbd> Git</span><span><kbd>Alt+0</kbd> Agent</span><span><kbd>Esc</kbd> 返回</span>'+space+'<span class="extra">'+(mode==='gui'?'拖放或右键添加引用':'右键添加引用')+' · 示例内容不会发送</span>'
  paint()
+ syncMotion()
 }
 let closed=new Set()
 function folder(name,body){
@@ -394,6 +456,7 @@ function act(a){
  if(a.startsWith('show'))return see(n)
  if(Object.hasOwn(label,a))return move(a)
  switch(a){
+ case 'motion':playing=!playing;syncMotion();return
  case 'close':return
  case 'pick':return popup('选择引用',files.map((f,i)=>btn('ref'+i,`${context.includes(i)?'✓':'＋'} ${f}${i===0?' · 仅信息':''}`,'pick mono')).join(''))
  case 'actions':return popup('操作',btn('add',phase==='draft'?'加入 Agent 草稿 · '+names[file]:'查看 Agent 会话','pick')+btn('open0','图片预览','pick')+btn('git','查看 Git　Alt+9','pick')+btn('agent','内置 Agent　Alt+0','pick')+btn('host','切换示例位置 · '+host,'pick')+btn('quit','退出工作区演示','pick'))
@@ -423,6 +486,7 @@ function act(a){
  paint()
 }
 function reset(){
+ elapsed=0
  phase='draft';context=[1];draft=prompt;tab='log';applied=false;source=1;file=x=y=zoom=0;closed.clear();move('editor')
 }
 document.addEventListener('click',e=>{
@@ -470,7 +534,7 @@ agentPane.ondragleave=e=>{if(!agentPane.contains(e.relatedTarget))agentPane.clas
 agentPane.ondrop=e=>{e.preventDefault();agentPane.classList.remove('drop');if(dragId!=null)attach(dragId);dragId=null}
 document.addEventListener('dragend',()=>{dragId=null;agentPane.classList.remove('drop')})
 document.addEventListener('pointerdown',e=>{
- if(e.target.id==='art'){e.target.setPointerCapture(e.pointerId);drag=[e.clientX-x,e.clientY-y]}
+ if(e.target.id==='art'){if(e.isTrusted)e.target.setPointerCapture(e.pointerId);drag=[e.clientX-x,e.clientY-y]}
 })
 document.addEventListener('pointermove',e=>{if(drag){x=e.clientX-drag[0];y=e.clientY-drag[1];paint()}})
 document.addEventListener('pointerup',()=>drag=null)
@@ -484,7 +548,7 @@ $('#width').onclick=e=>{narrow=!narrow;e.target.setAttribute('aria-pressed',narr
 $('#reset').onclick=()=>{host='本机';reset()}
 window.addEventListener('resize',()=>{
  if(small()!==$('#desk').classList.contains('solo'))render()
- else paint()
+ else {paint();syncMotion()}
 })
 render()
 

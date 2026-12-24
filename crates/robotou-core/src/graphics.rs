@@ -19,7 +19,14 @@ pub enum HtmlFrame {
     Failed,
 }
 
+pub enum HtmlLink {
+    Anchor(usize),
+    Url(String),
+}
+
 pub trait HtmlBody {
+    /// Cell coordinates relative to the last painted body, excluding its toolbar.
+    fn link_at(&self, column: u16, row: u16, top: usize) -> Option<HtmlLink>;
     fn paint(&mut self, area: Rect, first: usize) -> HtmlFrame;
     fn tick(&mut self) -> bool;
 }

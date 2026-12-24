@@ -26,7 +26,7 @@
   }
   outer: for (const a of document.querySelectorAll('a[href]')) {
     const href = a.getAttribute('href');
-    if (!href || href.length > 384) continue;
+    if (!href || href.length > 8192) continue;
     let dest = null;
     if (href.startsWith('#')) {
       let id = href.slice(1);

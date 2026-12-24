@@ -6,7 +6,7 @@ pub(crate) mod review;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::cells::cut;
 use robotou_core::i18n::tr;
@@ -187,7 +187,7 @@ pub fn render(
             title.push_str(&tr("{n} hidden").replace("{n}", &hidden.to_string()));
         }
     }
-    let block = Block::bordered()
+    let block = robotou_core::theme::window_block()
         .title(format!(" {title} "))
         .title_bottom(Line::styled(keys, Style::default().fg(Color::DarkGray)))
         .border_style(Style::default().fg(Color::Cyan));

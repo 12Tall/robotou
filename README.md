@@ -4,7 +4,7 @@
 
 # robotou
 
-> **Linux, Windows and macOS** · [Download v0.10.2 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.2)
+> **Linux preview** · [Download v0.10.3-linux.1 and read the upgrade notes](https://github.com/12Tall/robotou/releases/tag/v0.10.3-linux.1)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -37,9 +37,11 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - [Choose Outlook or Local only](docs/usage.md#choosing-an-event-calendar) in the event form. The selected day's agenda shows upload status alongside each event.
 - [Search files, actions and settings](docs/usage.md#the-palette) with **Alt+N**, or actions with **Alt+A**.
   Find actions by English or Chinese title, command ID or shortcut.
+- Enable Calendar and Todo to share one toolbar button. Switch views inside Calendar and click a checkbox to complete a task.
+- **Alt+M** opens notifications. Press **Enter** to visit the source or **Ctrl+C** to copy the selected details for help.
 - Open Mail, Calendar or Todo, then click **Actions** or press **Alt+A** to create an item.
 - Right-click a session tab to manage it. Use the gear in the Agent panel to configure providers.
-- Run `remote server install` to upgrade without stopping active terminals. Supported hosts can receive incremental uploads.
+- Run `remote server install` to upgrade without stopping active terminals. The host downloads the verified release first. If that fails, the client uploads changed blocks or the full binary.
 - [SSH workspaces](docs/usage.md#workspace-ipv6) learn a remote IPv6 address on login and try it first on reconnect. Network failures fall back to the original SSH destination.
 - On Linux, **Sessions → Connection center** shows [automatic SSH routing](docs/usage.md#automatic-ssh-routing-on-linux). Open **Advanced network settings** for host addresses and interface overrides.
 - Enable **Quark Drive** or **USB mapping** separately in **Settings → Advanced features**. Both are hidden by default.
@@ -126,11 +128,14 @@ See [Workspaces](docs/usage.md#workspaces) for behavior and limits.
 
 [SSH editor layouts](docs/usage.md#continue-an-ssh-editor-layout-on-another-device) save automatically on updated hosts.
 Open the same project with the same SSH account and choose **File → Restore editor layout from host**.
-Tabs, splits and positions travel together. Save file contents separately. Set `ROBOTOU_NO_AUTO_LAYOUT=1` for manual sharing.
+**File → Editor layout history** offers the eight most recent distinct layouts on updated hosts.
+Keep your current view or restore an earlier one locally. Save file contents separately. Set `ROBOTOU_NO_AUTO_LAYOUT=1` for manual sharing.
 
 Use `robotou collab work dev@box:/srv/project notes.txt` to edit a shared host draft.
 On another device, run `robotou collab work dev@box:/srv/project --resume` to continue the last edit.
-From v0.10.2, the host keeps private plaintext recovery files for unsaved collaborative drafts until saved or discarded.
+Updated hosts encrypt the current collaborative draft in their private server directory.
+The key stays on the host. Saving or discarding the draft removes its recovery file.
+Upgrade the host with `remote server install`. The v0.10.2 host stores plaintext drafts and only one layout.
 
 Git features require `git` on PATH. Agent network providers require their configured credentials.
 Robotou [detects languages](docs/usage.md#language-servers) from the project and open files.
@@ -160,12 +165,12 @@ On a [file review](docs/architecture/desktop-agent.png), press Enter to approve 
 Press Alt+9 to see [Git history](docs/architecture/desktop-git.png) below Files and the editor when space permits. Opening the terminal moves Git back to the left.
 The Linux [mail reader](docs/architecture/desktop-mail-body.png) renders HTML inline and blocks remote pictures. Press **h** to switch to text.
 During a [window resize](docs/architecture/desktop-mail-body-resize.png), the reader and rich preview tabs keep the current page visible when its pixels fit within 4 MiB.
-Press **o** to preview an HTML message in a workspace tab. Only account sign-in opens the system browser from Mail.
+Press **o** to preview an HTML message in a workspace tab. Click an HTTP or HTTPS link in the message or preview to open it in your system browser.
 Click the folded Mail Agent or press **Ctrl+J** to expand it. In [narrow windows](docs/architecture/desktop-mail-body-compact.png), click a tab or press **F6** to switch regions.
 Use **Preview in workspace** for PNG, JPEG, GIF, HTML, PDF or an HTML email.
 Image tabs support zoom and drag. The PDF toolbar supports mouse and keyboard navigation.
 Hidden image tabs release decoded pixels and reload on return. HTML previews select an available renderer on demand.
-The desktop editor runs scripts in [local and SSH HTML previews](docs/architecture/desktop-workspace-ux-preview.png) by default. Press **j** to toggle scripts for that tab.
+The desktop editor runs scripts in [local and SSH HTML previews](docs/architecture/desktop-workspace-ux-preview.png) by default. Click, type and scroll in the editor. Press **Esc** to return to preview controls and **j** to toggle scripts.
 See [preview setup](docs/usage.md#desktop-window) and the [desktop plan](docs/architecture/desktop.md).
 The [native WebView](docs/usage.md#rich-preview-setup) runs document previews and the memo editor without Python or Qt.
 

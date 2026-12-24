@@ -9,9 +9,10 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 
-use crate::app::{App, STATUS_TTL};
+use crate::app::{App, DockKind, Launcher, STATUS_TTL};
 use crate::modes::Mode;
 use crate::statusbar::{cut_to, StatusItem, MESSAGES_KEPT};
+use robotou_core::{t, PaneId};
 
 pub(crate) struct Notice {
     pub id: u64,
@@ -20,10 +21,11 @@ pub(crate) struct Notice {
     /// Human-readable origin captured when the notice was produced.
     pub source: String,
     /// Safe for the desktop shell. Detailed source labels can contain private file names.
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub module: &'static str,
     /// Stable business origin used for deduplication; unlike `source`, this need not be displayed.
     source_key: String,
+    pub pane: Option<PaneId>,
+    pub unread: bool,
     pub occurred_at: Instant,
     pub closed_at: Option<Instant>,
     shown_at: Option<Instant>,
@@ -47,7 +49,7 @@ impl Notices {
         important: bool,
         source_key: String,
         source: String,
-        module: &'static str,
+        origin: (&'static str, Option<PaneId>),
         now: Instant,
     ) {
         if text.trim().is_empty() {
@@ -59,6 +61,7 @@ impl Notices {
             .find(|n| n.text == text && n.important == important && n.source_key == source_key)
         {
             previous.occurred_at = now;
+            previous.unread = true;
             previous.shown_at = None;
             return;
         }
@@ -68,7 +71,9 @@ impl Notices {
             text: text.into(),
             important,
             source,
-            module,
+            module: origin.0,
+            pane: origin.1,
+            unread: true,
             source_key,
             occurred_at: now,
             closed_at: None,
@@ -91,6 +96,7 @@ impl Notices {
     fn archive(&mut self, index: usize, now: Instant) {
         if let Some(mut notice) = self.active.remove(index) {
             notice.closed_at = Some(now);
+            notice.unread = false;
             self.closed.push_back(notice);
             if self.closed.len() > MESSAGES_KEPT {
                 self.closed.pop_front();
@@ -123,6 +129,20 @@ impl Notices {
             .iter()
             .map(|(rect, _)| *rect)
             .reduce(Rect::union)
+    }
+
+    pub fn unread_for(&self, module: &str) -> usize {
+        self.active
+            .iter()
+            .filter(|n| n.unread && n.module == module)
+            .count()
+    }
+
+    pub fn unread_pane(&self, pane: PaneId) -> usize {
+        self.active
+            .iter()
+            .filter(|n| n.unread && n.pane == Some(pane))
+            .count()
     }
 
     pub fn badge(&self) -> Option<String> {
@@ -188,11 +208,12 @@ impl App {
         let file = caller.file().rsplit(['/', '\\']).next().unwrap_or_default();
         let source = format!("{file}:{}", caller.line());
         let module = match file {
-            "remote.rs" | "remote_files.rs" => "Remote",
+            "remote.rs" | "remote_files.rs" | "remote_server.rs" => "Remote",
             "desk.rs" | "workspaces.rs" | "persist.rs" => "Sessions",
             "calendar.rs" => "Calendar",
             "sync_hub.rs" => "Sync center",
-            "agent_tools.rs" => "Agent",
+            "agent_tools.rs" | "agent.rs" | "agent_tasks.rs" => "Agent",
+            "todo.rs" => "Todo",
             "term_sessions.rs" => "Terminal",
             _ => "Workspace",
         };
@@ -207,10 +228,136 @@ impl App {
         source: String,
         module: &'static str,
     ) {
+        self.record_notice_at(message, important, source_key, source, module, None);
+    }
+
+    pub(crate) fn record_notice_at(
+        &mut self,
+        message: String,
+        important: bool,
+        source_key: String,
+        source: String,
+        module: &'static str,
+        pane: Option<PaneId>,
+    ) {
         let now = Instant::now();
         self.notices
-            .push(&message, important, source_key, source, module, now);
+            .push(&message, important, source_key, source, (module, pane), now);
         self.status = Some((message, now));
+    }
+
+    /// A notification is a reference to a component, never a command to retry.
+    pub(crate) fn open_notice_source(&mut self, id: u64) {
+        let target = self
+            .notices
+            .history()
+            .find(|n| n.id == id)
+            .map(|n| (n.pane, n.module));
+        let Some((pane, module)) = target else {
+            self.status = Some((t!("Notification no longer available"), Instant::now()));
+            return;
+        };
+        let opened = if let Some(pane) = pane {
+            self.reveal_notice_pane(pane, module)
+        } else {
+            self.reveal_notice_module(module)
+        };
+        if opened {
+            if let Some(notice) = self.notices.active.iter_mut().find(|n| n.id == id) {
+                notice.unread = false;
+            }
+        } else {
+            // Unavailable and app-wide notices still offer the full, copyable details.
+            self.show_messages_at(Some(id));
+        }
+    }
+
+    fn reveal_notice_pane(&mut self, id: PaneId, module: &str) -> bool {
+        if !self
+            .panes
+            .get(&id)
+            .is_some_and(|p| pane_module(&p.kind()) == module)
+        {
+            return false;
+        }
+        if let Some(launcher) = self.box_of(id) {
+            if launcher == Launcher::Messages {
+                return false;
+            }
+            if let Launcher::Addon(alias) = launcher {
+                if !crate::addons::launcher_for_alias(alias)
+                    .is_some_and(|(addon, _)| crate::addons::is_enabled(addon.as_str()))
+                {
+                    return false;
+                }
+            }
+        } else if let Some(kind) = self.docks.kind_of(id) {
+            kind.set_visible(self.ws.active_tab_mut(), true);
+            if kind == DockKind::Terminal {
+                self.sync_terminal_size();
+            }
+        } else if let Some(tab) = self
+            .ws
+            .tabs
+            .iter()
+            .position(|tab| !tab.hidden && tab.layout.contains(id))
+        {
+            if tab != self.ws.active {
+                self.ws.active = tab;
+                self.after_tab_change();
+            }
+        } else if (id == self.docks.mail && module == "Mail")
+            || (id == self.docks.db && module == "Database")
+        {
+            // Background panels can send a notice before their window is created.
+            return self.reveal_notice_module(module);
+        } else {
+            return false;
+        }
+        self.focus_pane(id);
+        self.focused_id() == id
+    }
+
+    fn reveal_notice_module(&mut self, module: &str) -> bool {
+        if let Some(kind) = DockKind::ALL
+            .into_iter()
+            .find(|kind| pane_module(&kind.pane_kind()) == module)
+        {
+            return self.reveal_notice_pane(self.docks.get(kind), module);
+        }
+        let command = match module {
+            "Sessions" => "session.manage",
+            "Sync center" => "sync.center",
+            #[cfg(target_os = "linux")]
+            "SSH" | "Remote" => "session.connections",
+            #[cfg(not(target_os = "linux"))]
+            "SSH" | "Remote" => "ssh.status",
+            "Database" | "Settings" => {
+                self.open_modal(if module == "Database" {
+                    Launcher::Db
+                } else {
+                    Launcher::Settings
+                });
+                return true;
+            }
+            _ => {
+                let Some(descriptor) = crate::addons::descriptors()
+                    .into_iter()
+                    .find(|d| d.title == module && crate::addons::is_enabled(d.id.as_str()))
+                else {
+                    return false;
+                };
+                let Some(launcher) = descriptor.launchers.first() else {
+                    return false;
+                };
+                return self
+                    .activate_addon_launcher(descriptor.id.as_str(), launcher.id.as_str(), false)
+                    .is_ok();
+            }
+        };
+        self.close_modal();
+        self.run_command(command, Vec::new());
+        true
     }
 
     pub(crate) fn click_notice(&mut self, x: u16, y: u16) -> bool {
@@ -308,6 +455,100 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn notification_bubble_and_enter_reveal_the_original_hidden_dock() {
+        let mut app = App::new_default();
+        let files = app.docks.files;
+        DockKind::Files.set_visible(app.ws.active_tab_mut(), false);
+        app.process_pane_requests(
+            files,
+            vec![robotou_core::Request::Alert("cannot save".into())],
+        );
+        let mut terminal = Terminal::new(TestBackend::new(180, 32)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let rect = app
+            .hitmap
+            .entries
+            .iter()
+            .find(|(_, hit)| matches!(hit, robotou_core::hitmap::Hit::DockToggle("files")))
+            .unwrap()
+            .0;
+        let badge = &terminal.backend().buffer()[(rect.right() - 1, rect.y)];
+        assert_eq!(badge.symbol(), "1");
+        assert_eq!(badge.bg, crate::ui::NOTICE_BG);
+        app.show_messages();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, None);
+        assert_eq!(app.focused_id(), files);
+        assert!(DockKind::Files.visible(app.ws.active_tab()));
+        assert_eq!(app.notices.unread_for("Files"), 0);
+        assert_eq!(
+            app.notices.active.len(),
+            1,
+            "opening never dismisses alerts"
+        );
+        app.process_pane_requests(
+            files,
+            vec![robotou_core::Request::Alert("cannot save".into())],
+        );
+        assert_eq!(app.notices.unread_for("Files"), 1);
+    }
+
+    #[test]
+    fn a_history_click_and_status_entry_follow_ids_even_after_an_arrival() {
+        let mut app = App::new_default();
+        let source = app.focused_id();
+        app.process_pane_requests(
+            source,
+            vec![robotou_core::Request::Notify("one\ntwo".into())],
+        );
+        app.notices.dismiss();
+        app.focus_pane(app.docks.files);
+        app.show_messages();
+        let mut terminal = Terminal::new(TestBackend::new(90, 28)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let area = crate::ui::box_panes(&app)[0].2;
+        app.process_pane_requests(
+            app.docks.agent,
+            vec![robotou_core::Request::Alert("agent event".into())],
+        );
+        let mut event = robotou_core::list::click_at(area.y + 1);
+        event.column = area.x + 1;
+        app.handle_mouse(event);
+        assert_eq!(app.focused_id(), source);
+        app.run_status_item(StatusItem::Message, (0, 0));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focused_id(), app.docks.agent);
+    }
+
+    #[test]
+    fn source_opens_the_existing_plugin_or_falls_back_to_details() {
+        let mut app = App::new_default();
+        app.open_modal(Launcher::Db);
+        let db = app.focused_id();
+        app.process_pane_requests(
+            db,
+            vec![robotou_core::Request::Alert("database busy".into())],
+        );
+        app.show_messages();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, Some(Launcher::Db));
+        assert_eq!(app.focused_id(), db);
+        app.record_notice_at(
+            "gone".into(),
+            true,
+            "gone".into(),
+            "closed".into(),
+            "Editor",
+            Some(PaneId(999999)),
+        );
+        let stale = app.notices.active.back().unwrap().id;
+        app.open_notice_source(stale);
+        assert_eq!(app.modal, Some(Launcher::Messages));
+        assert_eq!(app.notices.history().count(), 2);
+    }
 
     #[test]
     fn success_does_not_replace_or_expire_a_failure() {

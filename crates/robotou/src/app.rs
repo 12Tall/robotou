@@ -558,6 +558,8 @@ pub struct App {
     /// The `config.toml` text the browser reads its `[browser]` section from.
     pub(crate) browser_config: String,
     /// Validated file-preview commands from the user's `config.toml`.
+    #[cfg(feature = "desktop")]
+    pub(crate) markdown_edits: Vec<crate::webview::editor::MarkdownEdit>,
     pub(crate) preview_settings: crate::preview::Settings,
     /// App-thread bridge for isolated web preview/editor sessions.
     pub(crate) file_web: crate::file_web::wiring::FileWebCoordinator,
@@ -780,6 +782,8 @@ impl App {
             local_link: None,
             told_on_a_thread: false,
             browser_config: String::new(),
+            #[cfg(feature = "desktop")]
+            markdown_edits: Vec::new(),
             preview_settings: crate::preview::Settings::default(),
             file_web: crate::file_web::wiring::FileWebCoordinator::default(),
             pending_web_previews: HashMap::new(),
@@ -1507,6 +1511,10 @@ impl App {
         self.refresh_replace_open_epochs();
         let mut dirty = self.poll_git_badge();
         #[cfg(feature = "desktop")]
+        {
+            dirty |= self.poll_markdown_edits();
+        }
+        #[cfg(feature = "desktop")]
         if let Some(result) = self.capture.poll() {
             match result {
                 Err(message) => self.record_notice_from(
@@ -2085,14 +2093,14 @@ impl App {
                 let object = path.unwrap_or_else(|| pane.map(|p| p.title()).unwrap_or_default());
                 let label = t!("Pane {id}: {name}", id = pane_id.0, name = object);
                 let module = pane.map_or("Workspace", |p| crate::notices::pane_module(&p.kind()));
-                (key, label, module)
+                (pane_id, key, label, module)
             });
         self.process_requests_from(source, requests);
     }
 
     fn process_requests_from(
         &mut self,
-        source: Option<(String, String, &'static str)>,
+        source: Option<(PaneId, String, String, &'static str)>,
         requests: Vec<Request>,
     ) {
         for request in requests {
@@ -2101,15 +2109,29 @@ impl App {
                 Request::Confirm(confirm) => self.ask(confirm),
                 Request::Job(job) => self.add_job(job),
                 Request::Notify(message) => {
-                    if let Some((key, label, module)) = &source {
-                        self.record_notice_from(message, false, key.clone(), label.clone(), module);
+                    if let Some((pane, key, label, module)) = &source {
+                        self.record_notice_at(
+                            message,
+                            false,
+                            key.clone(),
+                            label.clone(),
+                            module,
+                            Some(*pane),
+                        );
                     } else {
                         self.notify(message);
                     }
                 }
                 Request::Alert(message) => {
-                    if let Some((key, label, module)) = &source {
-                        self.record_notice_from(message, true, key.clone(), label.clone(), module);
+                    if let Some((pane, key, label, module)) = &source {
+                        self.record_notice_at(
+                            message,
+                            true,
+                            key.clone(),
+                            label.clone(),
+                            module,
+                            Some(*pane),
+                        );
                     } else {
                         self.alert(message);
                     }
@@ -3180,6 +3202,8 @@ impl App {
                     | "file.open_prompt"
                     | "menu.main"
                     | "panel.hide_terminal"
+                    | "remote.layout_history"
+                    | "remote.layout_pick"
                     | "remote.layout_save"
                     | "remote.layout_restore"
                     | "remote.push"
@@ -3371,9 +3395,6 @@ impl App {
             "file.follow_memo_link"
                 if args.len() == 1 && self.modal == Some(Launcher::Addon("memo")) =>
             {
-                if self.remote.workspace.is_some() {
-                    bail!(t!("Link outside the workspace or unavailable"));
-                }
                 self.follow_link_from(&self.files_root(), &args[0])
                     .map_err(anyhow::Error::msg)?;
                 if self.modal == Some(Launcher::Addon("memo")) {
@@ -3395,6 +3416,13 @@ impl App {
                 .preview_file_command(&args)
                 .map_err(anyhow::Error::msg)?,
             "file.preview_follow" => self.toggle_preview_follow().map_err(anyhow::Error::msg)?,
+            #[cfg(feature = "desktop")]
+            "file.edit_markdown" => {
+                let (path, _) = self
+                    .selected_preview_path(&args)
+                    .map_err(anyhow::Error::msg)?;
+                self.edit_markdown(path)?;
+            }
             "file.edit_source" => {
                 let (path, _) = self
                     .selected_preview_path(&args)
@@ -3767,6 +3795,8 @@ impl App {
             "remote.terminal" => self.remote_terminal(),
             "remote.terminal_new" => self.remote_terminal_new(args.first().map(String::as_str)),
             "remote.layout_save" => self.ask_layout_save()?,
+            "remote.layout_history" => self.request_layout_history()?,
+            "remote.layout_pick" => self.pick_layout_history(&args)?,
             "remote.layout_restore" => self.share_layout(None)?,
             "remote.push" => self.remote_push(),
             "remote.overwrite" => self.remote_overwrite(),
@@ -4133,6 +4163,11 @@ impl App {
                 );
             }
             "messages.show" => self.show_messages(),
+            "messages.open" => {
+                if let Some(id) = args.first().and_then(|s| s.parse().ok()) {
+                    self.open_notice_source(id);
+                }
+            }
             "help.sponsor" => self.open_modal(Launcher::Support),
             "messages.dismiss" => self.notices.dismiss(),
             "messages.clear" => {
@@ -5020,6 +5055,9 @@ fn build_registry() -> CommandRegistry {
             "Toggle preview following file selection",
         )
         .slash("file preview_follow"),
+        #[cfg(feature = "desktop")]
+        CommandSpec::new("file.edit_markdown", "Edit Markdown visually")
+            .slash("file edit_markdown"),
         CommandSpec::new("file.edit_source", "Edit source").slash("file edit_source"),
         CommandSpec::new("file.preview_image", "Preview image in terminal")
             .slash("file preview_image")
@@ -5145,6 +5183,8 @@ fn build_registry() -> CommandRegistry {
             "Remote: a terminal on the host (kept by its server)",
         )
         .slash("remote terminal"),
+        CommandSpec::new("remote.layout_history", "Remote: editor layout history")
+            .slash("remote layout-history"),
         CommandSpec::new("remote.layout_save", "Remote: save editor layout on host")
             .slash("remote layout-save"),
         CommandSpec::new(

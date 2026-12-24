@@ -3,7 +3,7 @@
 //! doing it. A remote workspace needs the server (M8-6): a host without one, or with one of
 //! another protocol, is told so. An upgrade replaces the executable only. Existing
 //! connections and their daemons stay alive. The platform release is checked against the
-//! release's SHA-256 here and again on the host (see `robotou_remote::deploy`).
+//! release’s SHA-256 before extraction (see `robotou_remote::deploy`).
 
 mod lsp;
 
@@ -71,13 +71,12 @@ pub struct InstallJob {
     pub(crate) tools: Vec<lsp::Tool>,
 }
 
-/// Installs the server for `job`; the installed path. The real one downloads the stable release and
-/// uploads it; tests set a fake.
+/// Installs the server for `job`; the installed path. Tests set a fake.
 /// `progress` shows how far it is, and is cancelled when the user stops it in the jobs list.
 pub type InstallServer =
     fn(&InstallJob, &Arc<dyn Transport>, &OpenSsh, &Job) -> Result<String, String>;
 
-/// The latest stable release for the host, checked, then [`deploy::install`] over SFTP.
+/// Prefer a verified host download. Offline archives always use SFTP.
 pub fn install_from_release(
     job: &InstallJob,
     transport: &Arc<dyn Transport>,
@@ -99,7 +98,29 @@ pub fn install_from_release(
         None => {
             progress.phase(t!("finding the newest build"));
             let release = crate::update::latest_for(job.target).map_err(|e| format!("{e:#}"))?;
-            progress.phase(t!("downloading"));
+            if progress.cancelled() {
+                return Err(t!("stopped"));
+            }
+            progress.phase(t!("Downloading and verifying the server on the host"));
+            let cancel = progress.cancel_flag();
+            if let Some(path) = deploy::install_direct(
+                transport.as_ref(),
+                || Sftp::spawn(ssh.sftp_command(&job.destination)?),
+                &job.destination,
+                &job.home,
+                job.windows,
+                &release.url,
+                &release.sha256,
+                &cancel,
+            )? {
+                return Ok(format!("{path} ({})", release.short()));
+            }
+            if progress.cancelled() {
+                return Err(t!("stopped"));
+            }
+            progress.phase(t!(
+                "Host download failed. Downloading on the client for upload"
+            ));
             let (binary, digest) =
                 crate::update::binary_for_host_with(&release, &mut |done, total| {
                     progress.progress(done, total, Unit::Bytes);
@@ -476,7 +497,7 @@ impl App {
                     archive = archive.display()
                 ),
                 None => t!(
-                    "robotou downloads the newest build for {target} and checks its SHA-256",
+                    "The host tries to download the latest {target} build from GitHub first. If that fails, the client uploads it. Both paths verify SHA-256",
                     target
                 ),
             };
@@ -493,7 +514,7 @@ impl App {
                     )
                 } else {
                     t!(
-                        "{source}, and uploads it (about 10 MB, no root).",
+                        "{source}. No root access required.",
                         source
                     )
                 },

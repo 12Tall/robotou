@@ -1,4 +1,6 @@
-import { Editor, InputRule, Mark } from '@tiptap/core';
+import { TableKit } from '@tiptap/extension-table';
+import { TaskItem, TaskList } from '@tiptap/extension-list';
+import { Editor, InputRule, Mark, Node } from '@tiptap/core';
 import { StarterKit } from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import { BlockMath, InlineMath, Mathematics } from '@tiptap/extension-mathematics';
@@ -32,6 +34,8 @@ const TOOLS = [
   { id: 'math-inline', glyph: '$x$', zh: '行内公式', en: 'Inline formula', math: 'inline' },
   { id: 'math-block', glyph: '$$', zh: '块级公式', en: 'Block formula', math: 'block' },
   null,
+  { id: 'image', glyph: '▧', zh: '插入图片', en: 'Insert image' },
+  { id: 'file', glyph: '↗', zh: '插入文件引用', en: 'Insert file reference' },
   { id: 'source', glyph: 'MD', zh: '切换源码 Ctrl+M', en: 'Toggle source Ctrl+M' },
 ];
 const CSS = `
@@ -55,6 +59,11 @@ main{flex:1;min-height:0;display:flex}.stage{flex:1;min-width:0;overflow:auto}
 .tiptap{min-height:100%;outline:0;caret-color:#86caff;box-sizing:content-box}
 .stage.empty .tiptap::before{content:attr(data-placeholder);float:left;height:0;color:#95a9c1;pointer-events:none}
 .tiptap li p{margin:.15em 0}
+.tiptap img{max-width:100%;max-height:420px}
+.tiptap ul[data-type=taskList]{list-style:none;padding-left:6px}
+.tiptap li[data-type=taskItem]{display:flex;gap:8px}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;max-width:90vw}
+dialog input{display:block;padding:6px;background:var(--bg);border:1px solid var(--line);width:min(420px,70vw);margin:4px 0 12px}
 .lnk{color:#86caff;text-decoration:underline}::selection{background:#77aeff66}
 .tiptap-mathematics-render{cursor:pointer;border-radius:4px;padding:0 3px;white-space:normal}.tiptap-mathematics-render:hover,.ProseMirror-selectednode{background:#31516c}
 .tiptap [data-type=block-math]{text-align:center;padding:10px;overflow-x:auto}math{font-family:'STIX Two Math','Latin Modern Math','Noto Sans Math',math;font-size:1.15em}annotation{display:none}
@@ -64,7 +73,7 @@ footer .note{flex:1;min-width:0;overflow-wrap:anywhere}footer .bad{color:var(--b
 
 const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
 const csp = el('meta', { httpEquiv: 'Content-Security-Policy',
-  content: "img-src 'none'; media-src 'none'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" });
+  content: "img-src data:; media-src 'none'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" });
 document.head.append(csp, el('style', { textContent: CSS }));
 const title = el('input', { id: 'title', type: 'text', autocomplete: 'off', spellcheck: false });
 const saveButton = el('button', { id: 'save', type: 'button' });
@@ -100,6 +109,81 @@ const InertLink = Mark.create({
     return auto ? text : `[${text}](${href}${hint ? ` "${hint}"` : ''})`;
   },
 });
+// Preserve the Markdown destination verbatim. Never give the editor a file URL.
+let images = new Map();
+const ImageRef = Node.create({
+  name: 'image', inline: true, group: 'inline', atom: true,
+  addAttributes: () => ({ src: {default:''}, alt: {default:''}, raw: {default:''} }),
+  markdownTokenName: 'image',
+  parseMarkdown: token => ({ type:'image', attrs:{src:token.href, alt:token.text, raw:token.raw} }),
+  renderMarkdown: node => node.attrs.raw,
+  renderHTML: ({node}) => {
+    const {alt} = node.attrs;
+    const src = images.get(node.attrs.src) || node.attrs.src;
+    return /^data:image\/(png|jpeg|gif|webp);base64,/i.test(src)
+      ? ['img', {src, alt}]
+      : ['span',{class:'lnk',title:src},'▧ ' + (alt || src)];
+  },
+});
+
+function insertReference(md) {
+  if (source) {
+    area.setRangeText(md, area.selectionStart, area.selectionEnd, 'end');
+    area.focus(); refresh();
+  } else {
+    const parsed = editor.markdown.parse(md);
+    const first = parsed.content?.[0];
+    const content = first?.type === 'image' ? [first] : first?.content;
+    if (!content || !faithful(md, editor.markdown.serialize(parsed))) {
+      note(T.unsafe,true); return;
+    }
+    const {to, node} = editor.state.selection;
+    const chain = editor.chain().focus();
+    if(node) chain.setTextSelection(TextSelection.near(editor.state.doc.resolve(to),1).from);
+    chain.insertContent(content).command(({tr})=>{
+      if(tr.selection.node) tr.setSelection(TextSelection.near(tr.doc.resolve(tr.selection.to),1));
+      return true;
+    }).run();
+  }
+}
+function referenceDialog(image) {
+  if (!applyFormula()) return;
+  const dialog=el('dialog');
+  const path=el('input',{required:true,placeholder:image?'images/photo.png':'docs/notes.md'});
+  const name=el('input',{placeholder:zh?'默认使用文件名':'Defaults to the filename'});
+  const submit=el('button',{className:'apply',type:'submit',textContent:T.apply});
+  const cancel=el('button',{type:'button',textContent:T.cancel});
+  const form=el('form',{},el('label',{},zh?'工作区路径或网址':'Workspace path or URL',path),
+    el('label',{},zh?'显示文字':'Label',name),submit,cancel);
+  dialog.append(form); document.body.append(dialog);
+  dialog.onclose=()=>{dialog.remove(); if(source) area.focus(); else editor.commands.focus();};
+  cancel.onclick=()=>dialog.close();
+  path.oninput=()=>path.setCustomValidity('');
+  form.onsubmit=e=>{
+    e.preventDefault();
+    const dest=path.value.trim().replace(/\\/g,'/');
+    if(!dest || (/^[a-z][\w+.-]*:/i.test(dest) && !/^https?:\/\//i.test(dest))) {
+      path.setCustomValidity(zh?'请使用相对路径或 HTTP(S) 网址':'Use a relative path or HTTP(S) URL');
+      path.reportValidity();return;
+    }
+    const label=(name.value.trim()||dest.split('/').pop()||dest).replace(/[\\[\]]/g,'\\$&');
+    const href=dest.replace(/[\s()<>"\[\]]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
+    dialog.close();
+    insertReference((image?'!':'')+'['+label+']('+href+')');
+  };
+  dialog.showModal();path.focus();
+}
+window.addEventListener('paste', e=>{
+  if (!editor || !(stage.contains(e.target)||e.target===area)) return;
+  const file=[...e.clipboardData.files].find(f=>/^image\/(png|jpeg|gif|webp)$/.test(f.type));
+  if(!file)return;
+  e.preventDefault();e.stopPropagation();
+  if(file.size>700*1024){note(zh?'图片过大，请使用图片路径':'Image too large. Insert an image path instead.',true);return;}
+  const reader=new FileReader(), target=editor, raw=source;
+  reader.onload=()=>{if(target===editor&&raw===source)insertReference('![image]('+reader.result+')');};
+  reader.readAsDataURL(file);
+},true);
+
 const InlineFormula = InlineMath.extend({
   markdownTokenizer: { name: 'inlineMath', level: 'inline', start: src => src.indexOf('$'), tokenize: src => {
     const m = /^\$([^\s$](?:[^$]*[^\s$])?)\$(?![\d$])/.exec(src);
@@ -130,7 +214,7 @@ const Formulas = Mathematics.extend({
     return [BlockFormula.configure({ ...blockOptions, katexOptions: { ...katexOptions, displayMode: true } }), InlineFormula.configure({ ...inlineOptions, katexOptions })];
   },
 });
-const extensions = () => [StarterKit.configure({ link: false, underline: false }), InertLink, Markdown, Formulas.configure({
+const extensions = () => [StarterKit.configure({ link: false, underline: false }), InertLink, ImageRef, TableKit, TaskList, TaskItem.configure({nested:true}), Markdown, Formulas.configure({
   katexOptions: KATEX,
   inlineOptions: { onClick: (node, pos) => openFormula('inline', pos, node.attrs.latex) },
   blockOptions: { onClick: (node, pos) => openFormula('block', pos, node.attrs.latex) },
@@ -153,10 +237,23 @@ const snapshot = () => ({ title: title.value === titleBase ? titleRaw : title.va
 const note = (text = '', bad = false) => { notice.textContent = text; notice.classList.toggle('bad', bad); };
 const fill = text => { srcText = text; area.value = text; srcBase = area.value; };
 
+// A standalone Markdown image can be returned as an inline node at the
+// document root. Wrap it before ProseMirror initializes the selection.
+function parseDocument(src) {
+  const doc = editor.markdown.parse(src);
+  for (const node of [doc, ...(doc.content || [])]) {
+    if (node.type === 'doc' || node.type === 'blockquote') {
+      node.content = node.content?.map(child => child.type === 'image'
+        ? { type:'paragraph', content:[child] } : child);
+    }
+  }
+  editor.schema.nodeFromJSON(doc).check();
+  return doc;
+}
 function pasteMarkdown(text, _context, plain) {
   if (plain) return null;
   try {
-    const src = text.replace(/\r\n?/g, '\n'), json = editor.markdown.parse(src);
+    const src = text.replace(/\r\n?/g, '\n'), json = parseDocument(src);
     if (!faithful(src, editor.markdown.serialize(json))) return null;
     const doc = editor.schema.nodeFromJSON(json), size = doc.content.size;
     return size ? doc.slice(doc.firstChild.isTextblock ? 1 : 0, doc.lastChild.isTextblock ? size - 1 : size) : null;
@@ -174,7 +271,14 @@ function loadVisual(text) {
     } });
   let ok = true;
   editor?.destroy(); editor = null; stage.replaceChildren();
-  try { editor = make(src); } catch { stage.replaceChildren(); editor = make(''); ok = false; }
+  editor = make('');
+  if (src) {
+    try {
+      const doc = parseDocument(src);
+      editor.view.dispatch(editor.state.tr.replaceWith(0, editor.state.doc.content.size,
+        editor.schema.nodeFromJSON(doc).content).setMeta('addToHistory', false).setMeta('preventUpdate', true));
+    } catch { ok = false; }
+  }
   // Let the trailing-paragraph plugin settle before recording the untouched document.
   editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).setMeta('preventUpdate', true));
   baseDoc = editor.state.doc; rawBase = text;
@@ -184,6 +288,7 @@ function updateTools() {
   if (!editor) return;
   for (const t of TOOLS) {
     if (!t) continue;
+    if (['image','file'].includes(t.id)) t.button.disabled = !source && editor.isActive('codeBlock');
     if (t.run) t.button.disabled = source || !t.run(editor.can().chain()).run();
     if (t.math) t.button.disabled = source || editor.isActive('codeBlock');
     if (t.on || t.id === 'source') t.button.setAttribute('aria-pressed', String(t.on ? !source && editor.isActive(...t.on) : source));
@@ -245,6 +350,10 @@ function toggleSource() {
 function save() {
   if (!editor || !applyFormula()) return;
   if (pending) { again = true; return; }
+  if(new TextEncoder().encode(body()).length>1048576){
+    note(zh?'正文超过 1 MiB，请缩小图片或改用引用':'Body exceeds 1 MiB. Resize images or use references.',true);
+    return;
+  }
   note(); pending = snapshot(); refresh();
   try {
     const message = JSON.stringify(pending);
@@ -264,10 +373,19 @@ window.startMemo = data => {
   // Use the file preview stylesheet for the writing surface. Keep the toolbar and source view independent.
   const sheet = data.markdownCss.replace(/^body /m, '.stage ').replace(/^article /m, '.tiptap ');
   document.head.append(el('style', { textContent: sheet }));
+  images = new Map(Object.entries(data.images || {}));
   zh = !!data?.zh; T = zh ? TEXT.zh : TEXT.en; document.documentElement.lang = zh ? 'zh-CN' : 'en';
+  if (data.file) {
+    title.readOnly=true;
+    T={...T,save:zh?'应用到编辑器':'Apply to editor',clean:zh?'已同步到编辑器':'In editor',
+      keys:zh?'Ctrl+S 应用到编辑器 · 在主窗口保存文件':'Ctrl+S applies edits · Save the file in the main window'};
+  }
   title.placeholder = T.title; title.setAttribute('aria-label', T.title); area.setAttribute('aria-label', T.source); field.placeholder = T.field;
   saveButton.textContent = T.save; applyButton.textContent = T.apply; cancelButton.textContent = T.cancel; removeButton.textContent = T.remove; keys.textContent = T.keys;
-  for (const t of TOOLS) if (t) { t.button.title = zh ? t.zh : t.en; t.button.setAttribute('aria-label', t.button.title); }
+  for (const t of TOOLS) if (t) {
+    if(t.id==='image') t.button.textContent=zh?'图片':'Image';
+    if(t.id==='file') t.button.textContent=zh?'文件':'File';
+    t.button.title = zh ? t.zh : t.en; t.button.setAttribute('aria-label', t.button.title); }
   pending = null; again = false; closeFormula(); note();
   titleRaw = String(data?.title ?? ''); title.value = titleRaw; titleBase = title.value;
   const text = String(data?.body ?? ''); crlf = text.includes('\r\n');
@@ -281,7 +399,7 @@ for (const t of TOOLS) {
   if (!t) { nav.append(el('i')); continue; }
   t.button = el('button', { id: t.id, type: 'button', textContent: t.glyph });
   t.button.addEventListener('mousedown', e => e.preventDefault());
-  t.button.addEventListener('click', () => { if (!editor) return; if (t.run) t.run(editor.chain().focus()).run(); else if (t.math) newFormula(t.math); else toggleSource(); });
+  t.button.addEventListener('click', () => { if (!editor) return; if (t.run) t.run(editor.chain().focus()).run(); else if (t.math) newFormula(t.math); else if (t.id==='image'||t.id==='file') referenceDialog(t.id==='image'); else toggleSource(); });
   nav.append(t.button);
 }
 title.addEventListener('keydown', e => {

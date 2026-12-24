@@ -17,10 +17,14 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 getrandom = "0.2"
+crypto_secretstream = "0.2"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.31", features = ["net"] }
+nix = { version = "0.31", features = ["net", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

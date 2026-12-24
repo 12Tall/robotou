@@ -247,7 +247,7 @@ impl App {
                     let origin = cut_to(&notice.source.replace(['\r', '\n'], " "), 22);
                     let text = cut_to(&single, 49 - origin.width());
                     let label = format!("{icon} #{}  {origin} — {text}  {when}", notice.id);
-                    items.push(entry(label, "messages.show"));
+                    items.push(entry(label, &format!("messages.open {}", notice.id)));
                     dimmed.push(false);
                 }
                 if items.is_empty() {
@@ -313,8 +313,12 @@ impl App {
 
     /// Pending notices first, followed by the most recently closed cards.
     pub(crate) fn show_messages(&mut self) {
+        self.show_messages_at(None);
+    }
+
+    pub(crate) fn show_messages_at(&mut self, selected: Option<u64>) {
         let now = Instant::now();
-        let mut text = String::new();
+        let mut items = Vec::new();
         for notice in self.notices.history() {
             let ago = now.saturating_duration_since(notice.occurred_at).as_secs();
             let when = if ago < 60 {
@@ -330,16 +334,19 @@ impl App {
                     t!("{n}s ago", n = now.saturating_duration_since(at).as_secs())
                 ),
             };
-            let icon = if notice.important { "!" } else { "i" };
-            text.push_str(&format!(
-                "{icon} #{}  {when}  {state}  {}\n    {}\n",
+            let severity = if notice.important {
+                tr("Alert")
+            } else {
+                tr("Information")
+            };
+            let header = format!(
+                "{} · {} · #{} · {when} · {state} · {}",
+                tr(notice.module),
+                severity,
                 notice.id,
-                notice.source,
-                notice.text.replace('\n', "\n    ")
-            ));
-        }
-        if text.is_empty() {
-            text = format!("{}\n", tr("No messages yet."));
+                notice.source
+            );
+            items.push((notice.id, format!("{header}\n{}", notice.text)));
         }
         let launcher = crate::app::Launcher::Messages;
         self.open_modal(launcher);
@@ -348,8 +355,10 @@ impl App {
             if self.modal == Some(launcher) {
                 self.notices.tray_seen_at = Some(now);
             }
-            self.panes
-                .insert(id, Box::new(crate::information::Info::messages(text)));
+            self.panes.insert(
+                id,
+                Box::new(crate::information::Info::messages(items, selected)),
+            );
         }
     }
 }

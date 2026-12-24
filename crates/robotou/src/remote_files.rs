@@ -902,6 +902,34 @@ impl App {
         }
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn fetch_markdown_for_edit(&mut self, path: &Path) -> Result<(), String> {
+        let copies = &self
+            .remote
+            .workspace
+            .as_ref()
+            .ok_or_else(|| t!("the remote workspace is closed"))?
+            .copies;
+        let (path, rel) = copies
+            .target(path)
+            .ok_or_else(|| t!("Link outside the workspace or unavailable"))?;
+        // Never refetch over an open draft or a copy awaiting upload.
+        let keep = copies
+            .entries
+            .get(rel.as_str())
+            .is_some_and(|e| e.new_file || (e.state != CopyState::OnHost && path.is_file()))
+            || self
+                .panes
+                .values()
+                .any(|p| p.open_file_text(&path).is_some());
+        if keep {
+            self.edit_cached_markdown(path).map_err(|e| e.to_string())?;
+        } else {
+            self.start_fetch(&path, rel, Purpose::EditMarkdown);
+        }
+        Ok(())
+    }
+
     /// Opens a cached copy of a remote file, fetching it first unless a copy with changes the
     /// host does not have is kept, or it is already open. Returns false for files that are not
     /// in the remote workspace.
@@ -2536,6 +2564,14 @@ impl App {
             return false;
         };
         match purpose {
+            #[cfg(feature = "desktop")]
+            Purpose::EditMarkdown => match self.edit_cached_markdown(path.to_owned()) {
+                Ok(()) => true,
+                Err(error) => {
+                    self.notify(error.to_string());
+                    false
+                }
+            },
             Purpose::Open | Purpose::Preview => {
                 self.view_remote_copy(path, purpose == Purpose::Preview);
                 true

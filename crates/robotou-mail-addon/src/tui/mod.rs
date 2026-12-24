@@ -76,26 +76,6 @@ pub fn vault_path() -> Option<PathBuf> {
     robotou_vault::mail_vault_path()
 }
 
-/// Opens `url` in the system's browser; false when there is no way to.
-fn open_in_system_browser(url: &str) -> bool {
-    use std::process::{Command, Stdio};
-    let mut command = if cfg!(target_os = "windows") {
-        let mut c = Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", url]);
-        c
-    } else {
-        let mut c = Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
 // Form labels and choices: English, translated where drawn (see `texts`).
 const ADDRESS: &str = "Address";
 const NAME: &str = "Your name";
@@ -729,6 +709,7 @@ struct ReadingLayout {
     width: u16,
     headers: Vec<Line<'static>>,
     body: Vec<Line<'static>>,
+    text_links: Vec<body::TextLink>,
     /// Body rows visible at the last render.
     shown: usize,
     /// Whether the last frame needed the bar.
@@ -1109,7 +1090,7 @@ impl MailPane {
             seen: 0,
             sibling: None,
             sibling_generation: None,
-            open_url: open_in_system_browser,
+            open_url: robotou_core::links::open_in_system_browser,
             endpoints: Provider::endpoints,
             export: None,
             renewed_tx,
@@ -5197,46 +5178,57 @@ fn wrap_styled_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
 /// The message body is plain text, so it can keep Ratatui's word breaks without allocating one
 /// owned value per grapheme.
 fn wrap_body(text: &str, width: u16) -> Vec<Line<'static>> {
+    wrap_body_links(text, width, &mut Vec::new())
+}
+
+fn wrap_body_links(text: &str, width: u16, links: &mut Vec<body::TextLink>) -> Vec<Line<'static>> {
+    links.clear();
     let width = usize::from(width.max(1));
     let mut rows = Vec::new();
     for source in text.lines() {
-        if source.len() <= width || source.width() <= width {
-            rows.push(Line::raw(source.to_string()));
-            continue;
-        }
-        let span = Span::raw(source);
-        let mut row = String::new();
-        let mut used = 0;
-        let mut break_at = None;
-        let mut previous_whitespace = false;
-        for grapheme in span.styled_graphemes(Style::default()) {
-            let grapheme_width = grapheme.symbol.width();
-            if grapheme_width > width {
-                continue;
-            }
-            while used > 0 && used + grapheme_width > width {
-                if let Some((at, before)) = break_at.filter(|(at, _)| *at < row.len()) {
-                    let rest = row.split_off(at);
-                    rows.push(Line::raw(std::mem::replace(&mut row, rest)));
-                    used -= before;
-                } else {
-                    rows.push(Line::raw(std::mem::take(&mut row)));
-                    used = 0;
-                }
-                break_at = None;
-                previous_whitespace = false;
-            }
-            let whitespace = grapheme.is_whitespace();
-            if !whitespace && previous_whitespace {
-                break_at = Some((row.len(), used));
-            }
-            row.push_str(grapheme.symbol);
-            used += grapheme_width;
-            previous_whitespace = whitespace;
-        }
-        rows.push(Line::raw(row));
+        let base = rows.len();
+        wrap_body_line(source, width, &mut rows);
+        body::mark_links(source, &mut rows[base..], base, links);
     }
     rows
+}
+
+fn wrap_body_line(source: &str, width: usize, rows: &mut Vec<Line<'static>>) {
+    if source.len() <= width || source.width() <= width {
+        rows.push(Line::raw(source.to_string()));
+        return;
+    }
+    let span = Span::raw(source);
+    let mut row = String::new();
+    let mut used = 0;
+    let mut break_at = None;
+    let mut previous_whitespace = false;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let grapheme_width = grapheme.symbol.width();
+        if grapheme_width > width {
+            continue;
+        }
+        while used > 0 && used + grapheme_width > width {
+            if let Some((at, before)) = break_at.filter(|(at, _)| *at < row.len()) {
+                let rest = row.split_off(at);
+                rows.push(Line::raw(std::mem::replace(&mut row, rest)));
+                used -= before;
+            } else {
+                rows.push(Line::raw(std::mem::take(&mut row)));
+                used = 0;
+            }
+            break_at = None;
+            previous_whitespace = false;
+        }
+        let whitespace = grapheme.is_whitespace();
+        if !whitespace && previous_whitespace {
+            break_at = Some((row.len(), used));
+        }
+        row.push_str(grapheme.symbol);
+        used += grapheme_width;
+        previous_whitespace = whitespace;
+    }
+    rows.push(Line::raw(row));
 }
 
 fn rebuild_reading_layout(reading: &mut Reading, width: u16, extra_headers: Option<(bool, bool)>) {
@@ -5264,7 +5256,8 @@ fn rebuild_reading_layout(reading: &mut Reading, width: u16, extra_headers: Opti
         .iter()
         .flat_map(|line| wrap_styled_line(line, width))
         .collect();
-    reading.layout.body = wrap_body(&reading.message.text, width);
+    reading.layout.body =
+        wrap_body_links(&reading.message.text, width, &mut reading.layout.text_links);
 }
 
 /// `text` cut to `width` cells, with … when cut. Ratatui's styled graphemes keep combining
@@ -5744,6 +5737,19 @@ fn render_reading(
             .skip(reading.scroll)
             .take(shown)
             .cloned(),
+    );
+    let skip = header_rows.min(content.height.into()) as u16;
+    reading.layout.inline.show_text(
+        pane_local(
+            Rect::new(
+                content.x,
+                content.y + skip,
+                content.width,
+                content.height - skip,
+            ),
+            origin,
+        ),
+        reading.scroll,
     );
     render_text(content, buf, lines);
 
@@ -6977,6 +6983,28 @@ impl Pane for MailPane {
                 if let State::Open(open) = &mut self.state {
                     open.agent.focused = false;
                     if let View::Read(reading) = &mut open.view {
+                        if reading.save.is_none()
+                            && ev.kind == MouseEventKind::Down(MouseButton::Left)
+                        {
+                            let layout = &mut reading.layout;
+                            if let Some(target) = layout.inline.link(at, &layout.text_links) {
+                                if !ctx.double_click() {
+                                    match target {
+                                        robotou_core::graphics::HtmlLink::Anchor(y) => {
+                                            layout.inline.set_first(y);
+                                        }
+                                        robotou_core::graphics::HtmlLink::Url(url) => {
+                                            if robotou_core::links::web_url(&url).is_none()
+                                                || !(self.open_url)(&url)
+                                            {
+                                                ctx.notify(t!("Cannot open this web link."));
+                                            }
+                                        }
+                                    }
+                                }
+                                return Handled::Yes;
+                            }
+                        }
                         if reading.save.is_none()
                             && reading.layout.inline.mouse(ev, ctx.double_click())
                         {

@@ -718,9 +718,7 @@ impl Categories {
                 width,
                 height,
             );
-            let block = ratatui::widgets::Block::bordered()
-                .title(tr("Bayesian categories"))
-                .border_style(Style::default().fg(Color::Cyan));
+            let block = robotou_core::theme::window_block().title(tr("Bayesian categories"));
             let inner = block.inner(rect);
             Clear.render(rect, buf);
             block.render(rect, buf);

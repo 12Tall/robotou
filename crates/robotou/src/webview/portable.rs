@@ -51,12 +51,13 @@ pub(super) fn pdf(data: Vec<u8>, width: u32, page: u32) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn preview(html: String, width: u32, height: u32, page: u32) -> Result<()> {
+pub(super) fn preview(html: String, width: u32, height: u32, page: u32, live: bool) -> Result<()> {
     run(View::Preview {
         html,
         width,
         height,
         page,
+        live,
     })
 }
 pub(super) fn editor(title: &str, zh: bool, start: String) -> Result<()> {
@@ -73,6 +74,7 @@ enum View {
         width: u32,
         height: u32,
         page: u32,
+        live: bool,
     },
     Editor {
         title: String,
@@ -82,6 +84,7 @@ enum View {
 }
 enum Event {
     Loaded,
+    Input(Option<String>),
     Message(String),
     Measured(String),
     Image(Option<Vec<u8>>),
@@ -94,6 +97,7 @@ struct App {
     window: Option<Window>,
     loaded: bool,
     measure_at: Option<Instant>,
+    inputs: String,
     frame: Option<(String, u32, u32)>,
     result: Result<()>,
 }
@@ -113,6 +117,7 @@ fn run(view: View) -> Result<()> {
         window: None,
         loaded: false,
         measure_at: None,
+        inputs: "[]".into(),
         frame: None,
         result: Err(anyhow::anyhow!("view closed")),
     };
@@ -206,11 +211,22 @@ impl App {
                 self.loaded = true;
                 match &self.view {
                     View::Editor { start, .. } => web.evaluate_script(start)?,
-                    View::Preview { .. } => {
+                    View::Preview { live, .. } => {
+                        if *live {
+                            let proxy = self.proxy.clone();
+                            snapshot::read_inputs(move |batch| {
+                                proxy.send_event(Event::Input(batch)).is_ok()
+                            });
+                        }
                         self.measure_at = Some(Instant::now() + Duration::from_millis(200))
                     }
                 }
             }
+            Event::Input(Some(events)) => {
+                self.inputs = events;
+                self.measure()?;
+            }
+            Event::Input(None) => return Ok(true),
             Event::Message(message) => {
                 let View::Editor { zh, .. } = &self.view else {
                     anyhow::bail!("not a memo")
@@ -253,6 +269,11 @@ impl App {
                     anyhow::bail!("not a preview")
                 };
                 let (metrics, height): (String, u32) = serde_json::from_str(&value)?;
+                if metrics.is_empty() && matches!(self.view, View::Preview { live: true, .. }) {
+                    io::stdout().write_all(b"\n")?;
+                    io::stdout().flush()?;
+                    return Ok(false);
+                }
                 ensure!(
                     height > 0
                         && height <= 10_000
@@ -281,7 +302,8 @@ impl App {
                 let mut output = io::stdout().lock();
                 snapshot::write_header(&mut output, &metrics, width as usize, height as usize)?;
                 output.write_all(&image)?;
-                return Ok(true);
+                output.flush()?;
+                return Ok(!matches!(self.view, View::Preview { live: true, .. }));
             }
             _ => {}
         }
@@ -289,9 +311,21 @@ impl App {
     }
 
     fn measure(&self) -> Result<()> {
-        if let View::Preview { width, page, .. } = self.view {
-            let script = snapshot::measure(width, page);
-            let js=format!("(()=>{{const data={script}; return [data,Math.min({},Math.max(1,document.documentElement.scrollHeight))]}})()", (15_000_000 / width).min(10_000));
+        if let View::Preview {
+            width,
+            height,
+            page,
+            live,
+            ..
+        } = self.view
+        {
+            let js = if live {
+                let script = snapshot::live_script(&self.inputs);
+                format!("[{script},{height}]")
+            } else {
+                let script = snapshot::measure(width, page);
+                format!("(()=>{{const data={script}; return [data,Math.min({},Math.max(1,document.documentElement.scrollHeight))]}})()", (15_000_000 / width).min(10_000))
+            };
             let proxy = self.proxy.clone();
             self.web
                 .as_ref()

@@ -3,11 +3,13 @@
 mod hosts;
 pub(crate) mod inline;
 mod kinds;
-mod linked;
+pub(crate) mod linked;
 mod markdown;
 mod outside;
 mod pane;
 mod rich;
+#[cfg(feature = "desktop")]
+pub(crate) use rich::is_markdown;
 #[cfg(feature = "mail")]
 pub(crate) use rich::mail_body;
 pub(crate) use rich::RichPane;

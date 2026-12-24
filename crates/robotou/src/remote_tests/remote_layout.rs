@@ -69,6 +69,11 @@ fn round_trip(project: &std::path::Path, connect: impl Fn() -> Arc<robotou_remot
         .with_once(|c| c.workspace_layout(project.to_str().unwrap(), None))
         .unwrap()
         .expect("saved layout");
+    let history = connect()
+        .with_once(|c| c.workspace_layout_history(project.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].snapshot, state);
     let json = serde_json::to_string(&state).unwrap();
     assert!(
         !json.contains("fn main")
@@ -288,4 +293,137 @@ fn automatic_handoff_prompts_without_stealing_focus_and_pauses_on_a_newer_revisi
     press(&mut first, KeyCode::Right);
     wait_until(&mut first, "pause stale device", |app| status(app).0);
     assert_eq!(read().unwrap(), newer);
+}
+
+#[test]
+fn layout_history_preserves_the_host_and_dirty_buffers_and_accepts_keyboard_and_mouse() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    fn history(app: &mut App) {
+        app.execute("remote.layout_history", vec![]).unwrap();
+        assert!(app.execute("remote.layout_history", vec![]).is_err());
+        finish(app);
+        assert!(matches!(app.mode, Mode::Context(_)), "{}", message(app));
+    }
+    fn cursor(app: &App) -> usize {
+        (app.panes[&app.focused_id()].as_ref() as &dyn std::any::Any)
+            .downcast_ref::<EditorPane>()
+            .unwrap()
+            .active_buffer()
+            .unwrap()
+            .cursor
+            .1
+    }
+    let server = InProcessServer::start("history");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join("src/main.rs"), "abcdef\n").unwrap();
+    let link = server_link(&server);
+    let mut first = device("history-origin", project.path(), link.clone());
+    open_main(&mut first);
+    for _ in 0..2 {
+        press(&mut first, KeyCode::Right);
+        first.execute("remote.layout_save", vec![]).unwrap();
+        first.answer_confirm(true);
+        finish(&mut first);
+    }
+    let read = || {
+        link.with_once(|c| c.workspace_layout_history(project.path().to_str().unwrap()))
+            .unwrap()
+    };
+    let before = read();
+    assert_eq!(before.len(), 2);
+    let mut other = device("history-view", project.path(), server_link(&server));
+    history(&mut other);
+    assert!(screen_text_sized(&mut other, 44, 10).contains("main.rs"));
+    press(&mut other, KeyCode::Esc);
+    assert!(matches!(other.mode, Mode::Normal));
+    history(&mut other);
+    press(&mut other, KeyCode::Enter);
+    assert!(
+        other
+            .remote
+            .workspace
+            .as_mut()
+            .unwrap()
+            .auto_layout
+            .as_mut()
+            .unwrap()
+            .inspect()
+            .0
+    );
+    history(&mut other);
+    press(&mut other, KeyCode::Down);
+    press(&mut other, KeyCode::Down);
+    press(&mut other, KeyCode::Enter);
+    finish(&mut other);
+    assert_eq!(cursor(&other), 1);
+    history(&mut other);
+    let _ = screen_text_sized(&mut other, 62, 12);
+    let Mode::Context(menu) = &other.mode else {
+        unreachable!()
+    };
+    let area = menu.area(other.screen);
+    other.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: area.x + 2,
+        row: area.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    finish(&mut other);
+    assert_eq!(cursor(&other), 2);
+    press(&mut other, KeyCode::Char('x'));
+    history(&mut other);
+    press(&mut other, KeyCode::Down);
+    press(&mut other, KeyCode::Down);
+    press(&mut other, KeyCode::Enter);
+    finish(&mut other);
+    assert_eq!(cursor(&other), 3);
+    assert!(!other.unsaved_files().is_empty());
+    assert_eq!(read(), before);
+}
+
+#[test]
+fn picking_an_old_split_regroups_existing_tabs_without_fetching_or_replacing_text() {
+    let server = InProcessServer::start("groups");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join("src")).unwrap();
+    std::fs::write(project.path().join("src/main.rs"), "main\n").unwrap();
+    std::fs::write(project.path().join("two.txt"), "second\n").unwrap();
+    for split in [true, false] {
+        let mut writer = device(
+            if split { "groups-split" } else { "groups-flat" },
+            project.path(),
+            server_link(&server),
+        );
+        open_main(&mut writer);
+        if split {
+            writer.split_focused(SplitDir::Right).unwrap();
+        }
+        let other = writer.files_root().join("two.txt");
+        open_copy(&mut writer, &other);
+        writer.execute("remote.layout_save", vec![]).unwrap();
+        writer.answer_confirm(true);
+        finish(&mut writer);
+    }
+    let mut app = device("groups-read", project.path(), server_link(&server));
+    restore(&mut app);
+    assert!(matches!(app.ws.active_tab().layout, Layout::Leaf { .. }));
+    std::fs::write(project.path().join("two.txt"), "later").unwrap();
+    app.execute("remote.layout_history", vec![]).unwrap();
+    finish(&mut app);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    finish(&mut app);
+    assert!(matches!(
+        app.ws.active_tab().layout,
+        Layout::Split {
+            dir: SplitDir::Right,
+            ..
+        }
+    ));
+    assert_eq!(
+        app.current_text(&app.files_root().join("two.txt")).unwrap(),
+        "second\n"
+    );
 }

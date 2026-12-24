@@ -146,6 +146,10 @@ pub(crate) struct WebEditState {
 }
 
 impl WebEditState {
+    pub(super) fn has_bindings(&self) -> bool {
+        !self.documents.is_empty() || !self.decisions.is_empty()
+    }
+
     fn issue_document(&mut self, buffer_id: u64) -> DocumentRef {
         self.next_document = self.next_document.wrapping_add(1).max(1);
         let document = DocumentRef {

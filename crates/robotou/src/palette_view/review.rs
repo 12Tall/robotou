@@ -54,9 +54,8 @@ pub(super) fn render(
     let accent = Style::default().fg(Color::LightCyan);
     let muted = Style::default().fg(Color::Rgb(143, 166, 190));
     let title = format!(" {}  ·  {} ", tr("Selected files"), paths.len());
-    let block = Block::bordered()
+    let block = robotou_core::theme::window_block()
         .title(title)
-        .border_style(Style::default().fg(Color::Cyan))
         .title_bottom(if let Some(error) = state.review_message() {
             Line::styled(format!(" {error} "), Style::default().fg(Color::LightRed))
         } else {

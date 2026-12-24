@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, Mou
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 use robotou_core::i18n::tr;
@@ -171,7 +171,7 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
         })
         .collect();
     frame.render_widget(Clear, area);
-    let mut block = Block::bordered();
+    let mut block = robotou_core::theme::window_block();
     if let Some(index) = menu.bar {
         block = block.title(format!(" {} ", tr(crate::menubar::MENUS[index].0)));
     }

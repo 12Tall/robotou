@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer as Screen;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use ratatui::widgets::{Clear, Paragraph, Widget};
 use robotou_core::cells;
 use robotou_core::i18n::pad;
 use robotou_core::theme::style_for_capture;
@@ -412,7 +412,7 @@ pub fn hover_popup(
     let x = ax.min(area.right() - width);
     let rect = Rect::new(x, y, width, height);
     Clear.render(rect, screen);
-    let block = Block::bordered().title(" documentation ");
+    let block = robotou_core::theme::window_block().title(" documentation ");
     let inner = block.inner(rect);
     block.render(rect, screen);
     let content = robotou_core::scrollbar::content_area(inner, lines.len() > visible);
@@ -476,7 +476,7 @@ pub fn list_popup(
     let x = ax.min(area.right() - width);
     let rect = Rect::new(x, y, width, height);
     Clear.render(rect, screen);
-    let block = Block::bordered().title(format!(" {title} "));
+    let block = robotou_core::theme::window_block().title(format!(" {title} "));
     let inner = block.inner(rect);
     block.render(rect, screen);
     let visible = inner.height as usize;
@@ -533,7 +533,7 @@ pub fn signature_popup(
     let x = ax.min(area.right() - width);
     let rect = Rect::new(x, y, width, height);
     Clear.render(rect, screen);
-    let block = Block::bordered();
+    let block = robotou_core::theme::window_block();
     let inner = block.inner(rect);
     block.render(rect, screen);
     let chars: Vec<char> = shown.label.chars().take(inner.width as usize).collect();

@@ -26,6 +26,33 @@ pub(super) enum Hit {
     Day(usize),
     Band(super::week::Band),
     Row(usize),
+    Sibling,
+    Complete(usize, super::Key),
+}
+
+impl Row {
+    pub(super) fn task_key(&self) -> Option<super::Key> {
+        match self.schedule {
+            Some(Schedule::Due(key)) => key,
+            _ if self.task.is_some() => self.key,
+            _ => None,
+        }
+    }
+}
+
+// The date prefix differs between month details and the agenda. Hit-test
+// the displayed glyph, never a square in an event title.
+pub(super) fn due_check(row: &Row, i: usize, label: &str, bounds: Rect) -> Option<(Rect, Hit)> {
+    let Some(Schedule::Due(Some(key))) = row.schedule else {
+        return None;
+    };
+    let offset = label.split_once('□')?.0.width();
+    (offset < bounds.width as usize).then(|| {
+        (
+            Rect::new(bounds.x + offset as u16, bounds.y, 1, 1),
+            Hit::Complete(i, key),
+        )
+    })
 }
 
 pub(super) struct Day {
@@ -117,7 +144,7 @@ impl TaskGrid {
             Style::default().bg(STRIP).fg(Color::Gray),
         )
     }
-    fn line(&self, row: &Row, i: usize, marked: bool, active: bool) -> Line<'static> {
+    fn line(&self, row: &Row, i: usize, marked: bool, active: bool, batch: bool) -> Line<'static> {
         let Some(task) = &row.task else {
             return Line::raw(row.label.clone());
         };
@@ -167,6 +194,12 @@ impl TaskGrid {
             Span::styled(
                 if marked {
                     "›☑ "
+                } else if task.done && !batch {
+                    if active {
+                        "›☑ "
+                    } else {
+                        " ☑ "
+                    }
                 } else if active {
                     "›□ "
                 } else {
@@ -278,7 +311,11 @@ impl<B: Board> Planner<B> {
 
     fn tabs(&mut self, width: u16, y: u16) -> Line<'static> {
         let full = B::TABS.iter().map(|s| tr(s).width() + 2).sum::<usize>();
-        let width = usize::from(width);
+        let sibling = self
+            .sibling()
+            .map(|(label, _)| format!(" │ {} ", tr(label)))
+            .filter(|s| s.width() + B::TABS.len() <= usize::from(width));
+        let width = usize::from(width) - sibling.as_deref().map_or(0, UnicodeWidthStr::width);
         let active = self.board.view();
         // Preserve the current view's name when there is no room for every title.
         let compact = if width >= 3 * B::TABS.len() {
@@ -314,6 +351,13 @@ impl<B: Board> Planner<B> {
                     .push((Rect::new(x, y, w, 1), Hit::Key(KeyCode::Char(key))));
             }
             line.push_span(Span::styled(text, style));
+        }
+        if let Some(label) = sibling {
+            self.hits.push((
+                Rect::new(line.width() as u16, y, label.width() as u16, 1),
+                Hit::Sibling,
+            ));
+            line.push_span(Span::styled(label, accent()));
         }
         line
     }
@@ -778,14 +822,31 @@ impl<B: Board> Planner<B> {
             .saturating_sub(height / 2)
             .min(self.rows.len().saturating_sub(height));
         for (i, row) in self.rows.iter().enumerate().skip(first).take(height) {
-            self.hits
-                .push((Rect::new(0, lines.len() as u16, area.width, 1), Hit::Row(i)));
+            let bounds = Rect::new(0, lines.len() as u16, area.width, 1);
+            let batch = !self.marked.is_empty();
+            if !batch && !self.day_popup {
+                if let Some(key) = row
+                    .task_key()
+                    .filter(|_| row.task.is_some() && area.width > 1)
+                {
+                    self.hits
+                        .push((Rect::new(1, bounds.y, 1, 1), Hit::Complete(i, key)));
+                } else if area.width > 2 {
+                    self.hits.extend(due_check(
+                        row,
+                        i,
+                        &row.label,
+                        Rect::new(2, bounds.y, area.width - 2, 1),
+                    ));
+                }
+            }
+            self.hits.push((bounds, Hit::Row(i)));
             let marked = row.key.is_some_and(|key| self.marked.contains_key(&key.0));
             if let Some(grid) = &tasks {
-                lines.push(grid.line(row, i, marked, self.active_index() == Some(i)));
+                lines.push(grid.line(row, i, marked, self.active_index() == Some(i), batch));
                 continue;
             }
-            let prefix = if marked {
+            let prefix = if marked || (!batch && row.task.as_ref().is_some_and(|t| t.done)) {
                 "☑"
             } else if B::BATCH {
                 "□"
@@ -915,7 +976,7 @@ mod tests {
         };
         for width in [38, 51, 52, 63, 64, 120] {
             let grid = TaskGrid::new(width);
-            let line = grid.line(&row, 0, false, true);
+            let line = grid.line(&row, 0, false, true, false);
             assert_eq!(grid.heading().width(), width);
             assert_eq!(line.width(), width);
             let text = line.to_string();

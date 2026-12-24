@@ -1,4 +1,5 @@
 //! Transient help windows. No data from these views goes into an editor buffer.
+mod messages;
 use crate::app::Launcher;
 use ratatui::{
     buffer::Buffer,
@@ -15,9 +16,7 @@ use std::sync::Arc;
 
 pub struct Info {
     launcher: Launcher,
-    text: String,
-    offset: u16,
-    max: u16,
+    messages: messages::Messages,
     alipay: bool,
     photo: Option<Photo>,
     switch: [Rect; 2],
@@ -76,43 +75,21 @@ impl Info {
     pub fn new(launcher: Launcher) -> Self {
         Self {
             launcher,
-            text: String::new(),
-            offset: 0,
-            max: 0,
+            messages: Default::default(),
             alipay: false,
             photo: None,
             switch: [Rect::default(); 2],
         }
     }
-    pub fn messages(text: String) -> Self {
+    pub fn messages(items: Vec<(u64, String)>, selected: Option<u64>) -> Self {
         Self {
-            text,
+            messages: messages::Messages::new(items, selected),
             ..Self::new(Launcher::Messages)
         }
     }
     fn change(&mut self) {
         self.alipay = !self.alipay;
         self.photo = None;
-    }
-    fn key(&mut self, key: K) -> Handled {
-        if self.launcher == Launcher::Support {
-            if matches!(key, K::Tab | K::BackTab | K::Left | K::Right | K::Enter) {
-                self.change();
-                return Handled::Yes;
-            }
-            return Handled::No;
-        }
-        self.offset = match key {
-            K::Up => self.offset.saturating_sub(1),
-            K::Down => self.offset.saturating_add(1),
-            K::PageUp => self.offset.saturating_sub(10),
-            K::PageDown => self.offset.saturating_add(10),
-            K::Home => 0,
-            K::End => self.max,
-            _ => return Handled::No,
-        }
-        .min(self.max);
-        Handled::Yes
     }
 }
 
@@ -123,13 +100,21 @@ impl Pane for Info {
     fn title(&self) -> String {
         robotou_core::i18n::tr(self.launcher.word()).into()
     }
-    fn handle_key(&mut self, k: KeyEvent, _: &mut Ctx) -> Handled {
-        self.key(k.code)
+    fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
+        if self.launcher == Launcher::Messages {
+            return self.messages.key(k, ctx);
+        }
+        if matches!(k.code, K::Tab | K::BackTab | K::Left | K::Right | K::Enter) {
+            self.change();
+            return Handled::Yes;
+        }
+        Handled::No
     }
-    fn handle_mouse(&mut self, ev: MouseEvent, _: &mut Ctx) -> Handled {
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
+        if self.launcher == Launcher::Messages {
+            return self.messages.mouse(ev, ctx);
+        }
         match ev.kind {
-            Mouse::ScrollUp => self.key(K::Up),
-            Mouse::ScrollDown => self.key(K::Down),
             Mouse::Down(MouseButton::Left) => {
                 let Some(index) = self
                     .switch
@@ -151,13 +136,7 @@ impl Pane for Info {
             return;
         }
         if self.launcher == Launcher::Messages {
-            let list = Paragraph::new(self.text.as_str()).wrap(Wrap { trim: false });
-            self.max = list
-                .line_count(area.width)
-                .saturating_sub(area.height as usize)
-                .min(u16::MAX as usize) as u16;
-            self.offset = self.offset.min(self.max);
-            list.scroll((self.offset, 0)).render(area, buf);
+            self.messages.render(area, buf);
             return;
         }
         let paypal = "PayPal";

@@ -4,7 +4,7 @@
 use ratatui::layout::{Constraint, Layout as RLayout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use ratatui::widgets::{Clear, Paragraph, Widget};
 use ratatui::Frame;
 use robotou_core::hitmap::contains;
 use robotou_core::{Hit, HitMap, Pane, PaneId};
@@ -77,7 +77,7 @@ pub fn modal_area(screen: Rect, hint_row: bool) -> ModalArea {
         width,
         height,
     );
-    let inner = Block::bordered().inner(outer);
+    let inner = robotou_core::theme::window_block().inner(outer);
     ModalArea { outer, inner }
 }
 
@@ -124,12 +124,7 @@ fn render_modal(
     {
         title = format!(" {} {} ", launcher.symbol(), tr(launcher.word()));
     }
-    frame.render_widget(
-        Block::bordered()
-            .title(title)
-            .border_style(Style::default().fg(Color::Cyan)),
-        outer,
-    );
+    frame.render_widget(robotou_core::theme::window_block().title(title), outer);
     hits.push(outer, Hit::Pane(focused));
     if matches!(launcher, crate::app::Launcher::Addon(_)) && outer.width >= 8 {
         let label = format!(" {} ▾ ", tr("Actions"));
@@ -292,6 +287,13 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         {
             input_at = Some((at.x, at.y));
             frame.set_cursor_position(at);
+        }
+    }
+
+    // The trailing padding belongs to the pane tab, never its close button.
+    for (rect, hit) in &controls {
+        if let Hit::StackTab(id) = hit {
+            paint_notice_badge(frame.buffer_mut(), *rect, app.notices.unread_pane(*id));
         }
     }
 
@@ -518,16 +520,7 @@ fn draw_pane(
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let title_style = if focused {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD)
-    };
+    let title_style = robotou_core::theme::header_style(focused);
     let has_corner = parts.border.is_some();
     let buf = frame.buffer_mut();
     if parts.header.height > 0 {
@@ -538,9 +531,7 @@ fn draw_pane(
             used = label.width() as u16;
             spans.push(Span::styled(label, title_style));
         } else {
-            let other = Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::BOLD);
+            let other = robotou_core::theme::header_style(false);
             let room = usize::from(parts.header.width.saturating_sub(u16::from(has_corner)));
             // A title too long for the row is cut, so that its `×` is there.
             let most = room.saturating_sub(2 + 5).max(1);
@@ -649,10 +640,7 @@ type Label = (String, Style, Option<Hit>);
 
 fn launcher_style(open: bool, enabled: bool) -> Style {
     if open {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        robotou_core::theme::header_style(true)
     } else if enabled {
         Style::default().fg(Color::White)
     } else {
@@ -691,7 +679,51 @@ fn launcher_count(
 }
 
 fn show_launcher(id: &str, enabled: bool) -> bool {
+    if id == "todo" && crate::addons::is_enabled("calendar") {
+        return false;
+    }
     enabled || !matches!(id, "todo" | "calendar" | "memo" | "contacts")
+}
+
+pub(crate) const NOTICE_BG: Color = Color::Rgb(198, 48, 74);
+
+/// Use only existing padding. This also keeps the hit map stable when a badge changes.
+fn paint_notice_badge(buf: &mut ratatui::buffer::Buffer, rect: Rect, count: usize) {
+    if count == 0
+        || rect.width < 2
+        || rect.height == 0
+        || !buf.area.contains((rect.right() - 1, rect.y).into())
+    {
+        return;
+    }
+    let room = (rect.x + 1..rect.right())
+        .rev()
+        .take(3)
+        .take_while(|&x| {
+            buf[(x, rect.y)].symbol() == " " && buf[(x - 1, rect.y)].symbol().width() <= 1
+        })
+        .count();
+    if room == 0 {
+        return;
+    }
+    let mut label = if count > 99 {
+        "99+".to_owned()
+    } else {
+        count.to_string()
+    };
+    if label.len() > room {
+        label = "•".to_owned();
+    }
+    let x = rect.right() - label.width() as u16;
+    buf.set_string(
+        x,
+        rect.y,
+        label,
+        Style::default()
+            .fg(Color::White)
+            .bg(NOTICE_BG)
+            .add_modifier(Modifier::BOLD),
+    );
 }
 
 /// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
@@ -741,7 +773,9 @@ fn render_tab_bar(
             if !show_launcher(descriptor.id.as_str(), enabled) {
                 continue;
             }
-            let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str());
+            let open = app.addon_launcher_open(descriptor.id.as_str(), launcher.id.as_str())
+                || (descriptor.id.as_str() == "calendar"
+                    && app.addon_launcher_open("todo", "todo"));
             let count = if enabled {
                 launcher_count(app, descriptor.id.as_str(), &launcher)
             } else {
@@ -831,14 +865,7 @@ fn render_tab_bar(
         for index in visible {
             let number = app.ws.tab_number(index).unwrap_or(0);
             let name = &app.ws.tabs[index].name;
-            let style = if index == app.ws.active {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
+            let style = robotou_core::theme::header_style(index == app.ws.active);
             tabs.push((format!(" {number} {name} "), style, Some(Hit::Tab(index))));
         }
     }
@@ -1030,6 +1057,32 @@ fn render_tab_bar(
             name,
         );
     }
+    if !app.notices.active.is_empty() {
+        for (rect, hit) in &hits {
+            let module = match hit {
+                Hit::Launcher("db") => "Database",
+                Hit::Launcher("settings") => "Settings",
+                Hit::AddonLauncher { addon, launcher } => {
+                    let Some(alias) = App::host_addon_launcher(addon, launcher) else {
+                        continue;
+                    };
+                    alias.word()
+                }
+                Hit::DockToggle(name) => {
+                    let Some(kind) = DockKind::ALL.into_iter().find(|k| k.label() == *name) else {
+                        continue;
+                    };
+                    crate::notices::pane_module(&kind.pane_kind())
+                }
+                _ => continue,
+            };
+            let mut count = app.notices.unread_for(module);
+            if module == "Calendar" && crate::addons::is_enabled("todo") {
+                count += app.notices.unread_for("Todo");
+            }
+            paint_notice_badge(frame.buffer_mut(), *rect, count);
+        }
+    }
     hits
 }
 
@@ -1180,7 +1233,7 @@ fn render_popup(
 ) -> Option<robotou_core::Scrollbar> {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
-    let block = Block::bordered().title(format!(" {} ", tr(title.trim())));
+    let block = robotou_core::theme::window_block().title(format!(" {} ", tr(title.trim())));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

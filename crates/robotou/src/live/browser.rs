@@ -4,9 +4,9 @@ use std::sync::{mpsc, Arc};
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use robotou_core::t;
 use robotou_remote::HostLink;
 use robotou_server::proto::{ScopedFileKind, ScopedListItem};
@@ -220,12 +220,10 @@ impl Browser {
             return;
         }
 
-        let block = Block::bordered()
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(Span::styled(
-                format!(" {} ", t!("Open project file")),
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
+        let block = robotou_core::theme::window_block().title(Span::styled(
+            format!(" {} ", t!("Open project file")),
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.is_empty() {

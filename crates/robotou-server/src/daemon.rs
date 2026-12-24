@@ -1881,6 +1881,13 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
     let rid = request.id;
     match request.op {
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
+        Op::WorkspaceLayoutHistory { root } => {
+            let place = server.place.clone();
+            in_background(conn, rid, move || {
+                crate::workspace_layout::history(&place, &root)
+            });
+            Ok(())
+        }
         Op::WorkspaceLayout {
             root,
             save,

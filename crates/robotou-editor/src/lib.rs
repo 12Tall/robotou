@@ -447,12 +447,73 @@ impl EditorPane {
         }
         let b = &mut self.buffers[self.active];
         b.remote_copy = true;
+        Self::place_remote_cursor(b, cursor, scroll);
+        true
+    }
+
+    /// Only clean, ordinary editor tabs can move between historical split groups.
+    pub fn can_regroup_remote_tabs(&self) -> bool {
+        !self.embedded
+            && self.unopened.is_empty()
+            && self.previews.is_empty()
+            && !self.web_edit.has_bindings()
+            && self.buffers.iter().all(|b| {
+                b.remote_copy
+                    && !b.read_only
+                    && !b.dirty()
+                    && !b.has_selection()
+                    && !b.has_multiple_cursors()
+            })
+    }
+
+    pub fn take_remote_tabs(&mut self) -> Vec<Buffer> {
+        assert!(self.can_regroup_remote_tabs());
+        self.active = 0;
+        std::mem::take(&mut self.buffers)
+    }
+
+    pub fn insert_remote_tab(
+        &mut self,
+        mut buffer: Buffer,
+        cursor: (usize, usize),
+        scroll: (usize, usize),
+    ) {
+        Self::place_remote_cursor(&mut buffer, cursor, scroll);
+        self.insert_after_active(buffer);
+    }
+
+    /// History may move a clean copy without replacing the buffer or its undo stack.
+    pub fn reposition_synced_copy(
+        &mut self,
+        path: &Path,
+        cursor: (usize, usize),
+        scroll: (usize, usize),
+    ) -> bool {
+        let Some(b) = self
+            .buffers
+            .iter_mut()
+            .find(|b| b.path.as_deref() == Some(path))
+        else {
+            return false;
+        };
+        if !b.remote_copy
+            || b.read_only
+            || b.dirty()
+            || b.has_selection()
+            || b.has_multiple_cursors()
+        {
+            return false;
+        }
+        Self::place_remote_cursor(b, cursor, scroll);
+        true
+    }
+
+    fn place_remote_cursor(b: &mut Buffer, cursor: (usize, usize), scroll: (usize, usize)) {
         b.cursor = b.clamp(cursor);
         b.scroll = (
             scroll.0.min(b.line_count() - 1),
             scroll.1.min(b.line_len(b.cursor.0)),
         );
-        true
     }
 
     pub fn select_restored_file(&mut self, index: usize) {
@@ -1742,17 +1803,18 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
-        if self.preview().is_some() {
-            return Handled::No;
+        if let Some(preview) = self.preview_mut() {
+            return preview.popup_key(key, ctx);
         }
         self.priority_key(key, ctx)
     }
 
-    fn popup_paste(&mut self, text: &str, _ctx: &mut Ctx) -> Handled {
+    fn popup_paste(&mut self, text: &str, ctx: &mut Ctx) -> Handled {
         if self.buffers.is_empty() {
             return Handled::No;
         }
-        if self.preview().is_some() {
+        if let Some(preview) = self.preview_mut() {
+            preview.popup_paste(text, ctx);
             return Handled::Yes;
         }
         self.priority_paste(text)

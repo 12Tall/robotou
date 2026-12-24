@@ -135,7 +135,7 @@ pub(crate) fn register_panel(
         .expect("unique personal add-on");
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key(pub i64, pub i64);
 #[derive(Clone, Copy)]
 pub enum Schedule {
@@ -505,6 +505,7 @@ struct Planner<B> {
     message: String,
     grid: Vec<view::Day>,
     slot: Option<week::Slot>,
+    last_check: Option<(u16, u16, std::time::Instant)>,
     hits: Vec<(Rect, view::Hit)>,
 }
 impl<B: Board> Planner<B> {
@@ -527,11 +528,30 @@ impl<B: Board> Planner<B> {
             message: String::new(),
             grid: vec![],
             slot: None,
+            last_check: None,
             hits: vec![],
         };
         pane.refresh();
         pane
     }
+    // The shared planner switches views through the normal launcher so that each
+    // store keeps its own sync settings, draft, filters and activation refresh.
+    fn sibling(&self) -> Option<(&'static str, &'static str)> {
+        if self.day_popup || !self.marked.is_empty() {
+            return None;
+        }
+        use crate::{calendar::Calendar, todo::Tasks};
+        match B::ID {
+            Calendar::ID if crate::addons::is_enabled(Tasks::ID) => {
+                Some((Tasks::TITLE, Tasks::COMMAND))
+            }
+            Tasks::ID if crate::addons::is_enabled(Calendar::ID) => {
+                Some((Calendar::TITLE, Calendar::COMMAND))
+            }
+            _ => None,
+        }
+    }
+
     fn select(&mut self, index: usize) {
         self.slot = None;
         self.selected = index.min(self.rows.len().saturating_sub(1));
@@ -1179,11 +1199,14 @@ impl<B: Board> Pane for Planner<B> {
         } else {
             (self.toggle_command().1, "planner.toggle_marked")
         };
-        vec![robotou_core::MenuItem {
-            key: String::new(),
-            label: robotou_core::i18n::tr(label).into(),
-            command: command.into(),
-        }]
+        std::iter::once((label, command))
+            .chain(self.sibling())
+            .map(|(label, command)| robotou_core::MenuItem {
+                key: String::new(),
+                label: robotou_core::i18n::tr(label).into(),
+                command: command.into(),
+            })
+            .collect()
     }
     fn run_command(&mut self, id: &str, _: &[String], _: &mut Ctx) -> bool {
         if matches!(id, "planner.more" | "planner.toggle_marked")
@@ -1339,6 +1362,18 @@ impl<B: Board> Pane for Planner<B> {
         if !matches!(self.mode, Mode::Browse) {
             return Handled::Yes;
         }
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            // Completing an item can move another task or event under the cursor.
+            if self.last_check.is_some_and(|(x, y, at)| {
+                (x, y) == (ev.column, ev.row)
+                    && (ctx.double_click()
+                        || ctx.triple_click()
+                        || at.elapsed() < std::time::Duration::from_millis(350))
+            }) {
+                return Handled::Yes;
+            }
+            self.last_check = None;
+        }
         match ev.kind {
             MouseEventKind::ScrollUp => self.input(KeyCode::Up.into()),
             MouseEventKind::ScrollDown => self.input(KeyCode::Down.into()),
@@ -1349,6 +1384,27 @@ impl<B: Board> Pane for Planner<B> {
                         query.clear();
                         self.selected = 0;
                         self.refresh();
+                    }
+                    Handled::Yes
+                }
+                Some(view::Hit::Sibling) => {
+                    if let Some((_, command)) = self.sibling() {
+                        if !ctx.double_click() && !ctx.triple_click() {
+                            ctx.run(command, vec![]);
+                        }
+                    }
+                    Handled::Yes
+                }
+                Some(view::Hit::Complete(index, key)) => {
+                    if !self.day_popup
+                        && self.marked.is_empty()
+                        && !ctx.double_click()
+                        && !ctx.triple_click()
+                        && self.rows.get(index).and_then(Row::task_key) == Some(key)
+                    {
+                        self.last_check = Some((ev.column, ev.row, std::time::Instant::now()));
+                        self.select(index);
+                        return self.dispatch_action(KeyCode::Char('D'));
                     }
                     Handled::Yes
                 }

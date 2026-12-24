@@ -7,7 +7,7 @@ use crate::preview::RichPane;
 pub(super) struct Preview {
     pane: Option<Box<RichPane>>,
     pending: Option<Instant>,
-    workspace: Option<PathBuf>,
+    pub(super) workspace: Option<PathBuf>,
 }
 
 impl Preview {

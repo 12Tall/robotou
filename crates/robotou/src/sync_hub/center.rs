@@ -15,7 +15,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
     Frame,
 };
 use robotou_core::{hitmap::contains, i18n::tr, t};
@@ -300,7 +300,7 @@ impl Center {
         let accent = base.fg(Color::LightCyan);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Block::bordered()
+            robotou_core::theme::window_block()
                 .style(base)
                 .border_style(accent)
                 .title(format!(" {} ", tr("Sync center"))),

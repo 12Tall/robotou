@@ -869,6 +869,25 @@ impl Client {
         self.typed(Op::Collaborate { request })
     }
 
+    /// Newest first, including the current layout. Never send this operation to old servers.
+    pub fn workspace_layout_history(
+        &self,
+        root: &str,
+    ) -> io::Result<Vec<crate::workspace_layout::Revision>> {
+        if !self.can(crate::proto::CAN_LAYOUT_HISTORY) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let entries: Vec<crate::workspace_layout::Revision> =
+            self.typed(Op::WorkspaceLayoutHistory { root: root.into() })?;
+        if entries.len() > crate::workspace_layout::HISTORY_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for entry in &entries {
+            entry.snapshot.paths()?;
+        }
+        Ok(entries)
+    }
+
     /// Explicitly replace or retrieve the last layout saved for this project.
     pub fn workspace_layout(
         &self,

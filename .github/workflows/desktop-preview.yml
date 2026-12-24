@@ -47,10 +47,59 @@ jobs:
           TARGETS: ${{ inputs.targets }}
         run: python3 ci/release_packages.py matrix >> "$GITHUB_OUTPUT"
 
+  # Cargo test and cargo build --release compile disjoint profiles. The caller
+  # waits for both matrices before it can assemble any stable downloads.
+  native-test:
+    needs: selection
+    if: needs.selection.outputs.native_count != '0'
+    name: Test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.selection.outputs.native) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: -D warnings
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-tests
+          # Main seeds Linux x64 and Windows. Only save other platforms or manual warmups here.
+          save-if: ${{ github.ref == 'refs/heads/main' || runner.os == 'macOS' || runner.arch == 'ARM64' }}
+      - name: Linux WebView and headless display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev poppler-utils xvfb xauth dbus-x11
+      - name: Confirm native host and build channel
+        run: |
+          rustc -vV | grep -Fx "host: $TARGET"
+          bash ci/desktop-channel.sh
+      - name: Test platform integration and workspace controls
+        run: |
+          cargo test --locked -p robotou-core --lib -- sticky:: staged_bytes_are_verified native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
+      - name: Test server and draft recovery
+        run: |
+          cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: collab::recovery:: workspace_layout:: stopping_a_kept_process_ends_what_it_started
+          cargo test --locked -p robotou-remote --lib -- route:: address::
+          cargo test --locked -p robotou-files --lib
+      - name: Test desktop controls and editor handoff
+        run: |
+          cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag autostart:: desk::lifecycle:: live:: key_prefix:: collab_accepts
+          if [ "$RUNNER_OS" = Linux ]; then cargo test --locked -p robotou --bin robotou -- remote_tests::remote_layout::; fi
+
   native:
     needs: selection
     if: needs.selection.outputs.native_count != '0'
-    name: Test and package ${{ matrix.target }}
+    name: Build and package ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -68,6 +117,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: desktop-release
+          # Keep optimized artifacts separate from development/test dependencies.
           cache-on-failure: true
       - name: Linux WebView and headless display
         if: runner.os == 'Linux'
@@ -78,13 +129,6 @@ jobs:
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           bash ci/desktop-channel.sh
-      - name: Test platform integration and workspace controls
-        run: |
-          cargo test --locked -p robotou-core --lib -- sticky:: staged_bytes_are_verified native_creation_modes_are_private ssh_config::store::routing_tests:: scrollbar::
-          cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: collab::recovery:: workspace_layout:: stopping_a_kept_process_ends_what_it_started
-          cargo test --locked -p robotou-remote --lib -- route:: address::
-          cargo test --locked -p robotou-files --lib
-          cargo test --locked -p robotou --bin robotou -- connections:: desktop:: update::tests:: webview:: memo:: preview::rich:: preview::inline:: preview::markdown:: ssh_html_preview host_metrics:: git_dock_drag autostart:: desk::lifecycle:: live:: key_prefix:: collab_accepts
       - name: Build desktop
         run: cargo build --locked --release --bin robotou
       - name: Package and verify Linux desktop
@@ -160,6 +204,7 @@ jobs:
       matrix: ${{ fromJSON(needs.selection.outputs.static) }}
     env:
       TARGET: ${{ matrix.target }}
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
         with:
@@ -168,6 +213,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-musl
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Confirm static build channel
         run: bash ci/desktop-channel.sh
       - name: Package and verify static terminal

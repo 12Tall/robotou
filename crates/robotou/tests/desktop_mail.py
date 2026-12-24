@@ -23,7 +23,7 @@ def verify(exe, home, output, fallback):
                ROBOTOU_DISPLAY="gui", ROBOTOU_SINGLE_INSTANCE="0", LANG="C.UTF-8",
                SHELL="/bin/bash", WINIT_X11_SCALE_FACTOR="1", GIO_USE_VFS="local", NO_AT_BRIDGE="1")
     opener = home / "xdg-open"
-    opener.write_text('#!/bin/sh\ntouch "$HOME/browser-opened"\n')
+    opener.write_text('#!/bin/sh\necho "$1" >> "$HOME/browser-opened"\n')
     opener.chmod(0o755)
     env["PATH"] = str(home) + os.pathsep + env["PATH"]
     env["ROBOTOU_PREVIEW_PYTHON"] = "/usr/bin/false"
@@ -74,6 +74,16 @@ def verify(exe, home, output, fallback):
     def visible(color):
         return pixels(frame(), color) > 150
 
+    def check_link(image, x):
+        # Only an explicit click may invoke the fixture's browser stub.
+        opened = home / "browser-opened"
+        assert not opened.exists()
+        top = next(y for y in range(image.height) if image.getpixel((x, y)) == banner)
+        click(x, top + 14)
+        x11.wait_for(opened.exists, "mail link did not reach the browser")
+        assert opened.read_text().splitlines() == ["https://example.test/meeting?day=22&room=B"]
+        opened.unlink()
+
     try:
         window = x11.window()
         resize(1350, 810)
@@ -122,6 +132,7 @@ def verify(exe, home, output, fallback):
         assert pixels(image, badge) > 200, "missing embedded CID image"
         assert pixels(image, (224, 238, 241)) > 4000, "table missing"
         assert visible(footer), "idle Agent took space from the reader"
+        check_link(image, 900)
         # A brief change and immediate return should keep the same pixels.
         window.configure(width=1296, height=774)
         screen.sync()
@@ -220,7 +231,9 @@ def verify(exe, home, output, fallback):
         x11.key("o")
         x11.wait_for(lambda: pixels(frame().crop((0, 0, 810, 160)), banner) > 500,
                      "workspace tab did not open")
-        assert pixels(snapshot("tab"), badge) > 150
+        tab = snapshot("tab")
+        assert pixels(tab, badge) > 150
+        check_link(tab, 480)
         print("Mail HTML, CID, Agent folding, compact tabs, scroll restoration and local preview passed")
     finally:
         app.terminate()

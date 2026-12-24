@@ -3,11 +3,100 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import select
+import time
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = Path(sys.argv[1]).resolve()
+
+
+def live(env, source, checks):
+    with subprocess.Popen([BIN, "__render_v1", "html-live", "1024", "680", "1"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as child:
+        def frame(events=None):
+            data = (len(source).to_bytes(4, "little") + source if events is None
+                    else json.dumps(events).encode() + b"\n")
+            child.stdin.write(data)
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 12)[0], "WebView did not respond"
+            header = child.stdout.readline()
+            if header == b"\n":
+                return {}, b""
+            info = json.loads(header)
+            assert (info["width"], info["height"]) == (1024, 680), info
+            pixels = child.stdout.read(1024 * 680 * 4)
+            assert len(pixels) == 1024 * 680 * 4
+            return info["anchors"], pixels
+
+        def click(x, y):
+            frame([{"t":"down", "x":x, "y":y}])
+            return frame([{"t":"up", "x":x, "y":y}])
+
+        try:
+            checks(frame, click)
+            child.stdin.close()
+            assert child.wait(timeout=5) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def interactive(env):
+    source = b"""<style>body{margin:0}button,input{display:block;width:200px;height:90px}
+        body{height:2400px;background:#ff8888}</style>
+        <button onclick="this.id='clicked';document.body.style.background='#33bb77'">go</button>
+        <input oninput="this.id='typed-'+this.value">
+        <input type="range" min="0" max="100" onchange="if(+this.value>75)this.id='dragged'">
+        <script>
+          if(!window.ipc) document.body.id='isolated';
+          onscroll=()=>{if(scrollY>100)document.body.id='scrolled'};
+        </script>"""
+
+    def checks(frame, click):
+        assert 'isolated' in frame()[0]
+        anchors, pixels = click(55, 48)
+        assert 'clicked' in anchors and bytes.fromhex("33bb77ff") in pixels, anchors
+        click(58, 120)
+        anchors, _ = frame([{"t":"key", "key":k} for k in "eij"] + [{"t":"paste","text":"测试"}])
+        assert 'typed-eij测试' in anchors, anchors
+        for action, x in [("down", 30), ("move", 120), ("up", 180)]:
+            anchors, _ = frame([{"t":action, "x":x, "y":230}])
+        assert "dragged" in anchors, anchors
+        frame([{"t":"wheel","x":350,"y":300,"dy":450,"dx":0}])
+        time.sleep(.2)
+        anchors, _ = frame([{"t":"blur"}])
+        assert "scrolled" in anchors and anchors["clicked"] == 0, anchors
+        for _ in range(8):
+            time.sleep(.12)
+            if frame([]) == ({}, b""):
+                break
+        else:
+            raise AssertionError("static document kept emitting pixels")
+
+    live(env, source, checks)
+
+    # Probe the real prototype without hard-coding the browser's font metrics.
+    prototype = (ROOT / "docs/architecture/workspace-ux.html").read_bytes()
+    probe = b"""<script>
+        const probeButton = document.getElementById('contrast');
+        const probeRect = probeButton.getBoundingClientRect();
+        document.body.id = 'hit-' + Math.floor(probeRect.x+probeRect.width/2)
+            + '-' + Math.floor(probeRect.y+probeRect.height/2);
+        probeButton.addEventListener('click',()=>{
+            document.body.id = document.body.classList.contains('contrast') ? 'high' : 'normal';
+        });
+        </script>"""
+
+    def prototype_checks(frame, click):
+        anchors, _ = frame()
+        position = next(name for name in anchors if name.startswith("hit-"))
+        _, x, y = position.split("-")
+        assert "high" in click(int(x), int(y))[0]
+        assert "normal" in click(int(x), int(y))[0]
+
+    live(env, prototype + probe, prototype_checks)
 
 
 def check(env):
@@ -23,6 +112,7 @@ def check(env):
         assert len(pixels) <= 64_000_000
         return info, pixels
 
+    interactive(env)
     css = (ROOT / "crates/robotou/src/preview/markdown.css").read_bytes()
     data = b"<style>" + css + b"</style><article><h1>Heading</h1></article>"
     info, pixels = render(data, width=795)
@@ -43,6 +133,9 @@ def check(env):
         </script>"""
     assert "rendered" in render(data, "html-js")[0]["anchors"]
     assert "static" in render(data)[0]["anchors"]
+    target = "https://example.test/meeting?key=" + "x" * 512
+    link = render(f'<a href="{target}">Open meeting</a>'.encode())[0]["links"][0]
+    assert link["href"] == target and link["w"] > 0 and link["h"] > 0
     data = (b'<a href="#last">begin</a>' + b'<p>line</p>' * 1000 +
             b'<h1 id="last">Last</h1><a href="#last">end</a>')
     first, _ = render(data, width=480)

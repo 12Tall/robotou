@@ -131,6 +131,7 @@ pub struct RemoteWorkspace {
     local_panes: Vec<(robotou_core::PaneId, Box<dyn Pane>)>,
     /// The local copies of the workspace's files and where each stands with the host.
     pub copies: Copies,
+    pub(crate) layout_history: Vec<robotou_server::workspace_layout::Revision>,
     pub(crate) auto_layout: Option<crate::remote_layout::Auto>,
     pub(crate) layout_job: Option<crate::remote_layout::Job>,
 }
@@ -1366,6 +1367,7 @@ impl App {
             windows,
             file_ops,
             local_panes: previous,
+            layout_history: Vec::new(),
             auto_layout: crate::remote_layout::Auto::new(),
             layout_job: None,
             copies,
@@ -2211,6 +2213,7 @@ mod tests {
             file_ops: RemoteFileOps::new(Arc::new(NoFiles), cache.clone()),
             local_panes: Vec::new(),
             copies: Copies::load(&cache).0,
+            layout_history: Vec::new(),
             auto_layout: None,
             layout_job: None,
         }

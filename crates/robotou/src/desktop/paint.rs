@@ -676,7 +676,19 @@ impl Painter {
                 if c.modifier.contains(Modifier::DIM) {
                     fg = blend(bg, fg, 150)
                 }
-                if bg != base {
+                if c.bg == crate::ui::NOTICE_BG && c.modifier.contains(Modifier::BOLD) {
+                    let first = col == 0 || grid[(col - 1, row)].bg != crate::ui::NOTICE_BG;
+                    let last =
+                        col + 1 >= area.width || grid[(col + 1, row)].bg != crate::ui::NOTICE_BG;
+                    let radius = (cw / 2).min(ch / 3);
+                    for dy in 1..ch.saturating_sub(1) {
+                        let edge = dy.min(ch - 1 - dy);
+                        let inset = radius.saturating_sub(edge);
+                        let left = if first { inset } else { 0 };
+                        let right = if last { inset } else { 0 };
+                        buf.rect(x + left, y + dy, cw.saturating_sub(left + right), 1, bg);
+                    }
+                } else if bg != base {
                     buf.rect(x, y, cw * cells, ch, bg);
                 }
                 if c.modifier.contains(Modifier::UNDERLINED) {

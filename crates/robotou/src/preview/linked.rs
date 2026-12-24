@@ -10,6 +10,67 @@ use robotou_core::scoped_fs::{EndpointPlatform, ScopedPath};
 use std::{io, path::Path, sync::Arc};
 
 type Reader = Arc<dyn Fn(&ScopedPath, usize) -> Option<Vec<u8>> + Send + Sync>;
+type DocumentAssets = (Option<std::path::PathBuf>, EndpointPlatform, String, Reader);
+#[cfg(feature = "desktop")]
+pub(crate) type EditorImages =
+    Box<dyn FnOnce(&str) -> std::collections::BTreeMap<String, String> + Send>;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn memo_images(root: Option<std::path::PathBuf>) -> EditorImages {
+    let (platform, base, fetch) = local_assets(root.as_deref(), Some(String::new()));
+    editor_images(root, platform, base, fetch)
+}
+
+// Resolve only document references on the parent worker. The editing process
+// receives no read capability and never sends a filename back to the host.
+#[cfg(feature = "desktop")]
+fn editor_images(
+    root: Option<std::path::PathBuf>,
+    platform: EndpointPlatform,
+    base: String,
+    fetch: Reader,
+) -> EditorImages {
+    Box::new(move |text| {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let mut map = std::collections::BTreeMap::new();
+        let mut remaining = 2 << 20;
+        for url in Parser::new(text)
+            .filter_map(|event| match event {
+                Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url),
+                _ => None,
+            })
+            .take(16)
+        {
+            if url.len() > 2048 || map.contains_key(url.as_ref()) {
+                continue;
+            }
+            let Some(name) = document_path(root.as_deref(), &base, &url) else {
+                continue;
+            };
+            let Ok((
+                mime @ ("image/png" | "image/jpeg" | "image/gif" | "image/webp"),
+                AssetKind::Image,
+            )) = assets::mime_for_name(&name)
+            else {
+                continue;
+            };
+            let Ok(path) = ScopedPath::parse(Path::new(&name), platform) else {
+                continue;
+            };
+            if let Some(bytes) = fetch(&path, remaining) {
+                remaining -= bytes.len();
+                map.insert(
+                    url.into_string(),
+                    format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                );
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        map
+    })
+}
 struct Assets {
     scripts: bool,
     local_root: Option<std::path::PathBuf>,
@@ -170,6 +231,17 @@ impl crate::app::App {
         read: ReadFile,
         markdown: bool,
     ) -> Result<ReadFile, String> {
+        let (local_root, platform, base, fetch) = self.document_assets(path)?;
+        Ok(document_reader(
+            read, markdown, local_root, platform, base, fetch,
+        ))
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn editor_images(&mut self, path: &Path) -> Result<EditorImages, String> {
+        let (root, platform, base, fetch) = self.document_assets(path)?;
+        Ok(editor_images(root, platform, base, fetch))
+    }
+    fn document_assets(&mut self, path: &Path) -> Result<DocumentAssets, String> {
         let root = self.files_root();
         let parent = path.parent().unwrap_or(&root);
         let (platform, base, fetch): (_, String, Reader) = if self.remote.workspace.is_some() {
@@ -190,9 +262,7 @@ impl crate::app::App {
             local_assets(Some(&root), local_relative(parent, &root))
         };
         let local_root = self.remote.workspace.is_none().then_some(root);
-        Ok(document_reader(
-            read, markdown, local_root, platform, base, fetch,
-        ))
+        Ok((local_root, platform, base, fetch))
     }
     pub(crate) fn follow_document_link(
         &mut self,

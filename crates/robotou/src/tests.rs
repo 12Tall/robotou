@@ -10532,3 +10532,36 @@ fn visible_plugin_switches_in_one_click_even_with_actions_open() {
     select(&mut app, "memo");
     assert_eq!(app.focused_id(), original);
 }
+
+#[test]
+fn unified_planner_shows_one_launcher_and_switches_in_place_both_ways() {
+    let mut app = App::new_default();
+    for name in ["calendar", "todo"] {
+        crate::addons::set_runtime_enabled(name, true).unwrap();
+    }
+    let original = app.focused_id();
+    let launcher = |name: &str| Hit::AddonLauncher {
+        addon: name.into(),
+        launcher: name.into(),
+    };
+    draw_sized(&mut app, 140, 38);
+    assert!(!app
+        .hitmap
+        .entries
+        .iter()
+        .any(|(_, hit)| *hit == launcher("todo")));
+    let button = rect_of(&app, &launcher("calendar"));
+    click(&mut app, button.x + 1, button.y);
+    assert!(app.addon_launcher_open("calendar", "calendar"));
+    let calendar = app.focused_id();
+    for (width, name, word) in [(140, "todo", "Todo"), (52, "calendar", "Calendar")] {
+        let buf = draw_sized(&mut app, width, 38);
+        let label = format!("│ {}", robotou_core::i18n::tr(word));
+        let (x, y) = find_text(&buf, &label).expect("sibling tab");
+        click(&mut app, x + 2, y);
+        assert!(app.addon_launcher_open(name, name));
+    }
+    assert_eq!(app.focused_id(), calendar);
+    app.handle_key(KeyCode::Esc.into());
+    assert_eq!(app.focused_id(), original);
+}

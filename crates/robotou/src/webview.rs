@@ -29,6 +29,22 @@ pub(crate) fn render(args: &[String]) -> Result<()> {
         page.parse::<u32>()?,
     );
     ensure!((1..=4096).contains(&width) && (1..=4096).contains(&height) && page > 0);
+    if kind == "html-live" {
+        let mut len = [0; 4];
+        std::io::stdin().read_exact(&mut len)?;
+        let size = u32::from_le_bytes(len);
+        ensure!(u64::from(size) <= crate::preview::FILE_LIMIT && page == 1);
+        let mut bytes = vec![0; size as usize];
+        std::io::stdin().read_exact(&mut bytes)?;
+        return snapshot::run(
+            &String::from_utf8_lossy(&bytes),
+            width,
+            height,
+            page,
+            true,
+            true,
+        );
+    }
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(crate::preview::FILE_LIMIT + 1)
@@ -41,6 +57,7 @@ pub(crate) fn render(args: &[String]) -> Result<()> {
             height,
             page,
             kind == "html-js",
+            false,
         ),
         #[cfg(target_os = "linux")]
         "pdf" => pdf::render(bytes, width, page),

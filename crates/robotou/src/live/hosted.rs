@@ -28,7 +28,7 @@ impl Status {
     pub(super) fn render_devices(&self, frame: &mut ratatui::Frame, at: &mut usize) {
         use ratatui::{
             layout::Rect,
-            widgets::{Block, Clear, Paragraph},
+            widgets::{Clear, Paragraph},
         };
         let screen = frame.area();
         let width = 70.min(screen.width);
@@ -43,7 +43,7 @@ impl Status {
             height,
         );
         frame.render_widget(Clear, area);
-        let block = Block::bordered().title(t!("Recent devices · 30s · Esc"));
+        let block = robotou_core::theme::window_block().title(t!("Recent devices · 30s · Esc"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let rows = inner.height.saturating_sub(1) as usize;

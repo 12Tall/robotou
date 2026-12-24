@@ -111,6 +111,7 @@ struct DocumentState {
 #[derive(Default)]
 pub(crate) struct Hub {
     directory: Option<std::path::PathBuf>,
+    recovery_key: Option<recovery::Secret>,
     documents: Mutex<HashMap<Key, Arc<Document>>>,
     dirty_documents: AtomicUsize,
     // One per project/session, newest first. Independent of clean draft eviction.

@@ -82,6 +82,70 @@ fn trim_url(url: &[char]) -> usize {
     len
 }
 
+/// Only explicit web URLs can leave the reader. Never hand arbitrary schemes,
+/// local paths or credentials from a document to an OS protocol handler.
+pub fn web_url(href: &str) -> Option<url::Url> {
+    let href = href.trim();
+    if href.len() > 8192 || href.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, _) = href.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let url = url::Url::parse(href).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+/// Opens `url` in the system's browser; false when there is no way to.
+pub fn open_in_system_browser(url: &str) -> bool {
+    let Some(url) = web_url(url) else {
+        return false;
+    };
+    let url = url.as_str();
+    use std::process::{Command, Stdio};
+    let mut command = if cfg!(target_os = "windows") {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    } else {
+        let mut c = Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        c.arg(url);
+        c
+    };
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
+/// Byte ranges for styling and hit testing text URLs before line wrapping.
+pub fn web_ranges(line: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    static URL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    URL.get_or_init(|| regex::Regex::new(r#"(?i)https?://[^\s<>"`]+"#).unwrap())
+        .find_iter(line)
+        .filter_map(|m| {
+            let text = m
+                .as_str()
+                .trim_end_matches(['。', '，', '！', '？', '；', '）', '】', '》', '”']);
+            let chars: Vec<_> = text.chars().collect();
+            let length: usize = chars[..trim_url(&chars)].iter().map(|c| c.len_utf8()).sum();
+            web_url(&text[..length]).map(|_| m.start()..m.start() + length)
+        })
+}
+
 /// Raster formats shared by terminal path recognition and the desktop preview.
 pub fn preview_image_mime(path: &std::path::Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -312,5 +376,35 @@ mod tests {
         ] {
             assert_eq!(at(line, word), None, "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod web_tests {
+    use super::*;
+
+    #[test]
+    fn documents_can_launch_only_web_links() {
+        for href in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///tmp/mail",
+            "/tmp/file",
+            "//host/path",
+            "https://user@host/path",
+            "https://example.org/\npath",
+        ] {
+            assert!(web_url(href).is_none(), "{href}");
+        }
+        let line = "(https://a.test/a_(b)). See HTTP://b.test/very-long?abc=12&lang=zh。";
+        assert_eq!(
+            web_ranges(line)
+                .map(|range| &line[range])
+                .collect::<Vec<_>>(),
+            [
+                "https://a.test/a_(b)",
+                "HTTP://b.test/very-long?abc=12&lang=zh"
+            ]
+        );
     }
 }

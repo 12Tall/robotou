@@ -12598,6 +12598,22 @@ fn gate_review_closing_a_remote_workspace_cannot_drop_a_committed_sql_write() {
     assert_eq!(database_rows(&copy), 2);
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn visual_markdown_uses_scoped_host_images_and_ignores_external_urls() {
+    let (host, mut app) = test_workspace("visual-md");
+    std::fs::write(host.root.join("src/photo 1.png"), "PNG").unwrap();
+    std::fs::write(host.root.join("src/doc.md"), "body").unwrap();
+    let path = app.files_root().join("src/doc.md");
+    let images=app.editor_images(&path).unwrap()("![a](photo%201.png) ![b](https://invalid.example/image.png) ![c](../../outside.png) [d](other.png)");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images["photo%201.png"], "data:image/png;base64,UE5H");
+    assert!(
+        host.fetches.lock().unwrap().is_empty(),
+        "must not use unscoped fetch"
+    );
+}
+
 #[test]
 fn explicit_remote_preview_keeps_non_sqlite_db_files_in_the_editor() {
     let host = new_host("preview-db");

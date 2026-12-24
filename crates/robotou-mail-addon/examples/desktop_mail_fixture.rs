@@ -50,9 +50,9 @@ Content-Type: text/plain; charset=utf-8
 Content-Type: text/html; charset=utf-8
 
 <html><body style="margin:0;background:#f2f7fa;color:#21374a;font:15px/1.5 sans-serif">
-<div style="background:#124859;color:white;padding:12px 16px">
+<a href="https://example.test/meeting?day=22&amp;room=B" style="display:block;background:#124859;color:white;padding:12px 16px">
 <img alt="确认" width="28" height="28" style="float:right" src="cid:check@example.test">
-<b style="letter-spacing:2px">NORTHSTAR</b>　会议已确认</div>
+<b style="letter-spacing:2px">NORTHSTAR</b>　会议已确认</a>
 <div style="padding:12px 16px">
 <div style="font-weight:bold;font-size:20px">桌面端体验评审</div>
 <div style="color:#35657b;margin:4px 0 12px">12 月 22 日　周二　09:30 – 10:30</div>

@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use robotou_core::i18n::tr;
 use robotou_core::jobs::{spinner, JobView, JobWatch};
@@ -166,7 +166,7 @@ impl App {
 pub fn render(frame: &mut Frame, screen: Rect, app: &App, state: &JobsState) {
     let area = ui::popup_area(screen);
     frame.render_widget(Clear, area);
-    let mut block = Block::bordered().title(format!(" {} ", tr("Jobs")));
+    let mut block = robotou_core::theme::window_block().title(format!(" {} ", tr("Jobs")));
     if let Some(message) = &state.feedback {
         block = block.title_bottom(message.as_str());
     }

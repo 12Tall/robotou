@@ -106,9 +106,9 @@ Linux 版通过「会话 → 连接中心 → 高级网络设置」查看远端�
 
 阅读区和独立标签使用同一套静态渲染器。系统 WebView 可显示表格和邮件自带的图片。正文区禁用脚本和远程图片。按 h 或点击正文上方按钮切换文本，按 o 或右键在工作区打开预览。
 
-邮件只在登录授权时打开系统浏览器。已移除独立网页邮箱和正文的本地 HTTP 服务。终端保留纯文本阅读，列表中的 O 仍打开离线邮件。
+登录授权或点击邮件中的 HTTP、HTTPS 链接时才打开系统浏览器。已移除独立网页邮箱和正文的本地 HTTP 服务。终端保留纯文本阅读，列表中的 O 仍打开离线邮件。
 
-滚动时复用页面像素，切到文本或离开阅读区后释放快照。渲染失败或展开后超过 16 MiB 时保留文本。阅读区内的 HTML 链接和表单不可交互。
+滚动时复用页面像素，切到文本或离开阅读区后释放快照。渲染失败或展开后超过 16 MiB 时保留文本。阅读区仅允许打开 HTTP 和 HTTPS 链接，表单不可提交。
 
 `desktop_mail.py` 使用回环 IMAP 和临时保险库。测试检查内嵌图片和表格的像素，确认未请求外部图片，并在渲染器不可用时检查文本回退。
 
@@ -118,7 +118,9 @@ Linux 版通过「会话 → 连接中心 → 高级网络设置」查看远端�
 
 月历宽窗在右侧分行显示时间和标题。窄窗在下方保留日程空间，按当月最忙的一天估算行数。切换日期时，日期格保持原位。
 
-待办的左侧方框用于批量选择，Shift+D 完成或重开。逾期和已完成的任务同时有文字标记与颜色提示。
+日历和待办同时启用时共用日历入口。在视图栏切换两者，原有命令、存储和同步设置保留。弹窗和面板加粗标题，警告保留提示色，屏下窗口不变。
+
+点击日历详情或待办列表中的方框可完成任务，在「已完成」里再点可重开。按空格或点方框左侧进入批选。批选期间，点击方框只改变选中项。
 
 [空邮箱](desktop-mail-empty.png) · [窄窗修复前](desktop-mail-before.png) · [添加账户](desktop-mail-setup.png) · [定位错误](desktop-mail-invalid.png)
 
@@ -337,11 +339,11 @@ PDF 工具栏可以点击上一页和下一页，也可用左右键。窗口较�
 系统 WebView 默认执行本地和 SSH 工作区 HTML 文件中的脚本。按 **j** 或点击「禁用脚本」「运行脚本」切换当前标签的设置。
 预览器提供文档明确引用的资源。SSH 资源限于文档所在目录及其子目录。脚本不能自行联网或直接读取文件。Markdown、备忘录和邮件不执行页面脚本。
 
-[工作区原型实测](desktop-workspace-ux-preview.png)中的日落由 Canvas 绘制。编辑器显示脚本运行后的快照。要操作原型内的按钮，请用浏览器打开原文件。
+[工作区原型实测](desktop-workspace-ux-preview.png)中的日落由 Canvas 绘制。在编辑区可点击按钮、输入文字、拖动和滚动。按 Esc 返回预览快捷键。页面接收模拟事件，依赖浏览器原生授权的功能不可用。
 
-[系统依赖](../usage.md#rich-preview-setup)。渲染器仅在需要时启动，输出像素后退出。缩放与窗口调整合并短时间内的请求。
+[系统依赖](../usage.md#rich-preview-setup)。静态渲染器输出像素后退出。交互 HTML 在标签可见时保留隔离进程。缩放与窗口调整合并短时间内的请求。
 HTML 和 PDF 输入上限 16 MiB，输出上限 1600 万像素。文档原始快照随标签保留。隐藏标签停止正在进行的渲染。超过 4 MiB 的页面像素立即释放，小页面最多保留 15 秒。
-切回时按原页码和滚动位置恢复。分屏中仍可见的标签不受影响。
+静态预览按原页码和滚动位置恢复。交互页隐藏、变更尺寸、切换脚本或重载后可能丢失临时表单输入。分屏中仍可见的标签不受影响。
 文档预览只读，F5 对已有内容重新渲染，源文件有变化时重新打开。邮箱锁定后清除正文与快照。长文、加密 PDF 或缺少依赖时可改用文本预览。
 
 ### Wry 桌面架构
@@ -356,7 +358,8 @@ Linux 使用 GTK 离屏窗口，Windows 和 macOS 使用隐藏的原生窗口。
 | ├─ `__render_v1` PDF | Rust 调用 Poppler 或 Hayro，只读取请求页。 |
 | └─ `__memo_v1` 编辑 | Wry 独立窗口运行内置 Tiptap。管道只传当前备忘的标题、正文、语言和保存结果。冲突时保留草稿。 |
 
-GTK 和 winit 各用自己的事件循环。编辑区继续合成文档快照，浮层可覆盖页面，X11 和 Wayland 共用布局。
+GTK 和 winit 各用自己的事件循环。编辑区合成静态快照或交互页当前视口，浮层可覆盖页面，X11 和 Wayland 共用布局。
+交互页按需接收有界的输入事件批次。画面未变化时跳过静态像素传输，渲染无响应时终止子进程。
 Wayland 会按屏幕倍率放大离屏窗口。渲染时同时换算窗口尺寸和网页缩放，保持链接与页面像素对齐。
 
 ```sh
@@ -512,6 +515,7 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_sql.py target/debug/robotou
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_otp.py target/debug/robotou
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_personal.py target/debug/robotou
+dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_html.py target/debug/robotou
 # HTML 正文测试另需 WebKitGTK 4.1
 cargo build -p robotou-mail-addon --example desktop_mail_fixture
 dbus-run-session -- xvfb-run -a -s "-screen 0 1360x820x24 -nolisten tcp" python3 -B crates/robotou/tests/desktop_mail.py target/debug/robotou target/debug/examples/desktop_mail_fixture

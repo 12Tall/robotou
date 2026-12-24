@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use robotou_core::clipboard::Copied;
 use robotou_core::{t, Ctx, Pane};
 use robotou_editor::EditorPane;
@@ -909,7 +909,7 @@ impl View {
             return;
         }
         frame.render_widget(Clear, area);
-        let block = Block::bordered()
+        let block = robotou_core::theme::window_block()
             .border_style(Style::default().fg(Color::Red))
             .title(Span::styled(
                 format!(" {} ", t!("Live recovery")),
@@ -939,8 +939,11 @@ impl View {
         // Copy feedback replaces the decision, including all Leave hit targets.
         // Even on a six-row screen we have room to explain an internal-only copy.
         if let Some(feedback) = &self.feedback {
-            let block =
-                Block::bordered().title(format!(" {} · Esc: {} ", t!("Copy draft"), t!("Stay")));
+            let block = robotou_core::theme::window_block().title(format!(
+                " {} · Esc: {} ",
+                t!("Copy draft"),
+                t!("Stay")
+            ));
             let body = if area.height < 4 || area.width < 18 {
                 area
             } else {
@@ -968,7 +971,7 @@ impl View {
         } else {
             t!("Leave this view?")
         };
-        let block = Block::bordered()
+        let block = robotou_core::theme::window_block()
             .border_style(Style::default().fg(Color::Yellow))
             .title(Span::styled(
                 format!(" {title} "),

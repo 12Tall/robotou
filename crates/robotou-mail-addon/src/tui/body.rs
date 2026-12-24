@@ -1,8 +1,80 @@
 //! The host supplies a renderer only for a graphical reader. The lifetime of
 //! the renderer, including any pending work, belongs to one opened message.
 use super::*;
-use graphics::{HtmlBody, HtmlFrame};
+use graphics::{HtmlBody, HtmlFrame, HtmlLink};
 use robotou_core::{graphics, scrollbar, ScrollPosition};
+
+pub(super) struct TextLink {
+    row: usize,
+    columns: std::ops::Range<u16>,
+    href: Arc<str>,
+}
+
+/// Keep the whole destination even when a URL spans several visual rows.
+pub(super) fn mark_links(
+    source: &str,
+    rows: &mut [Line<'static>],
+    base: usize,
+    links: &mut Vec<TextLink>,
+) {
+    let mut targets = robotou_core::links::web_ranges(source)
+        .map(|r| {
+            let href: Arc<str> = Arc::from(&source[r.clone()]);
+            (r, href)
+        })
+        .peekable();
+    if targets.peek().is_none() {
+        return;
+    }
+    let mut offset = 0;
+    for (index, row) in rows.iter_mut().enumerate() {
+        let raw = row.to_string();
+        if !source[offset..].starts_with(&raw) {
+            return;
+        }
+        let end = offset + raw.len();
+        let mut spans = Vec::new();
+        let mut tail = 0;
+        while let Some((range, href)) = targets.peek() {
+            if range.start >= end {
+                break;
+            }
+            let start = range.start.saturating_sub(offset);
+            let stop = range.end.min(end) - offset;
+            if tail < start {
+                spans.push(Span::raw(raw[tail..start].to_string()));
+            }
+            let label = &raw[start..stop];
+            let x = raw[..start].width() as u16;
+            links.push(TextLink {
+                row: base + index,
+                columns: x..x + label.width() as u16,
+                href: Arc::clone(href),
+            });
+            spans.push(Span::styled(
+                label.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::UNDERLINED),
+            ));
+            tail = stop;
+            if range.end > end {
+                break;
+            }
+            targets.next();
+        }
+        if !spans.is_empty() {
+            if tail < raw.len() {
+                spans.push(Span::raw(raw[tail..].to_string()));
+            }
+            *row = Line::from(spans);
+        }
+        offset = end;
+        if targets.peek().is_none() {
+            break;
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Body {
@@ -12,15 +84,44 @@ pub(super) struct Body {
     first: usize,
     position: Option<ScrollPosition>,
     toggle: Option<Rect>,
+    html_area: Rect,
+    text_area: Option<(Rect, usize)>,
     pub(super) text_last: Option<usize>,
 }
 
 impl Body {
     pub(super) fn release(&mut self) {
+        self.html_area = Rect::default();
+        self.text_area = None;
         self.renderer = None;
         self.position = None;
         self.toggle = None;
         self.text_last = None;
+    }
+
+    pub(super) fn show_text(&mut self, area: Rect, first: usize) {
+        self.text_area = Some((area, first));
+    }
+
+    pub(super) fn link(&mut self, at: Position, links: &[TextLink]) -> Option<HtmlLink> {
+        if self.html_area.contains(at) {
+            return self.renderer.as_ref()?.link_at(
+                at.x - self.html_area.x,
+                at.y - self.html_area.y,
+                self.position?.first,
+            );
+        }
+        let (area, first) = self.text_area?;
+        if !area.contains(at) {
+            return None;
+        }
+        let row = first + usize::from(at.y - area.y);
+        let start = links.partition_point(|l| l.row < row);
+        links[start..]
+            .iter()
+            .take_while(|l| l.row == row)
+            .find(|l| l.columns.contains(&(at.x - area.x)))
+            .map(|l| HtmlLink::Url(l.href.to_string()))
     }
 
     pub(super) fn tick(&mut self) -> bool {
@@ -199,10 +300,13 @@ pub(super) fn draw(
     let body = scrollbar::content_area(track, true);
     let view = &mut layout.inline;
     view.position = None;
+    view.html_area = Rect::default();
+    view.text_area = None;
     view.toggle = None;
     if can_toggle && !view.text && !view.failed {
         match view.frame(body, &reading.raw, scroll.generation) {
             HtmlFrame::Ready(pos) => {
+                view.html_area = pane_local(body, origin);
                 view.first = pos.first;
                 view.position = Some(pos);
             }
@@ -265,6 +369,16 @@ pub(super) fn draw(
         reading.scroll = pos.first;
         layout.shown = pos.shown;
         layout.inline.text_last = Some(pos.last());
+        let skip = (headers.len() + 1)
+            .saturating_sub(pos.first)
+            .min(body.height.into()) as u16;
+        layout.inline.show_text(
+            pane_local(
+                Rect::new(body.x, body.y + skip, body.width, body.height - skip),
+                origin,
+            ),
+            pos.first.saturating_sub(headers.len() + 1),
+        );
         let gap = Line::raw("");
         for (row, line) in headers
             .chain([&gap])
@@ -288,4 +402,50 @@ pub(super) fn draw(
         scroll.scrollbars.push(region);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn html_links_use_the_visible_body_origin_and_painted_scroll_offset() {
+        struct Fixture;
+        impl HtmlBody for Fixture {
+            fn paint(&mut self, _: Rect, _: usize) -> HtmlFrame {
+                unreachable!()
+            }
+            fn tick(&mut self) -> bool {
+                false
+            }
+            fn link_at(&self, x: u16, y: u16, top: usize) -> Option<HtmlLink> {
+                (x == 3 && y == 1 && top == 120).then_some(HtmlLink::Anchor(250))
+            }
+        }
+        let mut body = Body {
+            html_area: Rect::new(8, 6, 60, 10),
+            renderer: Some(Box::new(Fixture)),
+            position: Some(ScrollPosition::new(600, 160, 120)),
+            ..Default::default()
+        };
+        assert!(body.link(Position::new(11, 5), &[]).is_none());
+        assert!(matches!(
+            body.link(Position::new(11, 7), &[]),
+            Some(HtmlLink::Anchor(250))
+        ));
+        body.release();
+        assert!(body.link(Position::new(11, 7), &[]).is_none());
+    }
+    #[test]
+    fn text_links_respect_wide_characters_and_scroll() {
+        let mut links = Vec::new();
+        let rows = wrap_body_links("first\n点此：https://example.test/x。", 60, &mut links);
+        assert_eq!(rows[1].to_string(), "点此：https://example.test/x。");
+        let mut body = Body::default();
+        body.show_text(Rect::new(3, 2, 60, 1), 1);
+        assert!(body.link(Position::new(8, 2), &links).is_none());
+        assert!(
+            matches!(body.link(Position::new(9,2),&links),Some(HtmlLink::Url(u)) if u=="https://example.test/x")
+        );
+        assert!(body.link(Position::new(31, 2), &links).is_none());
+    }
 }

@@ -1,10 +1,15 @@
 # robotou 桌面工作区设计评审
 
-[打开离线原型](workspace-ux.html) · [GUI 效果](workspace-ux.png) · [SSH 修改审批](workspace-ux-review.png) · [字符回退](workspace-ux-tui.png)
+[打开离线原型](workspace-ux.html) · [GUI 缩放动图](workspace-ux.png) · [SSH 修改审批](workspace-ux-review.png) · [字符回退](workspace-ux-tui.png)
 
 **此页保留早期设计评审记录。** HTML 使用示例数据模拟交互。[桌面实现与验收情况](desktop.md)记录 Rust 窗口、启动方式和协议支持范围。
 
-![桌面工作区的图片预览、文件树、Agent 草稿与 Git 历史](workspace-ux.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="stills/workspace-ux.png">
+  <img src="workspace-ux.png" alt="桌面工作区的图片预览、文件树、Agent 草稿与 Git 历史">
+</picture>
+
+三张动图均由离线原型录制。打开 HTML 后可在山湖右下角暂停或播放。系统开启减少动态效果时，山湖默认暂停。
 
 ## 一分钟体验
 
@@ -51,7 +56,10 @@
 
 ### 文件 → Agent → Git
 
-![在 SSH 示例里审查单文件修改](workspace-ux-review.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="stills/workspace-ux-review.png">
+  <img src="workspace-ux-review.png" alt="在 SSH 示例里审查单文件修改">
+</picture>
 
 - 文件树拖放、右键、Alt+A 搜索「加入 Agent 草稿」调用同一个动作。Alt+0 仍只切换面板。编辑器可引用具体行段。
 - 文件引用使用工作区标识、相对路径和版本。结构化保存以支持含空格的路径。保留现有手写 @file 和 @selection。
@@ -69,7 +77,10 @@
 | Git 历史 | 按拓扑绘制节点、直线与合并曲线 | 按相同语义生成字符图，保留文字标签 |
 | 弹层与失焦 | 按面板裁切，弹层覆盖底图，过期请求丢弃 | 维持现有图层清除和重绘机制 |
 
-![同一示例在无像素协议时的预期展示](workspace-ux-tui.png)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="stills/workspace-ux-tui.png">
+  <img src="workspace-ux-tui.png" alt="同一示例在无像素协议时的预期展示">
+</picture>
 
 GUI 直接消费像素，避免在程序内部编码 Kitty 再解码。TUI 的[协议和远端限制](terminal-image-preview.md)继续生效。图形能力由显示端选择，SSH 主机无需桌面。
 

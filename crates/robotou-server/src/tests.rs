@@ -2853,6 +2853,13 @@ fn older_server_without_metrics_capability_degrades_gracefully() {
     assert!(!client.supports_metrics());
     assert_eq!(
         client
+            .workspace_layout_history("/project")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        client
             .workspace_layout("/project", None)
             .unwrap_err()
             .kind(),
@@ -2867,9 +2874,9 @@ fn older_server_without_metrics_capability_degrades_gracefully() {
 
     let seen_ops = mock_server.join().unwrap();
     assert!(
-        !seen_ops
-            .iter()
-            .any(|op| op == "metrics" || op == "workspace_layout"),
+        !seen_ops.iter().any(|op| op == "metrics"
+            || op == "workspace_layout"
+            || op == "workspace_layout_history"),
         "must not send Op::Metrics to an older server; saw {seen_ops:?}"
     );
     assert!(

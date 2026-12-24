@@ -293,7 +293,11 @@ impl Notebook {
     }
     #[cfg(feature = "desktop")]
     fn window(&self, key: Option<Key>) -> Result<std::process::Child> {
-        crate::webview::editor::spawn(self.root.as_deref().context(tr("No local profile"))?, key)
+        crate::webview::editor::spawn(
+            self.root.as_deref().context(tr("No local profile"))?,
+            key,
+            self.rich.workspace.clone(),
+        )
     }
     #[cfg(not(feature = "desktop"))]
     fn window(&self, _: Option<Key>) -> Result<std::process::Child> {

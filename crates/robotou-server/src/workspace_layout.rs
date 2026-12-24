@@ -10,6 +10,15 @@ use std::io::{self, Read};
 use std::path::Path;
 
 const MAX_BYTES: usize = 64 * 1024;
+pub const HISTORY_LIMIT: usize = 8;
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    pub saved_at: u64,
+    pub snapshot: Snapshot,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +130,43 @@ pub(crate) fn exchange_checked(
     save: Option<Snapshot>,
     expected: Option<[u8; 32]>,
 ) -> io::Result<Option<Snapshot>> {
+    let path = layout_file(place, root)?;
+    if let Some(snapshot) = save {
+        let _guard = WRITES
+            .lock()
+            .map_err(|_| io::Error::other("layout lock unavailable"))?;
+        let stored = read_layout(&path)?;
+        if let Some(revision) = expected {
+            if stored.as_ref().map(Snapshot::revision).unwrap_or_default() != revision {
+                return stored
+                    .map(Some)
+                    .ok_or_else(|| io::ErrorKind::NotFound.into());
+            }
+        }
+        snapshot.paths()?;
+        if let Some(previous) = stored {
+            if previous == snapshot {
+                return Ok(None);
+            }
+            let mut older = archive(&path)?;
+            older.retain(|entry| entry.snapshot != previous && entry.snapshot != snapshot);
+            older.insert(0, revision(&path, previous)?);
+            older.truncate(HISTORY_LIMIT - 1);
+            // Publish the archive first. A crash between replacements can
+            // duplicate the latest entry but cannot lose the current layout.
+            atomic_write(
+                &path.with_extension("history"),
+                &serde_json::to_vec(&older)?,
+                AtomicWrite::Replace,
+            )?;
+        }
+        atomic_write(&path, &serde_json::to_vec(&snapshot)?, AtomicWrite::Replace)?;
+        return Ok(None);
+    }
+    read_layout(&path)
+}
+
+fn layout_file(place: &Place, root: &str) -> io::Result<std::path::PathBuf> {
     let root = Path::new(root);
     if !root.is_absolute()
         || root
@@ -138,24 +184,51 @@ pub(crate) fn exchange_checked(
     let path = place
         .dir()
         .join(format!("workspace-layout-v1-{key:x}.json"));
-    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if let Some(snapshot) = save {
-        let _guard = WRITES
-            .lock()
-            .map_err(|_| io::Error::other("layout lock unavailable"))?;
-        if let Some(revision) = expected {
-            let stored = read_layout(&path)?;
-            if stored.as_ref().map(Snapshot::revision).unwrap_or_default() != revision {
-                return stored
-                    .map(Some)
-                    .ok_or_else(|| io::ErrorKind::NotFound.into());
-            }
-        }
-        snapshot.paths()?;
-        atomic_write(&path, &serde_json::to_vec(&snapshot)?, AtomicWrite::Replace)?;
-        return Ok(None);
+    Ok(path)
+}
+
+fn revision(path: &Path, snapshot: Snapshot) -> io::Result<Revision> {
+    let saved_at = path
+        .metadata()?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Ok(Revision { saved_at, snapshot })
+}
+
+fn archive(path: &Path) -> io::Result<Vec<Revision>> {
+    let file = path.with_extension("history");
+    const LIMIT: u64 = (HISTORY_LIMIT * MAX_BYTES) as u64;
+    match file.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_file() || m.len() > LIMIT => return Err(invalid()),
+        Ok(_) => {}
     }
-    read_layout(&path)
+    let entries: Vec<Revision> =
+        serde_json::from_reader(std::fs::File::open(file)?.take(LIMIT + 1))?;
+    if entries.len() >= HISTORY_LIMIT {
+        return Err(invalid());
+    }
+    for entry in &entries {
+        entry.snapshot.paths()?;
+    }
+    Ok(entries)
+}
+
+pub(crate) fn history(place: &Place, root: &str) -> io::Result<Vec<Revision>> {
+    let path = layout_file(place, root)?;
+    let _guard = WRITES
+        .lock()
+        .map_err(|_| io::Error::other("layout lock unavailable"))?;
+    let Some(current) = read_layout(&path)? else {
+        return Ok(Vec::new());
+    };
+    let mut older = archive(&path)?;
+    older.retain(|entry| entry.snapshot != current);
+    older.insert(0, revision(&path, current)?);
+    Ok(older)
 }
 
 fn read_layout(path: &Path) -> io::Result<Option<Snapshot>> {
@@ -242,6 +315,35 @@ mod tests {
         assert_eq!(put("two", previous), None);
         assert_eq!(put("three", previous), Some(layout("two")));
         assert_eq!(exchange(&place, root, None).unwrap(), Some(layout("two")));
+    }
+
+    #[test]
+    fn history_is_bounded_deduplicated_and_rejects_stale_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = Place::at(tmp.path().join("run"));
+        let root = tmp.path().to_str().unwrap();
+        for n in 0..12 {
+            exchange(&place, root, Some(layout(&format!("{n}.txt")))).unwrap();
+        }
+        let before = history(&place, root).unwrap();
+        assert_eq!(before.len(), 8);
+        assert_eq!(before[0].snapshot, layout("11.txt"));
+        assert_eq!(before[7].snapshot, layout("4.txt"));
+        exchange(&place, root, Some(layout("11.txt"))).unwrap();
+        exchange_checked(&place, root, Some(layout("lost.txt")), Some([0; 32])).unwrap();
+        assert_eq!(history(&place, root).unwrap(), before);
+        exchange(&place, root, Some(layout("7.txt"))).unwrap();
+        let entries = history(&place, root).unwrap();
+        assert_eq!(entries.len(), 8);
+        assert_eq!(entries[0].snapshot, layout("7.txt"));
+        assert_eq!(entries[1].snapshot, layout("11.txt"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.snapshot == layout("7.txt"))
+                .count(),
+            1
+        );
     }
 
     #[test]

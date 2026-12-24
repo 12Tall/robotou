@@ -466,7 +466,10 @@ impl App {
     }
 
     pub(crate) fn command_visible(&self, id: &str) -> bool {
-        if matches!(id, "remote.layout_save" | "remote.layout_restore") {
+        if matches!(
+            id,
+            "remote.layout_save" | "remote.layout_restore" | "remote.layout_history"
+        ) {
             return self.remote.workspace.is_some();
         }
         if id == "agent.add_diff" {

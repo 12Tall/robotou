@@ -6315,3 +6315,33 @@ fn sticky_mail_account_click_keeps_the_folder_list_open() {
     assert!(pane.folded.is_empty());
     assert!(ctx.take_requests().is_empty());
 }
+
+#[test]
+fn reader_click_opens_the_whole_wrapped_url_once_and_skips_headers() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let url = "https://example.test/this-is-a-very-long-path/another-segment/end-of-link?q=1";
+    let (_dir, mut pane) = reading_pane(&format!("点击 {url}。\nsecond row"));
+    pane.open_url = |href| {
+        OPENED.lock().unwrap().push(href.to_string());
+        true
+    };
+    let area = Rect::new(7, 4, 45, 20);
+    let content = draw_reading(&mut pane, area).0;
+    assert!(OPENED.lock().unwrap().is_empty());
+    let (y, line) = content
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("end-of"))
+        .unwrap_or_else(|| panic!("{content}"));
+    let mut click = robotou_core::list::click_at(y as u16);
+    click.column = line[..line.find("end-of").unwrap()].chars().count() as u16;
+    let mut ctx = Ctx::new();
+    pane.handle_mouse(click, &mut ctx);
+    ctx.set_double_click(true);
+    pane.handle_mouse(click, &mut ctx);
+    ctx.set_double_click(false);
+    click.row += 1;
+    click.column = 1;
+    pane.handle_mouse(click, &mut ctx);
+    assert_eq!(*OPENED.lock().unwrap(), [url]);
+}

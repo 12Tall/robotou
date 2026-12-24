@@ -34,6 +34,14 @@ $$
 - 比较训练集与验证集上的误差
 - 将学习率设为 $\alpha = 0.01$，检查收敛速度
 
+![图](images/a%20b.png) [附件](notes.txt)
+
+- [x] 检查
+
+| X | Y |
+| --- | --- |
+| a | b |
+
 > 记录每轮实验的参数和结论，便于复现。
 """
     with sqlite3.connect(path) as db:
@@ -124,6 +132,7 @@ $$
         x11.key("s", "Control_L")
         time.sleep(.5)
         rev, saved = db.execute("SELECT revision,body FROM memos WHERE id=1").fetchone()
+        assert all(part in saved for part in ("![图](images/a%20b.png)", "[附件](notes.txt)", "[x]", "检查", "| X")), saved
         assert rev == 3 and "q" in saved and "$y = wx+b$" in saved and r"\frac{1}{n}" in saved, saved
         x11.key("Escape")
         x11.wait_for(lambda: len(x11.windows()) == 1, "editor still open")

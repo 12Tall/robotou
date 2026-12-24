@@ -62,6 +62,7 @@ pub const CAN_COLLAB_RECEIPTS: &str = "collab-receipts-v1";
 
 /// Query the last accepted edit without joining or mutating a draft.
 pub const CAN_COLLAB_PROGRESS: &str = "collab-progress-v1";
+pub const CAN_LAYOUT_HISTORY: &str = "workspace-layout-history-v1";
 pub const CAN_WORKSPACE_LAYOUT: &str = "workspace-layout-v1";
 
 /// Optional: Attach can negotiate shell integration and a local launch environment.
@@ -100,6 +101,7 @@ pub const CAN: &[&str] = &[
     CAN_COLLAB_RECEIPTS,
     CAN_COLLAB_PROGRESS,
     CAN_WORKSPACE_LAYOUT,
+    CAN_LAYOUT_HISTORY,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -473,9 +475,17 @@ pub enum Op {
         known_addresses: Option<u64>,
     },
     /// Exchange one versioned draft with the host; never implies a disk write unless requested.
-    Collaborate { request: crate::collab::Request },
+    Collaborate {
+        request: crate::collab::Request,
+    },
     /// Look up the last edit for one project and collaboration.
-    CollabProgress { root: String, session: String },
+    CollabProgress {
+        root: String,
+        session: String,
+    },
+    WorkspaceLayoutHistory {
+        root: String,
+    },
     WorkspaceLayout {
         root: String,
         save: Option<crate::workspace_layout::Snapshot>,
@@ -487,13 +497,20 @@ pub enum Op {
         tracking: crate::collab::Tracking,
     },
     /// Where each of `names` is on the server's `PATH`: an object of the ones found.
-    Which { names: Vec<String> },
+    Which {
+        names: Vec<String>,
+    },
     /// The sessions running.
     List,
     /// Set a live terminal's display name. Empty clears it. Never changes the attach key.
-    SetSessionLabel { name: String, label: String },
+    SetSessionLabel {
+        name: String,
+        label: String,
+    },
     /// Each Data frame is a JSON string: initial display name, then changes (empty on reset).
-    WatchSessionLabel { name: String },
+    WatchSessionLabel {
+        name: String,
+    },
     /// Show the session `name` on a new channel, making it (running `shell` in `cwd`) when it is
     /// not there. The reply is [`Opened`]; the channel's first data is the current screen. Data
     /// sent on the channel is typed into the session; closing it stops showing it.
@@ -522,9 +539,16 @@ pub enum Op {
         attachment: Option<u64>,
     },
     /// Subscribes a separate local client to content-free notices for an attachment.
-    ProbeWatch { name: String, attachment: u64 },
+    ProbeWatch {
+        name: String,
+        attachment: u64,
+    },
     /// A new size for the session shown on `channel`.
-    Resize { channel: u32, rows: u16, cols: u16 },
+    Resize {
+        channel: u32,
+        rows: u16,
+        cols: u16,
+    },
     /// Enqueues an integration probe for admission by the session's single writer.
     Probe {
         name: String,
@@ -535,12 +559,18 @@ pub enum Op {
         bytes: Vec<u8>,
     },
     /// End the session `name`.
-    Kill { name: String },
+    Kill {
+        name: String,
+    },
     /// Types Ctrl+C into the session `name`, as a key pressed in it would.
-    Interrupt { name: String },
+    Interrupt {
+        name: String,
+    },
     /// Stops showing the session `name` to every other connection: their channels close with
     /// the error `detached` (see [`DETACHED`]). The reply is `{detached}`, how many.
-    Detach { name: String },
+    Detach {
+        name: String,
+    },
     /// End every session and the server.
     Stop,
     /// Explicitly discard unsaved host drafts on shutdown; never sent by automatic upgrades.
@@ -569,9 +599,13 @@ pub enum Op {
     /// Follows changes under `root` (M8-3b) on a new channel (the reply is [`Opened`]): each
     /// `Data` is one batch, the JSON of [`WatchBatch`]. The client closing the channel stops it;
     /// it ends with the connection, or with an error when the folder goes away.
-    FsWatch { root: String },
+    FsWatch {
+        root: String,
+    },
     /// What `path` is ([`FileStat`]), not following a link; `null` when nothing is there.
-    FsStat { path: String },
+    FsStat {
+        path: String,
+    },
     /// Whether `path` (relative to `root`) stays in `root` where links lead and, with `writing`,
     /// outside `.git`: a `denied` error when not. Asked before the agent or a plugin uses it.
     FsInside {
@@ -581,7 +615,10 @@ pub enum Op {
     },
     /// The regular file `path` on a new channel, refused past `limit` bytes. The reply is
     /// [`Opened`] with the file's `size` and `mtime`; the data follows, then a `Close`.
-    FsRead { path: String, limit: u64 },
+    FsRead {
+        path: String,
+        limit: u64,
+    },
     /// Replaces `path` with what the client sends on a new channel, if the file is still
     /// `base`: the bytes go to a temporary file beside it, which is renamed over it once the
     /// client closes the channel. The server's `Close` says how it went: `result` is the new
@@ -597,12 +634,20 @@ pub enum Op {
         in_place: bool,
     },
     /// Makes the folder `path`, whose parent exists; an `exists` error when something is there.
-    FsMkdir { path: String },
+    FsMkdir {
+        path: String,
+    },
     /// Moves `from` to `to`, never over something: an `exists` error then.
-    FsRename { from: String, to: String },
+    FsRename {
+        from: String,
+        to: String,
+    },
     /// Deletes `path` (relative) under `root` for good, a folder with everything in it; a link, not
     /// what it leads to. An older server answers `unsupported`.
-    FsRemove { root: String, path: String },
+    FsRemove {
+        root: String,
+        path: String,
+    },
     /// Starts the program `argv[0]` (found on the server's `PATH`) with the rest as its
     /// arguments, in `cwd`, with `env` added to the server's environment, or to `environment`
     /// when given ([`CAN_ENVIRONMENT`]). The reply is
@@ -645,12 +690,17 @@ pub enum Op {
         forget: bool,
     },
     /// Forgets a kept process after its end was read.
-    KeepForget { process: String },
+    KeepForget {
+        process: String,
+    },
     /// Connects from the server's machine to `host:port` (TCP) and carries the connection on
     /// the channel of the reply ([`Opened`]): data both ways with credit. Closing the channel
     /// from the client ends what it sends (half close); the channel closes when the other side
     /// has ended too. Port forwards use it.
-    Connect { host: String, port: u16 },
+    Connect {
+        host: String,
+        port: u16,
+    },
     /// Starts a kept job (see [`crate::jobs`]): `{id}`. `environment` is as for `Spawn`, and not
     /// part of what is kept about the job. (The other job ops name it `job`: `id`
     /// is the request's own.)
@@ -678,13 +728,24 @@ pub enum Op {
         follow: bool,
     },
     /// Stops a job.
-    JobSignal { job: String, signal: Signal },
+    JobSignal {
+        job: String,
+        signal: Signal,
+    },
     /// Forgets an ended job and its output.
-    JobForget { job: String },
+    JobForget {
+        job: String,
+    },
     /// Gives a job another name (what people see).
-    JobRename { job: String, name: String },
+    JobRename {
+        job: String,
+        name: String,
+    },
     /// Stops the program on `channel` (opened by `Spawn`).
-    Signal { channel: u32, signal: Signal },
+    Signal {
+        channel: u32,
+        signal: Signal,
+    },
     /// Installs a pinned language server in robotou's data folder. `source` is a release asset
     /// already copied to the host after a download failed there.
     LspInstall {
@@ -694,11 +755,17 @@ pub enum Op {
         source: Option<String>,
     },
     /// Cancels the language-server installation named by `token`.
-    LspCancel { token: String },
+    LspCancel {
+        token: String,
+    },
     /// The server resolves both the directory and the pinned version itself.
-    LspUninstall { language: String },
+    LspUninstall {
+        language: String,
+    },
     /// Only this host can validate ownership of the managed executable.
-    LspLookup { language: String },
+    LspLookup {
+        language: String,
+    },
     /// Lines matching the regular expression `pattern` in the files of `dir` (under `root`), as
     /// the agent's `search_text` shows them: a string.
     FsSearch {
@@ -717,7 +784,10 @@ pub enum Op {
     },
     /// Metadata for a root-relative path, without following its final component or any parent
     /// link. Missing paths answer `null`.
-    ScopedStat { root: String, path: String },
+    ScopedStat {
+        root: String,
+        path: String,
+    },
     /// A confined regular file on a channel, refused past `limit`. The opening reply includes the
     /// [`FileVersion`] computed from exactly the bytes sent.
     ScopedRead {
@@ -735,7 +805,10 @@ pub enum Op {
     },
     /// Makes one confined directory. Existing directories are successful and distinguished from
     /// newly created ones; an existing non-directory is an error.
-    ScopedMkdir { root: String, path: String },
+    ScopedMkdir {
+        root: String,
+        path: String,
+    },
     /// Stages bytes beside a confined destination and commits them only if it is still `base`.
     ScopedWrite {
         root: String,

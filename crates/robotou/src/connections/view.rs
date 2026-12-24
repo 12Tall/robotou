@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
     Frame,
 };
 use robotou_core::{cells::cut, hitmap::contains, i18n::tr, t};
@@ -207,7 +207,7 @@ impl Center {
         let base = Style::default().bg(BASE).fg(Color::White);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Block::bordered()
+            robotou_core::theme::window_block()
                 .style(base)
                 .border_style(base.fg(ACCENT))
                 .title(format!(" {} ", tr(title))),

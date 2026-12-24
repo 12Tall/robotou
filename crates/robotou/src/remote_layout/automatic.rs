@@ -32,6 +32,12 @@ impl Auto {
             })
     }
 
+    pub(super) fn pause(&mut self) {
+        self.pending = None;
+        self.paused = true;
+        self.candidate = None;
+    }
+
     fn accept(&mut self, revision: Revision) {
         self.pending = None;
         self.candidate = None;
@@ -148,7 +154,7 @@ impl App {
         let notice = auto.poll(self);
         self.remote.workspace.as_mut().unwrap().auto_layout = Some(auto);
         if notice {
-            self.suggest_in_background(t!("Host layout available. Use remote layout-restore to resume or remote layout-save to replace it."));
+            self.suggest_in_background(t!("Host layout differs. Open File → Editor layout history to restore a version or keep this layout."));
         }
         notice
     }

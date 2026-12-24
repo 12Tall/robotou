@@ -73,7 +73,8 @@ command = "keys.prefix"
 | Refresh the current data panel or sync Calendar or Todo | F5 |
 | Sync all selected modules once | Alt+S or click **Sync now** in the status bar |
 | Retry only failed modules | Click **Retry failed** in the status bar or run `sync.retry` |
-| Complete or reopen tasks in Todo, complete linked tasks in Calendar | **Done** or **Reopen** |
+| Complete or reopen tasks in Todo, complete linked tasks in Calendar | Click the checkbox or choose **Done** or **Reopen** |
+| Open a notification source or copy its details in Alt+M | Enter / Ctrl+C |
 | Previous / next problem | Shift+F8 / F8 |
 
 When a plugin menu is open, click another visible plugin icon once to switch.
@@ -208,6 +209,11 @@ You can also run `screenshot` or rebind `screen.capture` in the keymap. Requires
 
 On the desktop, opening Markdown, HTML, PDF or a supported image previews it in the editor area.
 Choose **Edit source** in the Files menu for Markdown or HTML.
+For Markdown, choose **Edit Markdown visually** or press **v** in a Markdown preview.
+The desktop editing window uses the same toolbar as memos. **Ctrl+M** toggles source.
+**Ctrl+S** applies the draft to the original editor tab. Save there to write the local file or sync over SSH.
+Keep that tab selected and unchanged. If it changes, copy your draft and compare it with the current source.
+Visual editing accepts up to 1 MiB. Documents that cannot round-trip stay in source mode.
 
 Use **Preview in workspace** from View, a file context menu or the context menu of an open HTML message.
 Alt+A also accepts `file preview_rich [path]`. The text preview shares the editor tab strip.
@@ -228,10 +234,10 @@ Each document can render up to 12 diagrams.
 Each diagram is limited to 8 KiB, 160 lines, 160 nodes and 320 edges.
 Use `![label](<images/a b.png>)` or encode spaces as `%20` in image paths.
 
-Markdown, HTML, HTML mail and PDFs use a read-only snapshot of up to 16 MiB.
+Desktop previews read up to 16 MiB of Markdown, HTML, HTML mail or PDF data.
 Each page can contain up to 16 million pixels.
 Scroll with the wheel, arrows or PgUp/PgDn. Use the toolbar or Left and Right to switch pages.
-Long Markdown and HTML documents continue on the next page when you scroll past the bottom.
+Long Markdown and script-disabled HTML documents continue on the next page when you scroll past the bottom.
 At the bottom of a PDF page, PgDn advances to the next page. At the top, PgUp goes back.
 F5 renders the same snapshot again.
 Reopen to read source edits. A mail tab clears its contents when the vault locks.
@@ -241,7 +247,7 @@ and rich preview tabs keep the current page visible if its pixels fit within 4 M
 The final size is rendered after 150 ms without another size change.
 Returning to the original size during that interval reuses the retained page.
 When you switch tabs or workspaces, pending renders stop. Hidden pages above 4 MiB release their pixels immediately.
-Smaller pages remain cached for up to 15 seconds. A returning tab renders the same snapshot at the saved page and scroll position.
+Smaller static pages remain cached for up to 15 seconds. Static documents restore the saved page and scroll position.
 
 Desktop builds use Wry. Document previews and the memo editor no longer need Python or Qt.
 The screen capture tool has its own dependencies. SSH servers and static Linux terminal builds need no GUI libraries.
@@ -257,7 +263,10 @@ For a terminal-only build, use `cargo build --locked -p robotou --no-default-fea
 
 The renderer uses a private process for each page. Markdown, memo previews and mail keep page scripts disabled.
 HTML file previews allow scripts by default. Press **j** to toggle scripts for that document.
-The editor displays a snapshot with clickable document links. Use a browser for interactive page controls.
+Click a button or field to interact with the page inside the editor. Use Tab to move between controls.
+Press **Esc** to return to preview shortcuts such as **e** and **j**. Paste up to 4 KiB at a time.
+A scripted page keeps a private WebView while visible. Hiding the tab, resizing it, changing script mode or pressing F5
+can reload the document and discard temporary form input. Changes in the preview do not edit the file.
 
 ## Navigation
 
@@ -464,7 +473,11 @@ Notifications appear above workspace content at the top right. Ordinary notices 
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
 on a card to dismiss it or use Alt+Shift+M to dismiss the first notice.
 Click a card to see pending messages. Choose **Clear all notifications and history** to clear both lists.
-Dismissing a notice does not retry the operation.
+Unread notices put a red badge on the source panel, tab or plugin when visible.
+Choose a pending entry or press **Alt+M** and click a message to open its source.
+You can also select a message with ↑/↓ and press **Enter**. If the source is unavailable, the details remain visible.
+Use **Copy** or **Ctrl+C** to copy the selected message with its source and time.
+Review paths, addresses and other private content before sharing. Opening a notification never retries an operation.
 The count opens pending items with a reference number and source. Identical notices from different panes stay separate. Match that number in Alt+M to see the
 full text, source, age and whether the notice was closed. Repeated notices from the same source
 share one card. Pending important alerts stay available even when the recent history fills up.
@@ -1025,11 +1038,15 @@ separate from the `--session` workspace and its lock.
 The host daemon shares unsaved text, not the cursor, selection, terminal or keyboard. **Ctrl+S**
 saves the displayed text on the host, from any device. If another edit wins the race, review the
 combined text before pressing Ctrl+S again. **Alt+Q** leaves just this view. A draft marked
-**Not saved** can survive client exits and daemon restarts. Starting with host v0.10.2,
-each changed draft is checkpointed as plaintext in the user's private Robotou server directory
-before acknowledgement. The record includes the draft version, base file identity, edit position
-and recent write receipts. Recovery requires that directory to persist. Save before upgrading
-older hosts or restarting a machine with a temporary server directory.
+**Not saved** can survive client exits and daemon restarts. Before acknowledgement the host
+writes the current draft, version, base file identity, edit position and recent receipts together.
+The v0.10.2 host stores this record in plaintext. Newer hosts encrypt it and migrate valid
+v0.10.2 records at startup. Only the latest unsaved draft is retained. Save before downgrading.
+
+The host generates `collab-recovery-v2.key` inside its private server directory. On Unix the key
+is restricted to the owning user. Anyone who can read both the key and the recovery file can
+recover the text. Protect backups accordingly. A missing key or damaged record prevents that
+draft from being overwritten. Save before restarting a host with a temporary server directory.
 On recovery, conflicting disk changes block saving. Saving removes the recovery file.
 Ordinary `server stop` refuses unsaved or busy drafts. The explicit
 `server stop --discard-drafts` ends terminal sessions and deletes **all** draft recovery files.
@@ -1407,8 +1424,9 @@ Desktop WebViews run scripts by default when previewing local and SSH HTML files
 Press **j** or click **Disable scripts** or **Run scripts** to change this for the current tab.
 Robotou supplies explicitly linked assets, including local `.js` and `.mjs` files.
 Page scripts cannot fetch network resources or read files directly.
-Each render uses a temporary context and captures the [result](architecture/desktop-workspace-ux-preview.png).
-Open the original in a browser to interact with page controls.
+The [preview](architecture/desktop-workspace-ux-preview.png) supports buttons, form input, pointer drags and scrolling.
+Press **Esc** after typing to restore the preview shortcuts. Embedded scripts receive synthetic events.
+Native browser dialogs, downloads and actions that require trusted browser input remain unavailable.
 Markdown, memos and mail keep page scripts disabled.
 
 Press **i** in desktop HTML preview to request public HTTPS images in `img src` tags.
@@ -2133,7 +2151,7 @@ An active transfer or workspace operation may need to finish first.
 2. On the second device, open the same project with the same SSH account.
    Choose **File → Restore editor layout from host**. Both actions are also in the actions palette.
 
-The host stores one layout per canonical project directory in its private Robotou server directory.
+The host stores layouts per canonical project directory in its private Robotou server directory.
 It includes remote text tabs, their order, cursor and scroll positions,
 the active editor and split directions and proportions. A layout is limited to 32 files, eight split levels and 64 KiB.
 It survives a server restart. The host must support `workspace-layout-v1`. Update it with `remote server install` if needed.
@@ -2146,6 +2164,17 @@ a changed nonempty layout after two matching samples. Another device's different
 Use the File menu to restore the saved layout or explicitly replace it. Set `ROBOTOU_NO_AUTO_LAYOUT=1`
 before launching to disable automatic reads and writes. Manual commands remain available.
 
+**File → Editor layout history** (`remote layout-history`) lists the latest eight distinct layouts,
+including the current one. Each row shows local time, file count and the first file with its line.
+Use ↑/↓ and Enter or click a row. Esc leaves the current view untouched. On a conflict, choose
+**Keep current layout** to pause sharing, or pick a version to restore locally.
+Use **Save editor layout on host** to confirm publication and resume automatic sharing.
+
+Restoring history reuses clean tabs when the file set matches, preserving their undo history.
+With a different set of files, it keeps existing panes and adds the missing files alongside them.
+Dirty buffers and active selections keep their positions. Historical layouts contain no file contents.
+Hosts without `workspace-layout-history-v1` still support their existing save and restore actions.
+
 ### Remote workspace commands
 
 | Action | Command |
@@ -2156,6 +2185,7 @@ before launching to disable automatic reads and writes. Manual commands remain a
 | Back to the local project (the connection stays) | `remote close` |
 | A terminal on the host, in the workspace's root | `remote terminal` |
 | Run a build or test on the host | `term run <command>` (in a remote workspace) |
+| Choose a recent layout or keep the current one | `remote layout-history` |
 | Save editor tabs and splits on the host | `remote layout-save` |
 | Restore editor tabs and splits from the host | `remote layout-restore` |
 | Send files whose save did not reach the host | `remote push` |
@@ -2279,7 +2309,7 @@ While a remote workspace is open:
   `robotou server interrupt <name>` types Ctrl+C into it);
 - `remote server install` puts robotou's server on a host that has none, or upgrades one too old
   for this robotou (robotou suggests it once when you connect to such a host; a remote workspace
-  needs the server): the confirm box says what it will upload and where (`~/.robotou/bin/robotou`,
+  needs the server): the confirm box shows the source and install path (`~/.robotou/bin/robotou`,
   no root). Once you agree it appears as a cancellable job.
   Upgrades replace the executable without stopping the server or reconnecting a working SSH link.
   Compatible connections keep using the daemon that owns their terminals and drafts. It exits
@@ -2287,12 +2317,14 @@ While a remote workspace is open:
   The next daemon starts from the new file. An incompatible protocol uses a separate daemon
   and leaves the old sessions with their original server. For a platform without a published
   build, build robotou on the host and put it on the `PATH` or in `~/.robotou/bin`. It takes the latest stable release for the host (a static build for Linux x86_64 or arm64,
-  or Windows x86_64, see below), checks its
-  SHA-256 here and on the host and checks that it runs there. First installs and incompatible
-  connections are probed again automatically.
+  or Windows x86_64, see below). The client looks up the archive URL and SHA-256 on GitHub.
+  The host tries to download it directly with curl or wget on Linux, or curl.exe on Windows.
+  It verifies the archive before extracting the executable with tar and checks that the program runs before replacing the old file.
+  First installs and incompatible connections are probed again automatically.
+  If the host cannot fetch, verify or run that package, the client downloads and verifies the same release.
   When the installed executable supports incremental transfer, robotou compares block hashes
   and uploads changed data over SFTP. The host reconstructs a new file alongside the original.
-  The client still fetches the complete release archive. Older installations, builds over 256 MiB
+  Older installations, builds over 256 MiB
   and changes saving less than 10% use full uploads. A failed reconstruction or checksum mismatch
   falls back to a verified full upload. Cancelling leaves the running server alone.
   `remote server install --from <archive>` takes the build from a release archive copied here
@@ -3068,9 +3100,17 @@ the local calendar. If this build includes Calendar and both add-ons are
 enabled, Calendar shows open tasks with due dates. You can add, edit and
 complete them there using the same local Todo data.
 
+With both enabled, the toolbar has a single **Calendar** button. Choose **Todo** on the view bar
+to see all tasks, including those without dates. Choose **Calendar** to return.
+Both views are also available from **Actions**. The original commands, data and sync settings stay available.
+With Calendar disabled, Todo keeps its own button.
+
 The desktop task list puts the title beside its priority and due date.
 A red **!** indicates an overdue task. A green **✓** appears on completed tasks.
-The checkbox on the left marks a task for a batch action. Choose **Done** or **Reopen**. In narrow windows, tags and notes follow the title.
+Click **□** beside a task title in the list, month grid or calendar details to complete it.
+The marker beside a date summarizes that day. Click it to select the day.
+Click **☑** in Done to reopen it. The **Done** and **Reopen** actions work from the keyboard.
+In narrow windows, tags and notes follow the title.
 
 Choose **More** to see available actions and views in Todo or Calendar.
 Use ↑/↓, PgUp/PgDn, Home/End or the wheel to move. Enter or a click runs an action. Esc closes the menu without changing
@@ -3109,7 +3149,8 @@ open. If any row fails, nothing is added. A batch can contain up to 100 items,
   parent's list, have their own due date, note and completion status, and
   remain searchable even if the parent isn't in the view. Remove subtasks
   before deleting a parent; there is no cascading delete.
-- Space or a click on the row checkbox marks a task. Ctrl+A selects or clears all
+- Press Space or click the first column just left of a checkbox to start a batch.
+  While marks are active, checkboxes change the selection. Ctrl+A selects or clears all
   tasks in the current filtered view, including rows off screen. **Done** completes the selection. **Reopen** restores completed tasks. Esc clears marks without
   saving. If another session changed a selected task, the entire batch
   rolls back. Esc then F5 reloads the list.
@@ -3838,7 +3879,10 @@ work as in the list. Sending or discarding a reply returns to the message.
 In the desktop reader, `o` opens the HTML message in a workspace preview tab.
 The older `O` shortcut uses the same internal preview and image setting.
 In a terminal both keys leave the message open as text.
-Only account sign-in can open the system browser from Mail.
+Click a web link in the reader or the preview tab to open it in the system browser.
+In the preview tab, use Tab or Shift+Tab to select a link and Enter to open it.
+Plain text URLs stay clickable across wrapped lines. The reader accepts HTTP and HTTPS links and in-message anchors.
+Opening a message alone does not launch the browser.
 
 While writing, Tab moves between To, Cc, Bcc, Subject, Attachments and the message; addresses are
 separated with commas. In Attachments, type one local file and press Enter, or mark several files
@@ -4039,7 +4083,8 @@ Use **PgUp** and **PgDn** or scroll over the preview. **Esc** returns to the lis
 Desktop memos use the same styles and renderer as Markdown files, including tables, highlighted code,
 Mermaid diagrams and math. Scrolling past a page boundary loads the next part of the memo.
 Click a link or use **Tab** and **Enter** to follow it. Anchors jump inside the memo.
-Relative images and links use the active local workspace root. File links open in the editor.
+Relative memo links use the active workspace root. Clicking a file link opens it locally or over SSH.
+Relative memo images load automatically only in local workspaces.
 Memo previews never fetch network images or read SSH workspace files. Embedded images work offline.
 Without a desktop renderer, the full memo remains scrollable as basic Markdown with formula source.
 
@@ -4048,6 +4093,12 @@ The request contains the memo ID and leaves the title and body out. Review the e
 **Enter** to send it. The Agent needs separate approval to read the body. Press **Esc** to deny that request.
 
 The [Linux editor](architecture/desktop-memo.png) opens on demand in a separate local window.
+Use **Image** or **File** in either Markdown editor to insert a path or HTTP(S) URL and an optional label.
+Paths in files start at the document directory. Memo paths start at the workspace root.
+The editor loads existing PNG, JPEG, WebP and GIF references when opened (up to 16 references and 2 MiB).
+New image paths show a label until you reopen or preview. Use **File** for a clickable link to a remote image.
+Paste a PNG, JPEG, GIF or WebP up to 700 KiB to embed it in the Markdown, including a memo's SQLite body.
+
 Use the toolbar for headings, bold, italic, lists and code. Type `$x^2$` for inline math or
 `$$x^2$$` on a separate line for display math. Click a formula to [edit its LaTeX](architecture/desktop-memo-formula.png).
 **Ctrl+M** switches between visual editing and [Markdown source](architecture/desktop-memo-source.png).
