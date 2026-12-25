@@ -1696,7 +1696,7 @@ impl MailBackend for WorkerMailBackend {
                     };
                     Self::admit_mutation(&gate)
                         .map_err(MailMutationError::Definite)
-                        .map_err(&partial)?;
+                        .map_err(partial)?;
                     Self::request(
                         entry,
                         Request::SetFlag {
