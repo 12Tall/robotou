@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--shell <program>] | stdio | list | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--workspace <root>] [--shell <program>] | stdio | list | workspaces | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -60,9 +60,9 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
     let (_, rest) = dir_and_rest(args)?;
     let valid = match rest.first().map(String::as_str) {
         Some("stop") => rest.len() == 1 || rest == ["stop", "--discard-drafts"],
-        Some("run" | "stdio" | "list" | "labels" | "jobs" | "status" | "uninstall") => {
-            rest.len() == 1
-        }
+        Some(
+            "run" | "stdio" | "list" | "workspaces" | "labels" | "jobs" | "status" | "uninstall",
+        ) => rest.len() == 1,
         Some("kill" | "interrupt" | "keep" | "label" | "watch-label") => {
             rest.len() == 2 && !rest[1].starts_with("--")
         }
@@ -92,8 +92,10 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
                         index += 1;
                     } else if rest.get(index + 1).is_some()
                         && (flag == "--robotou-history-exclude"
-                            || (matches!(flag, "--cwd" | "--shell" | "--robotou-attachment")
-                                && seen.insert(flag)))
+                            || (matches!(
+                                flag,
+                                "--cwd" | "--workspace" | "--shell" | "--robotou-attachment"
+                            ) && seen.insert(flag)))
                     {
                         index += 2;
                     } else {
@@ -143,7 +145,16 @@ fn run(args: &[String]) -> Result<i32, String> {
     // Explicit lifecycle operations below still cover all running siblings.
     let place = if matches!(
         rest.first().map(String::as_str),
-        Some("attach" | "list" | "labels" | "label" | "watch-label" | "kill" | "interrupt")
+        Some(
+            "attach"
+                | "list"
+                | "workspaces"
+                | "labels"
+                | "label"
+                | "watch-label"
+                | "kill"
+                | "interrupt"
+        )
     ) {
         crate::stdio::workspace_place(&place).map_err(|e| e.to_string())?
     } else {
@@ -176,16 +187,20 @@ fn run(args: &[String]) -> Result<i32, String> {
                 .collect();
             let attachment =
                 option(&rest, "--robotou-attachment").and_then(|value| value.parse::<u64>().ok());
-            match crate::attach::attach_with_options(
+            match crate::attach::relay(
                 &place,
                 &exe,
                 name,
                 &cwd,
                 &shell,
-                integration,
-                history_exclude,
-                attachment,
-                rest.iter().any(|arg| arg == "--robotou-pane"),
+                crate::client::AttachOptions {
+                    workspace_root: option(&rest, "--workspace"),
+                    agent_checkpoint: rest.iter().any(|arg| arg == "--robotou-pane"),
+                    integration,
+                    history_exclude,
+                    attachment,
+                    ..Default::default()
+                },
             ) {
                 Ok(crate::attach::Ending::Exited(code)) => Ok(i32::try_from(code).unwrap_or(1)),
                 Ok(crate::attach::Ending::Detached) => Ok(0),
@@ -197,6 +212,14 @@ fn run(args: &[String]) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
             // The input copy may still be waiting when the server ended first.
             std::process::exit(0)
+        }
+        Some("workspaces") => {
+            let inventory = connect(&place)?.workspaces().map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string(&inventory).map_err(|e| e.to_string())?
+            );
+            Ok(0)
         }
         Some("labels") => {
             let client = connect(&place)?;
@@ -496,6 +519,18 @@ mod tests {
         };
         assert!(valid(&[
             "attach", "term", "--cwd", "/tmp", "--shell", "/bin/sh"
+        ]));
+        assert!(valid(&["workspaces"]));
+        assert!(!valid(&["workspaces", "extra"]));
+        assert!(valid(&["attach", "t", "--workspace", "/project"]));
+        assert!(!valid(&["attach", "t", "--workspace"]));
+        assert!(!valid(&[
+            "attach",
+            "t",
+            "--workspace",
+            "/a",
+            "--workspace",
+            "/b"
         ]));
         assert!(valid(&["logs", "job-1", "--follow"]));
         assert!(!valid(&["attach", "--cwd", "/tmp", "term"]));

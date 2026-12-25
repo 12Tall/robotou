@@ -479,7 +479,7 @@ impl TerminalPane {
         };
         #[cfg(windows)]
         let attachment = None;
-        let (program, args) = kept::attach_command_with_probe(
+        let (program, mut args) = kept::attach_command_with_probe(
             &kept_name,
             cwd,
             &default_shell(),
@@ -487,6 +487,9 @@ impl TerminalPane {
             attachment,
         )
         .ok_or_else(|| t!("no robotou server here to show it in"))?;
+        if let Some(root) = self.root.to_str().filter(|_| self.root.is_absolute()) {
+            args.extend(["--workspace".into(), root.into()]);
+        }
         let mut session = TermSession::spawn_kept_argv(
             name,
             cwd,

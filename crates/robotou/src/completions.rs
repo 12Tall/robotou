@@ -781,10 +781,14 @@ impl CompletionContext {
             }
             let command = self.subcommand.as_deref();
             match word.as_str() {
-                "--cwd" | "--shell" if command == Some("attach") => {
+                "--cwd" | "--workspace" | "--shell" if command == Some("attach") => {
                     self.roles[index] = Role::Flag;
                     self.add_flag(word);
-                    pending = Some(if word == "--cwd" { "--cwd" } else { "--shell" });
+                    pending = Some(match word.as_str() {
+                        "--cwd" => "--cwd",
+                        "--workspace" => "--workspace",
+                        _ => "--shell",
+                    });
                 }
                 "--follow" if command == Some("logs") => {
                     self.roles[index] = Role::Flag;
@@ -868,7 +872,7 @@ impl CompletionContext {
             (Family::Root, Role::Positional(0)) => Some(PathRequest::Folders),
             (Family::Update, Role::FlagValue("--from")) => Some(PathRequest::Files),
             (Family::Server, Role::FlagValue("--dir")) => Some(PathRequest::Folders),
-            (Family::Server, Role::FlagValue("--cwd")) if self.positionals >= 1 => {
+            (Family::Server, Role::FlagValue("--cwd" | "--workspace")) if self.positionals >= 1 => {
                 Some(PathRequest::Folders)
             }
             (Family::Server, Role::FlagValue("--shell")) if self.positionals >= 1 => {
@@ -894,11 +898,12 @@ impl CompletionContext {
     }
 }
 
-const SERVER_COMMANDS: [(&str, &str); 14] = [
+const SERVER_COMMANDS: [(&str, &str); 15] = [
     ("run", "run the server"),
     ("attach", "attach to a terminal"),
     ("stdio", "relay standard input and output"),
     ("list", "list terminals"),
+    ("workspaces", "list live workspaces and terminals as JSON"),
     ("labels", "list terminal display names"),
     ("label", "set a terminal display name from stdin"),
     ("watch-label", "follow a terminal display name"),
@@ -1183,7 +1188,7 @@ fn server_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<
             .cloned()
             .map(|value| Candidate::new(value, t!("folder")).in_group(Group::Folders))
             .collect(),
-        Role::FlagValue("--cwd") if context.positionals >= 1 => data
+        Role::FlagValue("--cwd" | "--workspace") if context.positionals >= 1 => data
             .folders
             .iter()
             .cloned()
@@ -1229,6 +1234,7 @@ fn server_candidates(context: &CompletionContext, data: &CompletionData) -> Vec<
             match context.subcommand.as_deref() {
                 Some("attach") => {
                     out.push(Candidate::new("--cwd", t!("starting folder")));
+                    out.push(Candidate::new("--workspace", t!("workspace root")));
                     out.push(Candidate::new("--shell", t!("shell program")));
                 }
                 Some("logs") => {
@@ -2045,6 +2051,12 @@ mod tests {
         assert!(values(&["session", "list", "-"], 2).contains(&"--json".into()));
         assert!(!values(&["update", "--check", "-"], 2).contains(&"--check".into()));
         assert!(values(&["server", ""], 1).contains(&"attach".into()));
+        assert!(values(&["server", ""], 1).contains(&"workspaces".into()));
+        assert!(values(&["server", "attach", "term one", "-"], 3).contains(&"--workspace".into()));
+        assert_eq!(
+            values(&["server", "attach", "term one", "--workspace", ""], 4),
+            ["alpha/", "a space/"]
+        );
         assert!(values(&["server", ""], 1).contains(&"stdio".into()));
         assert_eq!(values(&["server", "attach", ""], 2), ["term one"]);
         assert_eq!(values(&["server", "kill", ""], 2), ["term one"]);

@@ -300,7 +300,14 @@ struct Subscription {
     generation: u64,
 }
 
+#[derive(Clone, Copy)]
+enum InitialScreen {
+    Attach { agent_checkpoint: bool },
+    Resume(Option<crate::proto::HistoryLimit>),
+}
+
 struct SubscriptionOutput {
+    resume: Option<crate::proto::ResumeInfo>,
     rx: Receiver<Out>,
     pending: Arc<PendingOutput>,
     snapshot_len: usize,
@@ -601,7 +608,7 @@ fn subscribe_to_session(
     key: Subscription,
     conn: usize,
     integration: bool,
-    agent_checkpoint: bool,
+    initial: InitialScreen,
     after_registration: impl FnOnce(),
 ) -> Option<SubscriptionOutput> {
     let id = key.id;
@@ -625,6 +632,16 @@ fn subscribe_to_session(
     let metadata = integration
         .then(|| screen.integration.metadata().cloned())
         .flatten();
+    let (agent_checkpoint, resume) = match initial {
+        InitialScreen::Attach { agent_checkpoint } => (agent_checkpoint, None),
+        InitialScreen::Resume(limit) => (
+            false,
+            Some(crate::agent_screen::resume_info(
+                screen.parser.screen_mut(),
+                limit,
+            )),
+        ),
+    };
     let mut first = crate::agent_screen::snapshot(&mut screen.parser, agent_checkpoint);
     if let Some(current) = &metadata {
         first.extend(integration_snapshot(current));
@@ -641,6 +658,7 @@ fn subscribe_to_session(
         pending: Arc::clone(&pending),
     });
     Some(SubscriptionOutput {
+        resume,
         rx,
         pending,
         snapshot_len,
@@ -660,6 +678,8 @@ struct SessionLabel {
 
 struct Session {
     name: String,
+    instance: String,
+    workspace_root: Option<String>,
     label: Mutex<SessionLabel>,
     cwd: PathBuf,
     shell: String,
@@ -688,6 +708,7 @@ impl Session {
         integration: Option<ShellIntegrationRequest>,
         environment: Option<&Environment>,
     ) -> io::Result<Session> {
+        let instance = new_kept_id()?;
         let size = pty_size(rows, cols);
         let pair = native_pty_system()
             .openpty(size)
@@ -744,6 +765,8 @@ impl Session {
         }));
         spawn_session_writer(writer, writes, Arc::downgrade(&input), Arc::clone(&screen));
         Ok(Session {
+            instance,
+            workspace_root: None,
             name: name.to_string(),
             label: Mutex::default(),
             cwd: cwd.to_path_buf(),
@@ -814,6 +837,13 @@ impl Session {
         let _ = lock(&self.child).kill();
     }
 
+    fn label_root(&self) -> &Path {
+        self.workspace_root
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(&self.cwd)
+    }
+
     fn info(&self) -> SessionInfo {
         let pid = lock(&self.child).process_id();
         SessionInfo {
@@ -837,7 +867,7 @@ impl Session {
         key: Subscription,
         conn: usize,
         integration: bool,
-        agent_checkpoint: bool,
+        initial: InitialScreen,
     ) -> Option<SubscriptionOutput> {
         subscribe_to_session(
             &self.input,
@@ -845,7 +875,7 @@ impl Session {
             key,
             conn,
             integration,
-            agent_checkpoint,
+            initial,
             || {},
         )
     }
@@ -1340,10 +1370,41 @@ impl Server {
         }
     }
 
+    fn workspaces(&self) -> crate::proto::WorkspaceList {
+        use crate::proto::{LiveSession, LiveWorkspace, WorkspaceList};
+        let mut sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        sessions.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut groups = std::collections::BTreeMap::new();
+        let mut unassigned = Vec::new();
+        for session in sessions {
+            let entry = LiveSession {
+                session: session.info(),
+                instance: Some(session.instance.clone()),
+            };
+            if let Some(root) = &session.workspace_root {
+                groups
+                    .entry(root.clone())
+                    .or_insert_with(|| LiveWorkspace {
+                        id: crate::workspace_layout::workspace_id(root),
+                        root: root.clone(),
+                        sessions: Vec::new(),
+                    })
+                    .sessions
+                    .push(entry);
+            } else {
+                unassigned.push(entry);
+            }
+        }
+        WorkspaceList {
+            workspaces: groups.into_values().collect(),
+            unassigned,
+        }
+    }
+
     fn start_session(
         self: &Arc<Self>,
         name: &str,
-        cwd: &str,
+        directories: (&str, Option<&str>),
         shell: &str,
         size: (u16, u16),
         integration: Option<ShellIntegrationRequest>,
@@ -1353,7 +1414,11 @@ impl Server {
         if let Some(session) = sessions.get(name) {
             return Ok((Arc::clone(session), false));
         }
-        let session = Arc::new(Session::spawn(
+        let (cwd, root) = directories;
+        let workspace_root = root
+            .map(crate::workspace_layout::canonical_root)
+            .transpose()?;
+        let mut session = Session::spawn(
             name,
             Path::new(cwd),
             shell,
@@ -1361,9 +1426,11 @@ impl Server {
             size.1,
             integration,
             environment,
-        )?);
+        )?;
+        session.workspace_root = workspace_root;
+        let session = Arc::new(session);
         // Restore before publishing the session to list/attach/watch clients.
-        if let Some(label) = crate::labels::load(&self.place, &session.cwd, name) {
+        if let Some(label) = crate::labels::load(&self.place, session.label_root(), name) {
             lock(&session.label).text = label;
         }
         let reader = lock(&session.master)
@@ -1958,7 +2025,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             let label = label.trim();
             // Serialize persistence with updates and explicit removal. A failed
             // write must never replace the last acknowledged name or notify peers.
-            if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, label) {
+            if let Err(e) = crate::labels::save(&server.place, session.label_root(), &name, label) {
                 drop(current);
                 return conn.reply(&Reply::error(rid, "io", e.to_string()));
             }
@@ -1994,6 +2061,33 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             std::thread::spawn(move || send_labels(&conn, channel, &window, session, id, rx));
             Ok(())
         }
+        Op::Workspaces => conn.reply(&Reply::ok(rid, server.workspaces())),
+        Op::Resume {
+            name,
+            instance,
+            history,
+        } => {
+            let session = lock(&server.sessions).get(&name).cloned();
+            let Some(session) = session.filter(|s| s.instance == instance) else {
+                return conn.reply(&Reply::error(
+                    rid,
+                    "missing",
+                    "terminal instance no longer exists",
+                ));
+            };
+            show_terminal(
+                server,
+                conn,
+                rid,
+                session,
+                TerminalOptions {
+                    created: false,
+                    attachment: None,
+                    subscribe_integration: false,
+                    initial: InitialScreen::Resume(history),
+                },
+            )
+        }
         Op::List => {
             let mut list: Vec<SessionInfo> =
                 lock(&server.sessions).values().map(|s| s.info()).collect();
@@ -2001,6 +2095,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             conn.reply(&Reply::ok(rid, list))
         }
         Op::Attach {
+            workspace_root,
             name,
             cwd,
             shell,
@@ -2014,7 +2109,7 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         } => {
             let (session, created) = match server.start_session(
                 &name,
-                &cwd,
+                (&cwd, workspace_root.as_deref()),
                 &shell,
                 (rows, cols),
                 integration,
@@ -2024,75 +2119,18 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                 Err(e) => return conn.reply(&Reply::error(rid, "spawn", e.to_string())),
             };
             session.resize(rows, cols);
-            let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
-            let generation = server.next_id.fetch_add(1, Ordering::Relaxed).max(1);
-            let subscriber = Subscription {
-                id: attachment.filter(|id| *id != 0).unwrap_or(generation),
-                generation,
-            };
-            let Some(SubscriptionOutput {
-                rx,
-                pending,
-                snapshot_len,
-                metadata,
-                foreign_sequence,
-                foreign_count,
-            }) = session.subscribe(
-                subscriber,
-                conn_id(conn),
-                subscribe_integration,
-                agent_checkpoint,
-            )
-            else {
-                return conn.reply(&Reply::error(
-                    rid,
-                    "exists",
-                    "attachment identity is already in use",
-                ));
-            };
-            let window = Arc::new(Window::default());
-            let credit_grants = Arc::new(AtomicU64::new(0));
-            let (credit, credits) = std::sync::mpsc::channel();
-            {
-                let conn = Arc::clone(conn);
-                std::thread::spawn(move || send_terminal_credit(&conn, channel, &credits));
-            }
-            lock(&conn.channels).insert(
-                channel,
-                Chan::Terminal(Showing {
-                    session,
-                    subscriber,
-                    window: Arc::clone(&window),
-                    credit,
-                    credit_grants: Arc::clone(&credit_grants),
-                }),
-            );
-            // The reply first: the client learns of the channel before its first data.
-            conn.reply(&Reply::ok(
+            show_terminal(
+                server,
+                conn,
                 rid,
-                Opened {
-                    channel,
-                    attachment: subscribe_integration.then_some(subscriber.id),
-                    foreign_sequence,
-                    foreign_count,
+                session,
+                TerminalOptions {
                     created,
-                    snapshot_bytes: Some(snapshot_len as u64),
-                    integration: metadata,
+                    attachment,
+                    subscribe_integration,
+                    initial: InitialScreen::Attach { agent_checkpoint },
                 },
-            ))?;
-            let conn = Arc::clone(conn);
-            std::thread::spawn(move || {
-                forward(
-                    &conn,
-                    channel,
-                    &rx,
-                    &pending,
-                    true,
-                    &window,
-                    Some(&credit_grants),
-                );
-            });
-            Ok(())
+            )
         }
         Op::ProbeWatch { name, attachment } => {
             let session = lock(&server.sessions).get(&name).cloned();
@@ -2617,7 +2655,8 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     // daemon restart preserves its workspace name.
                     let mut label = lock(&session.label);
                     if !label.closed && !label.text.is_empty() {
-                        if let Err(e) = crate::labels::save(&server.place, &session.cwd, &name, "")
+                        if let Err(e) =
+                            crate::labels::save(&server.place, session.label_root(), &name, "")
                         {
                             drop(label);
                             return conn.reply(&Reply::error(rid, "io", e.to_string()));
@@ -2670,6 +2709,108 @@ fn send_labels(
     }
     conn.drop_channel(channel);
     let _ = conn.send(&Frame::close(channel, &Closed::default()));
+}
+
+struct TerminalOptions {
+    created: bool,
+    attachment: Option<u64>,
+    subscribe_integration: bool,
+    initial: InitialScreen,
+}
+
+fn show_terminal(
+    server: &Server,
+    conn: &Arc<Conn>,
+    rid: u64,
+    session: Arc<Session>,
+    options: TerminalOptions,
+) -> io::Result<()> {
+    let TerminalOptions {
+        created,
+        attachment,
+        subscribe_integration,
+        initial,
+    } = options;
+    let channel = conn.next_channel.fetch_add(1, Ordering::Relaxed);
+    let generation = server.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+    let subscriber = Subscription {
+        id: attachment.filter(|id| *id != 0).unwrap_or(generation),
+        generation,
+    };
+    // Serialize with watch_exit: a stale Arc must never subscribe after the final drain.
+    let label = lock(&session.label);
+    if label.closed {
+        drop(label);
+        return conn.reply(&Reply::error(
+            rid,
+            "missing",
+            "terminal instance no longer exists",
+        ));
+    }
+    let Some(SubscriptionOutput {
+        rx,
+        pending,
+        resume,
+        snapshot_len,
+        metadata,
+        foreign_sequence,
+        foreign_count,
+    }) = session.subscribe(subscriber, conn_id(conn), subscribe_integration, initial)
+    else {
+        drop(label);
+        return conn.reply(&Reply::error(
+            rid,
+            "exists",
+            "attachment identity is already in use",
+        ));
+    };
+    drop(label);
+    let window = Arc::new(Window::default());
+    let credit_grants = Arc::new(AtomicU64::new(0));
+    let (credit, credits) = std::sync::mpsc::channel();
+    {
+        let conn = Arc::clone(conn);
+        std::thread::spawn(move || send_terminal_credit(&conn, channel, &credits));
+    }
+    lock(&conn.channels).insert(
+        channel,
+        Chan::Terminal(Showing {
+            session,
+            subscriber,
+            window: Arc::clone(&window),
+            credit,
+            credit_grants: Arc::clone(&credit_grants),
+        }),
+    );
+    // The reply first: the client learns of the channel before its first data.
+    conn.reply(&Reply::ok(
+        rid,
+        crate::proto::TerminalOpened {
+            resume,
+            opened: Opened {
+                channel,
+                attachment: subscribe_integration.then_some(subscriber.id),
+                foreign_sequence,
+                foreign_count,
+                created,
+                snapshot_bytes: Some(snapshot_len as u64),
+                integration: metadata,
+            },
+        },
+    ))?;
+    let conn = Arc::clone(conn);
+    std::thread::spawn(move || {
+        forward(
+            &conn,
+            channel,
+            &rx,
+            &pending,
+            true,
+            &window,
+            Some(&credit_grants),
+        );
+    });
+    Ok(())
 }
 
 fn send_terminal_credit(conn: &Conn, channel: u32, credits: &Receiver<u32>) {
@@ -3716,7 +3857,16 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let first = session.subscribe(FIRST, 1, true, false).unwrap();
+        let first = session
+            .subscribe(
+                FIRST,
+                1,
+                true,
+                InitialScreen::Attach {
+                    agent_checkpoint: false,
+                },
+            )
+            .unwrap();
         let (watch, _, _) = session.watch(7, 11).unwrap();
         enqueue_terminal_data(&lock(&session.input).queue, FIRST, b"x", &channel().0);
         assert_eq!(probe(1, first.foreign_sequence), ProbeVerdict::Written);
@@ -3732,7 +3882,14 @@ mod tests {
             generation: 1,
         };
         let seq = session
-            .subscribe(next, 2, true, false)
+            .subscribe(
+                next,
+                2,
+                true,
+                InitialScreen::Attach {
+                    agent_checkpoint: false,
+                },
+            )
             .unwrap()
             .foreign_sequence;
         assert_eq!(probe(0, seq), ProbeVerdict::Written);
@@ -4079,7 +4236,9 @@ mod tests {
                 FIRST,
                 1,
                 true,
-                false,
+                InitialScreen::Attach {
+                    agent_checkpoint: false,
+                },
                 || {
                     registered.send(()).unwrap();
                     proceed.recv().unwrap();
