@@ -33,27 +33,34 @@ pub(super) fn controls(
     target: &str,
     streaming: bool,
 ) -> Vec<(usize, String, Action)> {
-    let (send, send_action) = if streaming {
-        ("■", Action::Stop)
-    } else {
-        ("↑", Action::Submit)
+    let pill = width >= 24;
+    let (send, send_action) = match (streaming, pill) {
+        (true, true) => (" ■ ", Action::Stop),
+        (true, false) => ("■", Action::Stop),
+        (false, true) => (" ↑ ", Action::Submit),
+        (false, false) => ("↑", Action::Submit),
     };
+    let add = if pill { " + " } else { ADD };
     let Some(mut right) = width.checked_sub(cells(send)) else {
         return Vec::new();
     };
     let mut out = vec![(right, send.to_string(), send_action)];
-    if streaming && right >= 6 {
+    if streaming && pill {
+        let submit = " ↑ ";
+        right -= cells(submit) + 1;
+        out.push((right, submit.into(), Action::Submit));
+    } else if streaming && right >= 6 {
         right -= 2;
         out.push((right, "↑".into(), Action::Submit));
     }
-    if right < cells(ADD) {
+    if right < cells(add) {
         return out;
     }
-    out.push((0, ADD.to_string(), Action::Add));
+    out.push((0, add.to_string(), Action::Add));
 
     // Every control in the middle costs its size plus one gap; one more gap closes the row.
     let gap = if width < 48 { 1 } else { 2 };
-    let room = right.saturating_sub(cells(ADD) + gap);
+    let room = right.saturating_sub(cells(add) + gap);
 
     // Highest priority first, each starting at its smallest readable size.
     let mut items: Vec<Item> = [
@@ -101,7 +108,7 @@ pub(super) fn controls(
         right -= gap + cells(MORE);
         out.push((right, MORE.to_string(), Action::More));
     }
-    let mut left = cells(ADD) + gap;
+    let mut left = cells(add) + gap;
     for action in [
         Action::Permission,
         Action::Target,

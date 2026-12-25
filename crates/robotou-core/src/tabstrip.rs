@@ -138,12 +138,20 @@ fn display_names(items: &[(&str, Option<&Path>)]) -> Vec<String> {
 impl Strip {
     /// The strip for `items`, with the tab at `active` highlighted.
     pub fn build(items: &[TabInfo<'_>], active: usize) -> Strip {
+        Self::build_with_gap(items, active, false)
+    }
+
+    /// A one-cell gap separates rounded tabs and stays outside both click targets.
+    pub fn build_with_gap(items: &[TabInfo<'_>], active: usize, gap: bool) -> Strip {
         let pairs: Vec<(&str, Option<&Path>)> =
             items.iter().map(|t| (t.name.as_str(), t.path)).collect();
         let names = display_names(&pairs);
         let mut cells = Vec::new();
         let mut spans = Vec::new();
         for (i, (item, name)) in items.iter().zip(&names).enumerate() {
+            if gap && i > 0 {
+                push_text(&mut cells, " ", Style::default());
+            }
             let start = cells.len();
             let on = i == active;
             let name_style = if on {
@@ -201,7 +209,7 @@ impl Strip {
         let offset = offset.min(total + 1 - width);
         let left = offset > 0;
         let room = width - usize::from(left);
-        let right = offset + room < total;
+        let right = room > 0 && offset + room < total;
         View {
             offset,
             left,
@@ -241,6 +249,18 @@ impl Strip {
                 .max()
                 .unwrap_or(0)
         }
+    }
+
+    /// Visible tab indices and columns, excluding scroll indicators and gaps.
+    pub fn visible_tabs(&self, view: View) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        self.spans.iter().enumerate().filter_map(move |(i, span)| {
+            let start = span.start.max(view.offset);
+            let end = span.end.min(view.offset + view.room);
+            (start < end).then(|| {
+                let x = start - view.offset + usize::from(view.left);
+                (i, x..x + (end - start))
+            })
+        })
     }
 
     /// What a press at `column` of a strip `width` cells wide, scrolled to `offset`, means.
@@ -393,6 +413,30 @@ mod tests {
         );
         let first = strip.view(20, 0);
         assert!(first.right && !first.left);
+    }
+
+    #[test]
+    fn painted_tabs_exclude_gaps_and_indicators_at_every_offset() {
+        let strip =
+            Strip::build_with_gap(&[tab("a", false, false), tab("中文", true, false)], 1, true);
+        assert_eq!(strip.click(40, 0, 5), None);
+        for width in 1..=22 {
+            for offset in 0..=strip.total() {
+                let view = strip.view(width, offset);
+                let tabs = strip.visible_tabs(view).collect::<Vec<_>>();
+                for x in 0..width {
+                    let drawn = tabs
+                        .iter()
+                        .find(|(_, cols)| cols.contains(&x))
+                        .map(|(i, _)| *i);
+                    let clicked = match strip.click(width, offset, x) {
+                        Some(Click::Tab(i) | Click::Close(i)) => Some(i),
+                        _ => None,
+                    };
+                    assert_eq!(drawn, clicked);
+                }
+            }
+        }
     }
 
     #[test]

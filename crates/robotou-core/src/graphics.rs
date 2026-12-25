@@ -97,6 +97,8 @@ pub struct CommitNode {
 
 #[derive(Clone, Debug)]
 pub enum Graphic {
+    /// Desktop treatment of a cell surface. Text terminals keep their original cells.
+    Rounded { area: Rect, outline: bool },
     Icon {
         x: u16,
         y: u16,
@@ -143,6 +145,11 @@ fn record(g: Graphic) {
             v.push(g)
         }
     });
+}
+pub fn rounded(area: Rect, outline: bool) {
+    if !area.is_empty() {
+        record(Graphic::Rounded { area, outline });
+    }
 }
 pub fn icon(x: u16, y: u16, symbol: &'static str, color: Color) {
     record(Graphic::Icon {

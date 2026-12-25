@@ -2840,6 +2840,11 @@ Both files can contain sensitive messages and attachments. Restarting clears wor
 
 ### Agent input
 
+The highlighted tab shows the active chat. Check the target and model just below the tabs.
+Your messages have green headers and replies have blue headers. **Copy** in a header copies
+the original message, including Markdown. Click a tool row to inspect its arguments and result.
+Draft attachments sit above the text. Click a file name to preview it or **×** to remove it.
+
 Use the controls below your message or open **Agent actions** with **Ctrl+Space**.
 Narrow layouts move extra controls to **⋯**. Enter a shortcut on its own line and press **Enter**.
 

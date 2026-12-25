@@ -100,6 +100,70 @@ impl<'a> Canvas<'a> {
             *p = blend(*p, c, a);
         }
     }
+    // Only replace the border cells and corner pixels. Glyphs, selections and mouse
+    // coordinates inside the surface still belong to the terminal grid.
+    fn round_surface(&mut self, grid: &Buffer, area: Rect, outline: bool) {
+        let x = area.x as usize * self.cw;
+        let y = area.y as usize * self.ch;
+        let w = area.width as usize * self.cw;
+        let h = area.height as usize * self.ch;
+        let radius = if outline {
+            self.cw
+        } else {
+            self.cw.div_ceil(2)
+        }
+        .min(self.ch / 2)
+        .min(w / 2)
+        .min(h / 2);
+        if radius < 2 {
+            return;
+        }
+        let cell = &grid[(area.x, area.y)];
+        let outside = if area.height == 1 && area.x > grid.area.x {
+            rgb(grid[(area.x - 1, area.y)].bg, BG)
+        } else {
+            BG
+        };
+        let fill = rgb(cell.bg, BG);
+        let edge = if cell.modifier.contains(Modifier::DIM) {
+            blend(fill, rgb(cell.fg, FG), 96)
+        } else {
+            rgb(cell.fg, FG)
+        };
+        let stroke = if outline { (radius / 6).max(1) } else { 0 };
+        if outline {
+            for top in [y, y + h - self.ch] {
+                self.rect(x, top, w, self.ch, fill);
+            }
+            for left in [x, x + w - self.cw] {
+                self.rect(left, y, self.cw, h, fill);
+            }
+            for top in [y, y + h - stroke] {
+                self.rect(x, top, w, stroke, edge);
+            }
+            for left in [x, x + w - stroke] {
+                self.rect(left, y, stroke, h, edge);
+            }
+        }
+        for i in 0..radius {
+            for j in 0..radius {
+                let dx = (radius - i) as f32 - 0.5;
+                let dy = (radius - j) as f32 - 0.5;
+                let d = radius as f32 - dx.hypot(dy);
+                let coverage = |v: f32| ((v + 0.5) * 255.0) as u8;
+                for col in [x + i, x + w - 1 - i] {
+                    for row in [y + j, y + h - 1 - j] {
+                        if outline {
+                            let ink = blend(edge, fill, coverage(d - stroke as f32));
+                            self.pixel(col, row, blend(outside, ink, coverage(d)), 255);
+                        } else {
+                            self.pixel(col, row, outside, 255 - coverage(d));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Keep the circle round even when grid cells are twice as tall as wide.
     fn commit(&mut self, x: usize, y: usize, tint: u32, node: robotou_core::graphics::CommitNode) {
         let unit = self.cw as f32;
@@ -406,6 +470,7 @@ impl Painter {
         let mut decor = HashMap::new();
         let mut nodes = HashMap::new();
         let mut images = vec![];
+        let mut surfaces = Vec::new();
         let menu = if let Mode::Context(ctx) = &app.mode {
             Some(ctx.area(area))
         } else {
@@ -416,6 +481,15 @@ impl Painter {
         if (plain || menu.is_some()) && workspace {
             for g in scene {
                 match g {
+                    Graphic::Rounded { area, outline }
+                        if plain
+                            && modal.is_none()
+                            && !area.is_empty()
+                            && grid.area.intersection(area) == area
+                            && !menu.is_some_and(|r| r.intersects(area)) =>
+                    {
+                        surfaces.push((area, outline));
+                    }
                     Graphic::Icon {
                         x,
                         y,
@@ -535,6 +609,9 @@ impl Painter {
         self.draw_cells(&mut buf, grid, |x, y| {
             decor.contains_key(&(x, y)) || nodes.contains_key(&(x, y))
         });
+        for (area, outline) in surfaces {
+            buf.round_surface(grid, area, outline);
+        }
         if plain && workspace && modal.is_none() {
             // The Git dock can show hundreds of rows on a track just a few cells tall.
             // Draw the thumb at the exact position used for its pixel hit test.
@@ -773,6 +850,29 @@ fn accent(id: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn agent_frame_rounds_the_border_without_overwriting_the_draft() {
+        let area = Rect::new(1, 1, 6, 4);
+        let mut grid = Buffer::empty(Rect::new(0, 0, 8, 6));
+        grid.set_style(
+            area,
+            ratatui::style::Style::default()
+                .fg(Color::Cyan)
+                .bg(Color::Black),
+        );
+        let mut pixels = vec![FG; 64 * 96];
+        Canvas::new(&mut pixels, 64, (8, 16)).round_surface(&grid, area, true);
+        let at = |x: usize, y: usize| pixels[y * 64 + x];
+        assert_eq!(at(7, 16), FG);
+        assert_eq!(at(8, 16), BG);
+        assert_eq!(at(30, 16), rgb(Color::Cyan, FG));
+        assert_eq!(at(30, 17), rgb(Color::Black, BG));
+        assert_eq!(at(16, 32), FG);
+        assert_eq!(at(55, 79), BG);
+        Canvas::new(&mut pixels, 64, (8, 16)).round_surface(&grid, area, false);
+        assert_eq!(pixels[32 * 64 + 16], FG);
+    }
 
     #[test]
     fn head_marker_is_round_and_stops_at_its_tip() {

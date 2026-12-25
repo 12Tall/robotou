@@ -2380,3 +2380,99 @@ fn composer_suggestions_only_edit_unicode_drafts_on_tab() {
     assert_eq!(pane.chats()[0].input, "解释 ");
     assert!(fake.requests().is_empty());
 }
+
+#[test]
+fn global_panel_keeps_copy_selection_and_draft_targets_aligned_on_resize() {
+    use robotou_core::i18n::{with_lang, Lang};
+    with_lang(Lang::ZhCn, || {
+        let fake = Fake::new();
+        let mut pane = fake_pane(&fake);
+        pane.enter_global("dev".into(), &[]).unwrap();
+        fake.push(Reply::text(&["**结果**"]));
+        send(&mut pane, "中文提问");
+        wait_idle(&mut pane);
+        pane.handle_event(
+            &PaneEvent::AgentDraftAdd(vec![robotou_core::AgentDraftReference::File {
+                path: "文档/说明.md".into(),
+                workspace_generation: 0,
+                len: 1,
+                modified: None,
+                image: false,
+            }]),
+            &mut Ctx::new(),
+        );
+        let left = MouseEventKind::Down(MouseButton::Left);
+        for width in [84, 30, 42, 41, 72] {
+            let area = Rect::new(3, 4, width, 19);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf, true, &mut Vec::new());
+            let locate = |symbol: &str| {
+                (0..area.height)
+                    .rev()
+                    .find_map(|y| {
+                        (0..width)
+                            .find(|x| buf[(x + area.x, y + area.y)].symbol() == symbol)
+                            .map(|x| (x, y))
+                    })
+                    .unwrap_or_else(|| panic!("missing {symbol} at {width}"))
+            };
+            let (x, y) = locate("[");
+            mouse(&mut pane, left, x + 1, y, false);
+            assert_eq!(pane.copied_text().as_deref(), Some("**结果**"));
+            let (x, y) = locate("中");
+            mouse(&mut pane, left, x, y, false);
+            mouse(
+                &mut pane,
+                MouseEventKind::Drag(MouseButton::Left),
+                x + 4,
+                y,
+                false,
+            );
+            assert_eq!(pane.selection_text().as_deref(), Some("中文"));
+            if width == 72 {
+                let (x, y) = locate("×");
+                mouse(&mut pane, left, x, y, false);
+                assert!(pane.chats()[0].draft_references.is_empty());
+            }
+        }
+        assert_eq!(fake.requests().len(), 1);
+    });
+}
+
+#[test]
+fn streaming_panel_keeps_queue_and_stop_separate() {
+    let fake = Fake::new();
+    let (_tx, rx) = channel();
+    let mut reply = Reply::text(&["working"]);
+    reply.steps.push(Step::Wait(rx));
+    fake.push(reply);
+    let mut pane = fake_pane(&fake);
+    pane.enter_global("dev".into(), &[]).unwrap();
+    send(&mut pane, "first");
+    type_text(&mut pane, "follow up");
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let footer = screen(&mut pane, 80, 20);
+    let row = row_of(&footer, "■");
+    let x = |symbol| {
+        footer
+            .lines()
+            .nth(row as usize)
+            .unwrap()
+            .chars()
+            .position(|c| c == symbol)
+            .unwrap() as u16
+    };
+    let mut ctx = mouse(&mut pane, left, x('↑'), row, false);
+    assert!(
+        matches!(ctx.take_requests().as_slice(), [Request::Run{command,..}] if command.as_str()=="agent.enqueue")
+    );
+    pane.enqueue(Some([1; 32])).unwrap();
+    let queued = screen(&mut pane, 80, 20);
+    mouse(&mut pane, left, 2, row_of(&queued, "follow up"), false);
+    assert_eq!(pane.chats()[0].input, "follow up");
+    assert!(pane.chats()[0].queue.is_empty());
+    assert!(pane.chats()[0].is_streaming());
+    mouse(&mut pane, left, x('■'), row, false);
+    wait_idle(&mut pane);
+    assert_eq!(fake.requests().len(), 1);
+}

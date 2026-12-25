@@ -131,6 +131,7 @@ impl Selection {
 /// line shown at the top, and the text of every line.
 #[derive(Debug, Default)]
 struct Shown {
+    left: u16,
     top: u16,
     rows: u16,
     start: usize,
@@ -1550,7 +1551,7 @@ impl AgentPane {
                 dirty: c.is_streaming(),
             })
             .collect();
-        Strip::build(&items, self.active)
+        Strip::build_with_gap(&items, self.active, true)
     }
 
     /// Mouse on the strip row: click switches or closes a chat, the wheel steps through them.
@@ -1949,7 +1950,7 @@ impl Pane for AgentPane {
                     return Handled::No;
                 };
                 let chat_id = self.active_chat().id;
-                let at = (line, usize::from(ev.column));
+                let at = (line, usize::from(ev.column.saturating_sub(self.shown.left)));
                 self.selection = Some(if ctx.triple_click() {
                     Selection {
                         chat_id,
@@ -1973,7 +1974,7 @@ impl Pane for AgentPane {
                 let last = self.shown.top + self.shown.rows.max(1) - 1;
                 let row = ev.row.clamp(self.shown.top, last);
                 if let Some(line) = self.shown.line_at(row) {
-                    selection.head = (line, usize::from(ev.column));
+                    selection.head = (line, usize::from(ev.column.saturating_sub(self.shown.left)));
                 }
                 return Handled::Yes;
             }

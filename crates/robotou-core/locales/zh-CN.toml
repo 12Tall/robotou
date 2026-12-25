@@ -493,7 +493,7 @@
 "Editor: next tab" = "编辑器：下一个标签"
 "Editor: previous tab" = "编辑器：上一个标签"
 "effort must be one of {efforts}" = "effort 必须是 {efforts} 之一"
-"effort {effort}" = "effort {effort}"
+"effort {effort}" = "推理强度 {effort}"
 "elsewhere" = "在别处"
 "empty: Thunderbird's public ID; or your own app's (see docs/usage.md)" = "留空则用 Thunderbird 的公开 ID；也可填你自己的应用的 ID（见 docs/usage.md）"
 "Enable writable mode?" = "启用可写模式？"

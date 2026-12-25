@@ -14,7 +14,7 @@ use robotou_core::i18n::pad;
 use robotou_core::t;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use super::{AgentPane, CardAction, Hit};
 use crate::chat::{CardState, Chat, ReviewAction, ViewItem};
@@ -45,6 +45,54 @@ fn dim() -> Style {
     Style::default().add_modifier(Modifier::DIM)
 }
 
+/// The colours of one kind of message bubble. A bubble's background is fixed, so its text takes
+/// fixed colours too: it stays readable whatever the terminal's own colours are.
+struct Tone {
+    /// The bubble's background.
+    bg: Color,
+    /// The marker, the title and the copy button.
+    ink: Color,
+    /// The rule between the title and the copy button.
+    rule: Color,
+    /// The body text where Markdown gives it no colour of its own.
+    text: Color,
+}
+
+const USER_TONE: Tone = Tone {
+    bg: Color::Rgb(22, 53, 50),
+    ink: Color::Rgb(134, 239, 172),
+    rule: Color::Rgb(43, 100, 93),
+    text: Color::Rgb(230, 244, 241),
+};
+
+const ASSISTANT_TONE: Tone = Tone {
+    bg: Color::Rgb(29, 41, 64),
+    ink: Color::Rgb(103, 232, 249),
+    rule: Color::Rgb(49, 71, 107),
+    text: Color::Rgb(226, 232, 240),
+};
+
+/// Attachment chips under a message, on the user bubble.
+const CHIP: Color = Color::Rgb(34, 211, 238);
+
+/// The active chat's tab: dark ink on light cyan.
+const TAB_BG: Color = Color::Rgb(103, 232, 249);
+const TAB_FG: Color = Color::Rgb(8, 16, 24);
+
+/// The spinner of a reply that has no text yet.
+const WORKING: Color = Color::Rgb(250, 204, 21);
+
+/// Cells kept clear at the right of a bubble, so neither the text nor the copy button touches
+/// its edge. A narrow dock keeps every cell for the text.
+fn bubble_margin(width: usize) -> usize {
+    usize::from(width >= 12)
+}
+
+/// The width the body of a bubble is wrapped to.
+fn bubble_inner(width: usize) -> usize {
+    width.saturating_sub(bubble_margin(width)).max(1)
+}
+
 /// Draws the whole pane into `area` and records the sizes that scrolling needs.
 pub(super) fn render(
     pane: &mut AgentPane,
@@ -53,6 +101,8 @@ pub(super) fn render(
     focused: bool,
     scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
 ) {
+    pane.hits.clear();
+    pane.shown = super::Shown::default();
     if area.is_empty() {
         return;
     }
@@ -82,12 +132,16 @@ pub(super) fn render(
         && rest.height >= 8
         && area.width >= 12
         && chat.run.batch.is_none();
-    let overhead = if framed { 3 } else { 0 };
+    let pad = u16::from(framed && area.width >= 42);
+    let spacer_h = usize::from(framed && rest.height >= 14);
+    let overhead = if framed { 3 + spacer_h } else { 0 };
     let available = usize::from(rest.height) - overhead;
-    let rows = input_rows(
-        &chat.input,
-        width.saturating_sub(if framed { 4 } else { 2 }).max(1),
-    );
+    let input_width = if framed {
+        usize::from(area.width - 4 - 2 * pad)
+    } else {
+        width.saturating_sub(2).max(1)
+    };
+    let rows = input_rows(&chat.input, input_width);
     let cursor_row = row_of(&rows, chat.cursor);
     let input_h = if chat.run.batch.is_some() {
         1
@@ -110,19 +164,33 @@ pub(super) fn render(
     let inner = if framed {
         let frame = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(if focused { accent() } else { dim() });
+            .style(
+                Style::default()
+                    .bg(Color::Rgb(11, 16, 25))
+                    .fg(Color::Rgb(226, 232, 240)),
+            )
+            .border_style(if focused { accent().fg(CHIP) } else { dim() });
         let inner = frame.inner(composer_area);
         frame.render(composer_area, buf);
+        robotou_core::graphics::rounded(composer_area, true);
         inner
     } else {
         composer_area
     };
-    let [references_area, input_area, footer] = Layout::vertical([
+    let [references_area, input_area, _spacer, footer] = Layout::vertical([
         Constraint::Length(reference_h as u16),
         Constraint::Length(input_h as u16),
+        Constraint::Length(spacer_h as u16),
         Constraint::Min(0),
     ])
     .areas(inner);
+    let pad_h = |r: Rect| Rect {
+        x: r.x + pad,
+        width: r.width.saturating_sub(2 * pad),
+        ..r
+    };
+    let references_area = pad_h(references_area);
+    let input_area = pad_h(input_area);
 
     let chat = &pane.chats[pane.active];
     let queued = !chat.queue.is_empty() && chat.run.batch.is_none();
@@ -131,57 +199,79 @@ pub(super) fn render(
     } else {
         0
     };
-    let [full_msg_area, queue_area, suggestions] = Layout::vertical([
+    let model_gap = u16::from(framed && full_msg_area.height >= 12);
+    let [_, full_msg_area, queue_area, suggestions] = Layout::vertical([
+        Constraint::Length(model_gap),
         Constraint::Min(0),
         Constraint::Length(u16::from(queued)),
         Constraint::Length(count as u16),
     ])
     .areas(full_msg_area);
-    let (lines, buttons) = if empty_desktop {
-        (desktop_welcome(width, note.as_deref()), Vec::new())
-    } else {
-        view_lines(
-            chat,
-            width,
-            pane.frame,
-            &pane.expanded,
-            pane.host.as_ref().map(|(host, _)| host.as_str()),
-        )
-    };
+    // Measure at the last known width. When the scrollbar appears or disappears,
+    // wrap again immediately so the copy buttons match the very first frame.
     let height = usize::from(full_msg_area.height);
-    let needed = reserved
-        || robotou_core::Scrollbar::new(
-            full_msg_area,
-            robotou_core::ScrollPosition::new(lines.len(), height, 0),
-        )
-        .is_some();
-    if pane.scrollbar_layout != Some((content_id, area.width, needed)) {
-        pane.scrollbar_layout = Some((content_id, area.width, needed));
+    let layout = |reserved| {
+        let surface = robotou_core::scrollbar::content_area(full_msg_area, reserved);
+        let msg = Rect {
+            x: surface.x + pad,
+            width: surface.width - pad,
+            ..surface
+        };
+        let width = usize::from(msg.width);
+        let (lines, buttons) = if empty_desktop {
+            (desktop_welcome(width, note.as_deref()), Vec::new())
+        } else {
+            view_lines(
+                chat,
+                width,
+                pane.frame,
+                &pane.expanded,
+                pane.host.as_ref().map(|(host, _)| host.as_str()),
+            )
+        };
+        (surface, msg, lines, buttons)
+    };
+    let (mut surface, mut msg_area, mut lines, mut buttons) = layout(reserved);
+    let needed = robotou_core::Scrollbar::new(
+        full_msg_area,
+        robotou_core::ScrollPosition::new(lines.len(), height, 0),
+    )
+    .is_some();
+    if needed != reserved {
+        (surface, msg_area, lines, buttons) = layout(needed);
     }
-    let msg_area = robotou_core::scrollbar::content_area(full_msg_area, needed);
+    pane.scrollbar_layout = Some((content_id, area.width, needed));
     pane.view_height = height.max(1);
     pane.max_scroll = lines.len().saturating_sub(height);
     let chat = &mut pane.chats[pane.active];
     chat.scroll = chat.scroll.min(pane.max_scroll);
     let end = lines.len() - chat.scroll;
     let start = end.saturating_sub(height);
-    Paragraph::new(lines[start..end].to_vec()).render(msg_area, buf);
-    if msg_area.width >= 2 {
-        for (row, line) in lines[start..end].iter().enumerate() {
-            if line
-                .spans
-                .first()
-                .is_some_and(|s| s.content == "◆ " && s.style == accent())
-            {
-                robotou_core::graphics::icon(msg_area.x, msg_area.y + row as u16, "◆", Color::Cyan);
+    // Fill only the visible portion. Horizontal padding is never part of copied text.
+    let visible = &lines[start..end];
+    let mut row = 0;
+    for group in visible.chunk_by(|a, b| a.style.bg == b.style.bg) {
+        if let Some(bg) = group[0].style.bg {
+            let block = Rect::new(
+                surface.x,
+                surface.y + row,
+                surface.width,
+                group.len() as u16,
+            );
+            buf.set_style(block, Style::default().bg(bg));
+            if block.height >= 2 && (bg == USER_TONE.bg || bg == ASSISTANT_TONE.bg) {
+                robotou_core::graphics::rounded(block, false);
             }
         }
+        row += group.len() as u16;
     }
+    Paragraph::new(visible.to_vec()).render(msg_area, buf);
     // Buttons are recorded relative to the pane, as mouse events are.
     let offset_x = msg_area.x - area.x;
     let offset_y = msg_area.y - area.y;
     // The text of the view, for selecting with the mouse and copying.
     pane.shown = super::Shown {
+        left: offset_x,
         top: offset_y,
         rows: msg_area.height,
         start,
@@ -227,6 +317,7 @@ pub(super) fn render(
                 .map(|(text, _)| text.lines().next().unwrap_or(""))
                 .unwrap_or("")
         );
+        let hint = cells::cut(&hint, usize::from(queue_area.width));
         Paragraph::new(Span::styled(hint, accent())).render(queue_area, buf);
         pane.hits.push(Hit {
             x0: queue_area.x - area.x,
@@ -253,10 +344,11 @@ pub(super) fn render(
                 accent()
             };
             let marker = if *file { "@ " } else { "  " };
+            let text = cells::cut(&format!("{marker}{value}"), usize::from(suggestions.width));
             buf.set_stringn(
                 suggestions.x,
                 y,
-                format!("{marker}{value}"),
+                text,
                 usize::from(suggestions.width),
                 style,
             );
@@ -360,21 +452,25 @@ fn draw_controls(pane: &mut AgentPane, area: Rect, parent: Rect, buf: &mut Buffe
     );
     for (start, label, action) in controls {
         let style = match action {
-            Action::Stop => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Action::Stop => Style::default()
+                .fg(Color::Red)
+                .bg(Color::Rgb(47, 20, 27))
+                .add_modifier(Modifier::BOLD),
             Action::Submit if chat.input.trim().is_empty() && chat.draft_references.is_empty() => {
                 dim()
             }
             Action::Permission if chat.auto_approval.is_some() => Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-            Action::Add | Action::Submit => {
-                accent().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            }
+            Action::Add | Action::Submit => accent().fg(TAB_FG).bg(CHIP),
             Action::Effort => dim(),
             _ => accent(),
         };
         let x = area.x + 1 + start as u16;
         let end = x + cells::width(&label) as u16;
+        if end - x >= 3 && matches!(action, Action::Add | Action::Submit | Action::Stop) {
+            robotou_core::graphics::rounded(Rect::new(x, area.y, end - x, 1), false);
+        }
         buf.set_string(x, area.y, label, style);
         pane.hits.push(Hit {
             row: area.y - parent.y,
@@ -443,14 +539,15 @@ fn draw_references(pane: &mut AgentPane, area: Rect, pane_area: Rect, buf: &mut 
         };
         let available = usize::from(area.width).saturating_sub(4);
         let shown = robotou_core::suggest::picker::abbreviate(&label, available);
+        let shown_w = cells::width(&shown);
         Paragraph::new(Line::from(vec![
             Span::styled("◆ ", accent()),
-            Span::styled(shown.clone(), Style::default().fg(Color::Cyan)),
+            Span::styled(shown, Style::default().fg(Color::Cyan)),
             Span::styled(" ×", Style::default().fg(Color::Red)),
         ]))
         .render(Rect::new(area.x, y, area.width, 1), buf);
         let x0 = area.x.saturating_sub(pane_area.x) + 2;
-        let remove_x = x0 + shown.width() as u16 + 1;
+        let remove_x = x0 + shown_w as u16 + 1;
         pane.hits.push(Hit {
             x0,
             x1: remove_x,
@@ -459,7 +556,7 @@ fn draw_references(pane: &mut AgentPane, area: Rect, pane_area: Rect, buf: &mut 
         });
         pane.hits.push(Hit {
             x0: remove_x,
-            x1: remove_x.saturating_add(1),
+            x1: remove_x.saturating_add(1).min(area.right() - pane_area.x),
             row: y - pane_area.y,
             action: CardAction::RemoveReference(index),
         });
@@ -474,21 +571,32 @@ fn draw_strip(pane: &mut AgentPane, area: Rect, buf: &mut Buffer) {
         pane.strip_offset = strip.reveal(width, pane.strip_offset, active);
         pane.strip_shown = Some(active);
     }
-    pane.strip_offset = strip.view(width, pane.strip_offset).offset;
+    let view = strip.view(width, pane.strip_offset);
+    pane.strip_offset = view.offset;
     pane.strip_width = width;
+    // The shared strip supplies both the painted spans and the click targets.
     strip.paint(area, buf, pane.strip_offset);
-    if !area.is_empty() {
-        for x in area.x..area.right() {
-            let cell = &mut buf[(x, area.y)];
-            if cell.bg == Color::Cyan {
-                cell.set_style(
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::LightCyan)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                );
-            }
-        }
+    if area.is_empty() {
+        return;
+    }
+    let active_tab = Style::default()
+        .fg(TAB_FG)
+        .bg(TAB_BG)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let inactive = Style::default()
+        .fg(Color::Rgb(148, 163, 184))
+        .bg(Color::Rgb(22, 32, 47));
+    for (index, span) in strip.visible_tabs(view) {
+        let rect = Rect::new(area.x + span.start as u16, area.y, span.len() as u16, 1);
+        buf.set_style(
+            rect,
+            if index == active {
+                active_tab
+            } else {
+                inactive
+            },
+        );
+        robotou_core::graphics::rounded(rect, false);
     }
 }
 
@@ -644,60 +752,75 @@ fn spans_width(spans: &[Span<'_>]) -> usize {
 /// Clickable card buttons: (line, first column, last column, action).
 type Buttons = Vec<(usize, usize, usize, CardAction)>;
 
-/// Separate role headers from selectable message content. Backgrounds
-/// live on the lines, so copied text never includes the painted padding.
+/// A message as a block of `width` cells on its own background: the header
+/// (`╭ you ──── [Copy]` or `◆ Assistant ──── [Copy]`), then `body`, which the caller wraps to
+/// [`bubble_inner`] cells. Text starts at the first column so that the columns the mouse selects
+/// are the columns of the text. The renderer fills the background separately.
 fn bubble(
     out: &mut Vec<Line<'static>>,
     user: bool,
     width: usize,
-    mut body: Vec<Line<'static>>,
+    body: Vec<Line<'static>>,
     copy: Option<(&mut Buttons, u64, usize)>,
 ) {
-    let (bg, ink) = if user {
-        (Color::Rgb(22, 53, 50), Color::LightGreen)
-    } else {
-        (Color::Rgb(29, 41, 64), Color::LightCyan)
-    };
-    let style = Style::default().bg(bg);
+    let tone = if user { &USER_TONE } else { &ASSISTANT_TONE };
+    let ink = Style::default().fg(tone.ink).add_modifier(Modifier::BOLD);
     let title = if user { t!("you") } else { t!("Assistant") };
-    let marker = if user {
-        Span::styled("╭ ", accent().fg(ink))
-    } else {
-        Span::styled("◆ ", accent())
-    };
-    let header = format!("{} ", cells::cut(&title, width.saturating_sub(3)));
-    let mut n = width.saturating_sub(cells::width(&header) + 2);
-    let mut action = String::new();
+    let marker = Span::styled(if user { "╭ " } else { "◆ " }, ink);
+    let margin = bubble_margin(width);
+    let header = format!("{} ", cells::cut(&title, width.saturating_sub(3 + margin)));
+    let used = 2 + cells::width(&header);
+    let mut rule = width.saturating_sub(used + margin);
+    let mut tail = String::new();
     if let Some((buttons, chat_id, index)) = copy {
         let label = format!("[{}]", t!("Copy"));
         let len = cells::width(&label);
-        if n > len {
-            n -= len;
-            action = label;
+        // A gap before the button, and at least two cells of rule to keep it apart from the title.
+        if rule >= len + 3 {
+            rule -= len + 1;
+            let x1 = width - margin;
             buttons.push((
                 out.len(),
-                width - len,
-                width,
+                x1 - len,
+                x1,
                 CardAction::CopyMessage(chat_id, index),
             ));
+            tail = format!(" {label}");
         }
     }
     out.push(
         Line::from(vec![
             marker,
-            Span::styled(header, accent().fg(ink)),
-            Span::styled(
-                "─".repeat(n),
-                Style::default().fg(ink).add_modifier(Modifier::DIM),
-            ),
-            Span::styled(action, accent().fg(ink)),
+            Span::styled(header, ink),
+            Span::styled("─".repeat(rule), Style::default().fg(tone.rule)),
+            Span::styled(tail, ink),
         ])
-        .style(style),
+        .style(Style::default().bg(tone.bg)),
     );
-    for line in &mut body {
-        line.style = line.style.patch(style);
+    // Markdown's own colours stay on its spans; plain text takes the bubble's.
+    let base = Style::default().fg(tone.text);
+    for mut line in body {
+        line.style = base.patch(line.style).bg(tone.bg);
+        out.push(line);
     }
-    out.extend(body);
+}
+
+/// The line of a tool call, indented under the messages: its mark and label in `tint`, then
+/// `rest` (how it went). Text from the model is shown with hidden characters made visible.
+fn tool_line(mark: &str, tint: Color, label: &str, rest: Span<'static>) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            mark.to_string(),
+            Style::default().fg(tint).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            safe_chars(label).collect::<String>(),
+            Style::default().fg(tint),
+        ),
+        rest,
+    ])
 }
 
 /// Every line of the message view for `width` cells, and the buttons of the approval cards as
@@ -734,25 +857,35 @@ fn view_lines(
         return (lines, buttons);
     }
     let mut out: Vec<Line<'static>> = Vec::new();
+    let inner = bubble_inner(width);
     for (i, item) in chat.view.iter().enumerate() {
+        // A tool call right after a message stands apart from its bubble.
+        let after_message = i
+            .checked_sub(1)
+            .and_then(|previous| chat.view.get(previous))
+            .is_some_and(|previous| {
+                matches!(previous, ViewItem::User { .. } | ViewItem::Assistant { .. })
+            });
         match item {
             ViewItem::User { text, chips } => {
                 if i > 0 {
                     out.push(Line::default());
                 }
+                let mut body = markdown::plain(text, inner, Span::raw(""));
+                // The attachments belong to the message, so they sit on its bubble.
+                body.extend(chips.iter().map(|chip| {
+                    Line::from(Span::styled(
+                        cells::cut(&format!("  [{chip}]"), inner),
+                        Style::default().fg(CHIP),
+                    ))
+                }));
                 bubble(
                     &mut out,
                     true,
                     width,
-                    markdown::plain(text, width, Span::raw("")),
+                    body,
                     Some((&mut buttons, chat.id, i)),
                 );
-                for chip in chips {
-                    out.push(Line::from(Span::styled(
-                        format!("  [{chip}]"),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::DIM),
-                    )));
-                }
             }
             ViewItem::Assistant { text } => {
                 if i > 0 {
@@ -764,7 +897,7 @@ fn view_lines(
                         &mut out,
                         false,
                         width,
-                        markdown::render(text, width, Span::raw("")),
+                        markdown::render(text, inner, Span::raw("")),
                         Some((&mut buttons, chat.id, i)),
                     );
                 } else if last && chat.is_streaming() {
@@ -785,39 +918,39 @@ fn view_lines(
             ViewItem::Tool {
                 call_id,
                 label,
-                done: None,
+                done,
             } => {
-                buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
-                out.push(Line::from(Span::styled(
-                    format!("  ⚙ {label} …"),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::DIM),
-                )));
-                if expanded.contains(call_id) {
-                    out.extend(call_details(chat, call_id, width));
+                if after_message {
+                    out.push(Line::default());
                 }
-            }
-            ViewItem::Tool {
-                call_id,
-                label,
-                done: Some((ok, summary)),
-            } => {
+                // The whole row shows or hides the arguments and the result.
                 buttons.push((out.len(), 0, width, CardAction::Expand(call_id.clone())));
-                let (mark, style) = if *ok {
-                    (
+                out.push(match done {
+                    None => tool_line(
+                        SPINNER[frame % SPINNER.len()],
+                        Color::Yellow,
+                        label,
+                        Span::styled(" …", dim()),
+                    ),
+                    Some((true, summary)) => tool_line(
                         "✓",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::DIM),
-                    )
-                } else {
-                    ("✗", Style::default().fg(Color::Red))
-                };
-                out.push(Line::from(Span::styled(
-                    format!("  {mark} {label} · {summary}"),
-                    style,
-                )));
+                        Color::Green,
+                        label,
+                        Span::styled(
+                            format!(" · {}", safe_chars(summary).collect::<String>()),
+                            dim(),
+                        ),
+                    ),
+                    Some((false, summary)) => tool_line(
+                        "✗",
+                        Color::Red,
+                        label,
+                        Span::styled(
+                            format!(" · {}", safe_chars(summary).collect::<String>()),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::DIM),
+                        ),
+                    ),
+                });
                 if expanded.contains(call_id) {
                     out.extend(call_details(chat, call_id, width));
                 }
@@ -1139,10 +1272,11 @@ fn batch_rows(
     }
 }
 
-/// The plain text of a line, as drawn.
+/// The plain text of a line, as drawn. A bubble's header ends at its title: the rule and the
+/// copy button after it are not text to select.
 fn line_text(line: &Line<'_>) -> String {
     let mut spans = line.spans.as_slice();
-    if let [marker, _, rule] = spans {
+    if let [marker, _, rule, ..] = spans {
         if matches!(marker.content.as_ref(), "╭ " | "◆ ") && rule.content.chars().all(|c| c == '─')
         {
             spans = &spans[..2];
@@ -1496,7 +1630,8 @@ fn fit(text: &str, width: usize) -> String {
     pad(&cells::cut(text, width), width)
 }
 
-/// The spinner line shown while a reply has no text yet.
+/// The spinner line shown in the assistant's bubble while its reply has no text yet. The
+/// bubble's header already carries the diamond.
 fn waiting_line(chat: &Chat, frame: usize) -> Line<'static> {
     let spinner = SPINNER[frame % SPINNER.len()];
     let label = match &chat.run.retry {
@@ -1505,8 +1640,11 @@ fn waiting_line(chat: &Chat, frame: usize) -> Line<'static> {
         None => t!("waiting for the first token…"),
     };
     Line::from(vec![
-        Span::styled("◆ ", accent()),
-        Span::styled(format!("{spinner} {label}"), dim()),
+        Span::styled(
+            format!("{spinner} "),
+            Style::default().fg(WORKING).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(label, dim()),
     ])
 }
 
