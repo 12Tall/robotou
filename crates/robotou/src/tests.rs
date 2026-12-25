@@ -1595,9 +1595,12 @@ fn alt_digits_are_jetbrains_tool_windows_and_ctrl_shift_f12_hides_them_all() {
     press(&mut app, KeyCode::Char('0'), KeyModifiers::ALT);
     assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
-    assert_eq!(app.focus, Focus::Center);
+    assert_eq!(app.modal, Some(Launcher::Sessions));
+    assert_eq!(app.focus, Focus::Modal);
     assert_eq!(app.focused_kind(), PaneKind::Sessions);
     press(&mut app, KeyCode::Char('2'), KeyModifiers::ALT);
+    assert_eq!(app.modal, None);
+    assert_eq!(app.focus, Focus::Dock(DockKind::Agent));
     assert!(app.find_center_pane(&PaneKind::Sessions).is_none());
     // Ctrl+Shift+F12 hides every panel, and brings back the same ones.
     let shown: Vec<DockKind> = DockKind::ALL
@@ -1698,7 +1701,9 @@ fn a_typed_name_runs_and_a_command_with_arguments_asks_for_them() {
     type_text(&mut app, "sessions");
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Normal), "typed in full: runs");
-    assert!(app.find_center_pane(&PaneKind::Sessions).is_some());
+    assert_eq!(app.modal, Some(Launcher::Sessions));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, None);
 
     // A command that needs an argument is filled in and asks for it; Enter then runs it.
     open_actions(&mut app);
@@ -5204,6 +5209,36 @@ fn menus_show_keys_dim_what_does_not_apply_and_arrows_move_between_them() {
     let run = rect_of(&app, &Hit::Menu(4));
     click(&mut app, run.x + 1, run.y);
     assert!(matches!(&app.mode, Mode::Context(m) if m.bar == Some(4)));
+}
+
+#[test]
+fn session_manager_mouse_filter_consumes_digits_and_escape_restores_editor() {
+    let mut app = App::new_default();
+    let desk = crate::desk::Desk::default();
+    desk.sync(&mut app);
+    let focus = app.focused_id();
+    let layout = app.ws.active_tab().layout.pane_ids();
+    draw_sized(&mut app, 120, 32);
+    let button = rect_of(&app, &Hit::Launcher("sessions"));
+    assert_eq!(button.y, rect_of(&app, &Hit::Launcher("db")).y);
+    click(&mut app, button.x + 1, button.y);
+    assert_eq!(app.modal, Some(Launcher::Sessions));
+    let text = screen_sized(&mut app, 120, 32);
+    let (y, row) = text
+        .lines()
+        .enumerate()
+        .find(|(_, row)| row.contains("[Ctrl+F Filter]"))
+        .unwrap();
+    let x = row.split_once("[Ctrl+F Filter]").unwrap().0.chars().count();
+    click(&mut app, x as u16 + 2, y as u16);
+    type_text(&mut app, "123");
+    assert!(screen_sized(&mut app, 120, 32).contains("/ 123"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, Some(Launcher::Sessions));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(app.modal, None);
+    assert_eq!(app.focused_id(), focus);
+    assert_eq!(app.ws.active_tab().layout.pane_ids(), layout);
 }
 
 #[test]

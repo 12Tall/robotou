@@ -223,6 +223,7 @@ pub enum Launcher {
     Settings,
     /// The git history box; opened from the git panel or `git history`, not from the top row.
     History,
+    Sessions,
     Messages,
     Support,
 }
@@ -248,6 +249,7 @@ impl Launcher {
             Launcher::Addon(alias) => alias,
             Launcher::Settings => "settings",
             Launcher::History => "history",
+            Launcher::Sessions => "sessions",
             Launcher::Messages => "messages",
             Launcher::Support => "support",
         }
@@ -262,6 +264,7 @@ impl Launcher {
             }
             Launcher::Settings => "⚙",
             Launcher::History => "⎇",
+            Launcher::Sessions => "≡",
             Launcher::Messages => "✉",
             Launcher::Support => "♥",
         }
@@ -276,6 +279,7 @@ impl Launcher {
             }
             Launcher::Settings => "Settings",
             Launcher::History => "Git history",
+            Launcher::Sessions => "Session manager",
             Launcher::Messages => "Notifications",
             Launcher::Support => "Sponsor Robotou",
         }
@@ -303,6 +307,7 @@ impl Launcher {
     pub fn from_label(label: &str) -> Option<Launcher> {
         Launcher::ALL
             .into_iter()
+            .chain([Launcher::Sessions])
             .find(|launcher| launcher.label() == label)
             .or_else(|| {
                 crate::addons::descriptors()
@@ -1031,8 +1036,12 @@ impl App {
                         });
                     BoxArea::beside(panel, &[], panel)
                 }
-                Launcher::Settings => {
-                    let kind = PaneKind::Settings;
+                Launcher::Settings | Launcher::Sessions => {
+                    let kind = if launcher == Launcher::Sessions {
+                        PaneKind::Sessions
+                    } else {
+                        PaneKind::Settings
+                    };
                     let id = self.ws.alloc_pane_id();
                     self.panes.insert(id, make_pane(&kind, &Value::Null));
                     BoxArea::leaf(id)
@@ -1069,6 +1078,9 @@ impl App {
                 return;
             }
         }
+        if self.modal == Some(Launcher::Sessions) && launcher != Launcher::Sessions {
+            self.close_modal();
+        }
         self.ensure_box(launcher);
         if self.focus != Focus::Modal {
             self.modal_return = self.focus;
@@ -1078,6 +1090,10 @@ impl App {
         }
         self.modal = Some(launcher);
         self.focus = Focus::Modal;
+        if launcher == Launcher::Sessions {
+            self.sync_session_browser();
+            self.refresh_sessions();
+        }
     }
 
     /// `git history [commit]`: the history box, read again, with `commit` chosen when given.
@@ -1120,6 +1136,12 @@ impl App {
 
     /// Closes the open box; the focus goes back where it was.
     pub fn close_modal(&mut self) {
+        if self.modal == Some(Launcher::Sessions) {
+            // Drop the transient inventory, filter, marks and pending questions.
+            if let Some(area) = self.boxes.remove(&Launcher::Sessions) {
+                self.panes.remove(&area.focus);
+            }
+        }
         if self.modal.take().is_some() && self.focus == Focus::Modal {
             self.focus = match self.modal_return {
                 Focus::Modal => Focus::Center,
@@ -1314,7 +1336,7 @@ impl App {
     /// out of it, and a focus left in a closed box goes back to the main area.
     pub fn settle_modal(&mut self) {
         match (self.modal, self.focus) {
-            (Some(_), focus) if focus != Focus::Modal => self.modal = None,
+            (Some(_), focus) if focus != Focus::Modal => self.close_modal(),
             (None, Focus::Modal) => self.focus = Focus::Center,
             _ => {}
         }
@@ -5464,11 +5486,7 @@ fn build_registry() -> CommandRegistry {
         .slash("ports"),
         CommandSpec::new("remote.usb", "USB mapping: inspect local devices").slash("usb"),
         CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
-        CommandSpec::new(
-            "sessions.open",
-            "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
-        )
-        .slash("sessions"),
+        CommandSpec::new("sessions.open", "Session manager").slash("sessions"),
         CommandSpec::new("sessions.host", "Add from host").slash("sessions host"),
         CommandSpec::new("sessions.devices", "Telnet / Serial").slash("sessions devices"),
         CommandSpec::new("sessions.telnet", "New Telnet session")

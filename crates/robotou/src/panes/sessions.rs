@@ -1,11 +1,11 @@
-//! The Sessions tab (`sessions`, ≡ → Terminal sessions): what robotou keeps for the workspace.
+//! The Session manager (`sessions`, Sessions → Session manager): what robotou keeps for the workspace.
 //! Its kept terminal sessions, here and on its host, with whether a terminal shows them,
 //! how long they have been idle, the program in front and the folder; its kept jobs on the host
 //! (M8-5c), with how they stand, how long they ran and how much they wrote; and what runs for it
 //! while connected (language servers, the debugger, port forwards). Enter shows a session in the
 //! terminal panel or a job's output in an editor tab; `x` ends one after asking; on a job `i`
 //! interrupts it, `a` runs it again, `c` copies its command, `f` forgets it (`F`: every finished
-//! one); `o` lists other workspaces' jobs too; `r` lists again. The app keeps the list up to date.
+//! one); `o` lists other workspaces' jobs too; F5 lists again. The app keeps the list up to date.
 
 use std::sync::Arc;
 
@@ -19,13 +19,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use robotou_core::cells;
 use robotou_core::clipboard::Clipboard;
-use robotou_core::i18n::{pad, tr};
+use robotou_core::i18n::tr;
 use robotou_core::marking::Marking;
 use robotou_core::sessions::{
     short_duration, short_size, AttachedRow, JobRow, SessionPlace, SessionRow, SessionsView,
 };
 use robotou_core::t;
 use robotou_core::{is_text_field_key, Ctx, Handled, Pane, PaneEvent, PaneKind};
+
+mod browser;
 
 use super::list::{
     enter, menu_item, render_tree_rows, row_tip, set_first, ListCursor, ListMouse, OPEN,
@@ -128,8 +130,9 @@ impl JobSort {
     }
 }
 
-/// The Sessions tab.
+/// The session manager and legacy saved Sessions panes.
 pub struct SessionsPane {
+    browser: browser::Browser,
     view: Arc<SessionsView>,
     cursor: ListCursor,
     confirm: Option<Confirm>,
@@ -156,6 +159,7 @@ impl SessionsPane {
 
     fn with_clipboard(clipboard: Clipboard) -> Self {
         SessionsPane {
+            browser: Default::default(),
             view: Arc::default(),
             cursor: ListCursor::default(),
             confirm: None,
@@ -302,9 +306,12 @@ impl SessionsPane {
         keys
     }
 
-    /// The lines drawn, and the line of each row (in [`SessionsPane::items`] order).
+    // Tooltips and selection use the same layout, without clipping long details.
     fn lines(&self) -> (Vec<Line<'static>>, Vec<usize>) {
-        let bold = Style::default().add_modifier(Modifier::BOLD);
+        self.tree_lines(256)
+    }
+
+    fn tree_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
         let dim = Style::default().fg(Color::DarkGray);
         let mut lines = Vec::new();
         let mut at = Vec::new();
@@ -336,32 +343,34 @@ impl SessionsPane {
                 continue;
             };
             if !lines.is_empty() {
-                lines.push(Line::raw(""));
+                lines.push(group_divider_line(width));
             }
-            lines.push(Line::styled(heading.clone(), bold));
             let rows = self.sessions_at(place);
+            lines.push(group_header_line(heading, Some(rows.len()), width));
             if let Some(note) = note {
                 lines.push(Line::styled(format!("  {note}"), dim));
             } else if rows.is_empty() {
                 lines.push(Line::styled(format!("  {}", tr("no sessions")), dim));
             }
-            let width = rows
-                .iter()
-                .map(|r| cells::width(&r.session.name))
-                .max()
-                .unwrap_or(0);
-            for row in rows {
+            let last = rows.len().saturating_sub(1);
+            for (idx, row) in rows.into_iter().enumerate() {
                 at.push(lines.len());
                 let key = Item::Session(row.clone()).key();
-                lines.push(mark_line(
-                    session_line(row, width),
+                lines.push(tree_session_line(
+                    row,
+                    idx == last,
                     self.marks.contains(&key),
+                    width,
                 ));
             }
         }
         if self.view.jobs.is_some() {
             let jobs = self.jobs();
-            lines.push(Line::raw(""));
+            lines.push(if lines.is_empty() {
+                Line::raw("")
+            } else {
+                group_divider_line(width)
+            });
             let mut heading = match (self.view.host_heading.is_some(), self.view.others) {
                 (true, true) => t!("Jobs on the host · all workspaces"),
                 (true, false) => t!("Jobs on the host"),
@@ -371,31 +380,40 @@ impl SessionsPane {
             if self.sort != JobSort::Newest {
                 heading = format!("{heading} · {}", self.sort.word());
             }
-            lines.push(Line::styled(heading, bold));
+            lines.push(group_header_line(&heading, Some(jobs.len()), width));
             if let Some(note) = &self.view.jobs_note {
                 lines.push(Line::styled(format!("  {note}"), dim));
             } else if jobs.is_empty() {
                 lines.push(Line::styled(format!("  {}", tr("no jobs")), dim));
             }
-            let width = jobs
-                .iter()
-                .map(|j| cells::width(&j.name))
-                .max()
-                .unwrap_or(0)
-                .min(32);
-            for job in jobs {
+            let last = jobs.len().saturating_sub(1);
+            for (idx, job) in jobs.into_iter().enumerate() {
                 at.push(lines.len());
                 let key = Item::Job(job.clone()).key();
-                lines.push(mark_line(job_line(job, width), self.marks.contains(&key)));
+                lines.push(tree_job_line(
+                    job,
+                    idx == last,
+                    self.marks.contains(&key),
+                    width,
+                ));
             }
         }
         let attached = self.attached();
         if !attached.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(tr("Attached while connected"), bold));
-            for row in attached {
+            lines.push(if lines.is_empty() {
+                Line::raw("")
+            } else {
+                group_divider_line(width)
+            });
+            lines.push(group_header_line(
+                tr("Attached while connected"),
+                Some(attached.len()),
+                width,
+            ));
+            let last = attached.len().saturating_sub(1);
+            for (idx, row) in attached.into_iter().enumerate() {
                 at.push(lines.len());
-                lines.push(attached_line(row));
+                lines.push(tree_attached_line(row, idx == last, width));
             }
         }
         (lines, at)
@@ -536,21 +554,121 @@ fn confirm_lines(confirm: &Confirm, lines: &mut Vec<Line<'static>>) {
     lines.push(Line::raw(""));
 }
 
-fn mark_line(mut line: Line<'static>, marked: bool) -> Line<'static> {
-    if let Some(first) = line.spans.first_mut() {
-        let rest = first.content.strip_prefix("  ").unwrap_or(&first.content);
-        first.content = format!("{}{rest}", if marked { "✓ " } else { "  " }).into();
-        if marked {
-            first.style = first.style.add_modifier(Modifier::BOLD);
-        }
+fn group_divider_line(width: usize) -> Line<'static> {
+    if width == 0 {
+        Line::raw("")
+    } else {
+        Line::styled("─".repeat(width), Style::default().fg(Color::Indexed(237)))
     }
-    line
 }
 
-/// One session, the short facts first so a narrow tab still shows them: a dot (green: shown
-/// here; yellow: only in another terminal; grey: in none), optional shared name,
-/// who shows it, idle time, foreground program, stable name and folder.
-fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
+fn group_header_line(heading: &str, count: Option<usize>, width: usize) -> Line<'static> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(Color::DarkGray);
+    let count_text = count.map(|n| n.to_string());
+    let right_w = count_text
+        .as_deref()
+        .filter(|c| width > c.len() + 6)
+        .map_or(0, |c| c.len() + 1);
+    let title_budget = width.saturating_sub(2 + right_w);
+    let title = cells::cut(heading, title_budget);
+    let title_w = cells::width(&title);
+    let mut spans = vec![
+        Span::styled("▾ ", Style::default().fg(Color::Cyan)),
+        Span::styled(title, bold),
+    ];
+    if let (Some(text), true) = (count_text, right_w > 0) {
+        let gap = width.saturating_sub(2 + title_w + text.len());
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(text, dim));
+    }
+    Line::from(spans)
+}
+
+fn tree_prefix(is_last: bool, marked: bool, icon: Span<'static>) -> Vec<Span<'static>> {
+    let branch = if is_last { "└─" } else { "├─" };
+    let mut spans = vec![Span::styled(
+        if marked {
+            branch.to_string()
+        } else {
+            format!("{branch} ")
+        },
+        Style::default().fg(Color::DarkGray),
+    )];
+    if marked {
+        spans.push(Span::styled(
+            "✓ ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(icon);
+    spans
+}
+
+/// Lays out a tree row within `width` columns, prioritizing `name` and `status` when narrow.
+fn layout_tree_row(
+    prefix: Vec<Span<'static>>,
+    name: (String, Style),
+    middle: Vec<(String, Style)>,
+    status: (String, Style),
+    time: Option<String>,
+    width: usize,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::raw("");
+    }
+    let prefix_w: usize = prefix.iter().map(|s| cells::width(&s.content)).sum();
+    let status_w = cells::width(&status.0);
+    let time_w = time.as_deref().map_or(0, |t| cells::width(t) + 2);
+    let show_time = time.is_some() && width >= prefix_w + 8 + status_w + time_w;
+    let right_w = status_w + if show_time { time_w } else { 0 };
+    let body_budget = width.saturating_sub(prefix_w + right_w + 1);
+
+    let shown_name = cells::cut(&name.0, body_budget);
+    let name_w = cells::width(&shown_name);
+    let mut rem = body_budget.saturating_sub(name_w);
+
+    let mut spans = prefix;
+    spans.push(Span::styled(shown_name, name.1));
+
+    for (seg, style) in middle {
+        if seg.is_empty() {
+            continue;
+        }
+        let seg_w = cells::width(&seg);
+        if rem >= 2 + seg_w {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(seg, style));
+            rem -= 2 + seg_w;
+        } else if rem >= 6 {
+            let cut = cells::cut(&seg, rem - 2);
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(cut, style));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let used: usize = spans.iter().map(|s| cells::width(&s.content)).sum();
+    let gap = width.saturating_sub(used + right_w);
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    let shown_status = cells::cut(&status.0, width.saturating_sub(used + gap));
+    spans.push(Span::styled(shown_status, status.1));
+    if show_time {
+        if let Some(t) = time {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(t, Style::default().fg(Color::DarkGray)));
+        }
+    }
+    Line::from(spans)
+}
+
+fn tree_session_line(row: &SessionRow, is_last: bool, marked: bool, width: usize) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     let (dot, color) = match (&row.shown_here, row.elsewhere()) {
         (Some(_), _) => ("●", Color::Green),
@@ -563,97 +681,133 @@ fn session_line(row: &SessionRow, width: usize) -> Line<'static> {
         (None, 0) => t!("detached"),
         (None, _) => t!("elsewhere"),
     };
-    let mut spans = vec![
-        Span::styled(format!("  {dot} "), Style::default().fg(color)),
-        Span::raw(format!("{} ", pad(&shown, 13))),
-        Span::styled(format!("{:>4}  ", short_duration(row.idle)), dim),
-        Span::styled(
-            format!("{:<8} ", row.session.command),
-            Style::default().fg(Color::Cyan),
-        ),
-        Span::raw(format!("{}  ", pad(&row.session.name, width))),
-        Span::styled(row.session.dir.clone(), dim),
-    ];
-    if !row.session.display_name.is_empty() {
-        spans.insert(
-            1,
-            Span::styled(
-                format!("{}  ", row.session.display_name),
-                Style::default().fg(Color::Green),
-            ),
-        );
-    }
-    if row.old {
-        spans.push(Span::styled(
-            format!("  {}", tr("old name: nothing reattaches it")),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
-    Line::from(spans)
-}
-
-/// One job: a mark (green: running; red: failed; grey: done), how it stands, how long it ran
-/// and when it started, how much it wrote, its name, command and folder.
-fn job_line(job: &JobRow, width: usize) -> Line<'static> {
-    let dim = Style::default().fg(Color::DarkGray);
-    let (mark, color) = if job.running {
-        ("●", Color::Green)
-    } else if job.failed {
-        ("✗", Color::Red)
+    let icon = Span::styled(
+        ">_ ",
+        Style::default().fg(if row.shown_here.is_some() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        }),
+    );
+    let (name, name_style) = if row.session.display_name.is_empty() {
+        (
+            row.session.name.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )
     } else {
-        ("✓", Color::DarkGray)
+        (
+            row.session.display_name.clone(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
     };
-    let mut spans = vec![
-        Span::styled(format!("  {mark} "), Style::default().fg(color)),
-        Span::styled(
-            format!("{} ", pad(&job.state, 13)),
-            Style::default().fg(color),
-        ),
-        // How long it ran, and when it started.
-        Span::styled(
-            format!(
-                "{:>4} · {} ",
-                short_duration(job.duration),
-                pad(&t!("{age} ago", age = short_duration(job.age)), 8)
-            ),
-            dim,
-        ),
-        Span::styled(format!("{:>9}  ", short_size(job.output)), dim),
-        // What it uses, while it runs.
-        Span::styled(
-            format!(
-                "{:>5} {:>9}  ",
-                job.cpu.map(|c| format!("{c}%")).unwrap_or_default(),
-                job.memory.map(short_size).unwrap_or_default()
-            ),
-            Style::default().fg(Color::Magenta),
-        ),
-        Span::raw(format!("{}  ", pad(&job.name, width))),
-    ];
-    // Before the command and folder, which can be long.
-    if job.other {
-        spans.push(Span::styled(
-            format!("{}  ", tr("another workspace")),
-            Style::default().fg(Color::Yellow),
-        ));
+    let mut middle = Vec::new();
+    if !row.session.display_name.is_empty() {
+        middle.push((row.session.name.clone(), dim));
     }
-    spans.push(Span::styled(
-        job.command.clone(),
+    middle.push((
+        row.session.command.clone(),
         Style::default().fg(Color::Cyan),
     ));
-    spans.push(Span::styled(format!("  {}", job.dir), dim));
-    Line::from(spans)
+    middle.push((row.session.dir.clone(), dim));
+    if row.old {
+        middle.push((
+            tr("old name: nothing reattaches it").to_string(),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    layout_tree_row(
+        tree_prefix(is_last, marked, icon),
+        (name, name_style),
+        middle,
+        (format!("{dot} {shown}"), Style::default().fg(color)),
+        Some(short_duration(row.idle)),
+        width,
+    )
 }
 
-/// One program kept while connected.
-fn attached_line(row: &AttachedRow) -> Line<'static> {
+fn tree_job_line(job: &JobRow, is_last: bool, marked: bool, width: usize) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
-    Line::from(vec![
-        Span::styled("  · ", dim),
-        Span::raw(format!("{} ", pad(&row.kind, 16))),
-        Span::styled(format!("{} ", pad(&row.state, 13)), dim),
-        Span::raw(row.what.clone()),
-    ])
+    let (glyph, color) = if job.running {
+        ("▶ ", Color::Green)
+    } else if job.failed {
+        ("✗ ", Color::Red)
+    } else {
+        ("✓ ", Color::DarkGray)
+    };
+    let dot = if job.running {
+        "●"
+    } else if job.failed {
+        "✗"
+    } else {
+        "✓"
+    };
+    let mut middle = vec![(job.command.clone(), Style::default().fg(Color::Cyan))];
+    if job.running {
+        let usage = match (job.cpu, job.memory) {
+            (Some(c), Some(m)) => format!("{c}% {}", short_size(m)),
+            (Some(c), None) => format!("{c}%"),
+            (None, Some(m)) => short_size(m),
+            (None, None) => String::new(),
+        };
+        if !usage.is_empty() {
+            middle.push((usage, Style::default().fg(Color::Magenta)));
+        }
+    }
+    middle.push((short_size(job.output), dim));
+    if job.other {
+        middle.push((
+            tr("another workspace").to_string(),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    middle.push((t!("{age} ago", age = short_duration(job.age)), dim));
+    middle.push((job.dir.clone(), dim));
+    layout_tree_row(
+        tree_prefix(
+            is_last,
+            marked,
+            Span::styled(glyph, Style::default().fg(color)),
+        ),
+        (
+            job.name.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        middle,
+        (format!("{dot} {}", job.state), Style::default().fg(color)),
+        Some(short_duration(job.duration)),
+        width,
+    )
+}
+
+fn tree_attached_line(row: &AttachedRow, is_last: bool, width: usize) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let active = row.state == "running" || row.state == "connected";
+    let status_color = if active {
+        Color::Green
+    } else {
+        Color::DarkGray
+    };
+    let dot = if active { "●" } else { "○" };
+    layout_tree_row(
+        tree_prefix(
+            is_last,
+            false,
+            Span::styled("◆ ", Style::default().fg(Color::Magenta)),
+        ),
+        (
+            row.kind.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        vec![(row.what.clone(), dim)],
+        (
+            format!("{dot} {}", row.state),
+            Style::default().fg(status_color),
+        ),
+        None,
+        width,
+    )
 }
 
 impl Pane for SessionsPane {
@@ -692,7 +846,11 @@ impl Pane for SessionsPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
-        let (lines, at) = self.lines();
+        let mut area = area;
+        if self.render_browser(&mut area, screen) {
+            return;
+        }
+        let (mut lines, at) = self.tree_lines(usize::from(area.width));
         if at.is_empty() {
             Paragraph::new(lines).render(area, screen);
             return;
@@ -702,6 +860,9 @@ impl Pane for SessionsPane {
         let position =
             robotou_core::ScrollPosition::new(total, area.height as usize, self.cursor.top);
         let content = robotou_core::scrollbar::content_area(area, position.total > position.shown);
+        if content.width != area.width {
+            lines = self.tree_lines(usize::from(content.width)).0;
+        }
         render_tree_rows(content, screen, lines, &at, &mut self.cursor, |i| {
             usize::from(at.binary_search(&i).is_ok())
         });
@@ -741,6 +902,12 @@ impl Pane for SessionsPane {
         if self.popup_key(key, ctx) == Handled::Yes {
             return Handled::Yes;
         }
+        if self.browse_key(&key, ctx) {
+            return Handled::Yes;
+        }
+        if self.preview_id().is_some() {
+            return Handled::No;
+        }
         let items = self.items();
         let count = items.len();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -778,7 +945,11 @@ impl Pane for SessionsPane {
         match key.code {
             KeyCode::Enter => match self.selected() {
                 Some(Item::Session(row)) => ctx.run(
-                    "sessions.show",
+                    if row.shown_here.is_none() && row.elsewhere() > 0 {
+                        "sessions.share"
+                    } else {
+                        "sessions.show"
+                    },
                     vec![row.place.word().into(), row.session.name],
                 ),
                 Some(Item::Job(job)) => ctx.run("sessions.job_show", vec![job.id]),
@@ -866,6 +1037,9 @@ impl Pane for SessionsPane {
     }
 
     fn context_menu(&self) -> Vec<robotou_core::MenuItem> {
+        if self.preview_id().is_some() {
+            return Vec::new();
+        }
         let mut menu = vec![
             menu_item("o", "show", OPEN),
             menu_item("x", "end…", "list.end"),
@@ -937,13 +1111,24 @@ impl Pane for SessionsPane {
     }
 
     fn tooltip(&self, _column: u16, row: u16) -> Option<Vec<String>> {
-        row_tip(&self.lines().0, &self.cursor, row)
+        if self.preview_id().is_some() {
+            return None;
+        }
+        row_tip(
+            &self.lines().0,
+            &self.cursor,
+            row.checked_sub(self.browser.height())?,
+        )
     }
 
     fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         // A question being asked takes keys, not clicks.
         if self.confirm.is_some() {
             return Handled::No;
+        }
+        let mut ev = ev;
+        if self.browse_mouse(&mut ev, ctx) {
+            return Handled::Yes;
         }
         let rows = self.lines().1;
         let old = self.selected().and_then(|item| item.mark_key());
@@ -1031,7 +1216,8 @@ impl Pane for SessionsPane {
     }
 
     fn wants_esc(&self) -> bool {
-        self.filtering || !self.filter.is_empty() || !self.marks.is_empty()
+        self.preview_id().is_none()
+            && (self.filtering || !self.filter.is_empty() || !self.marks.is_empty())
     }
 
     fn esc_hint(&self) -> String {
@@ -1043,6 +1229,13 @@ impl Pane for SessionsPane {
     }
 
     fn hints(&self) -> Vec<(String, String)> {
+        if self.preview_id().is_some() {
+            return vec![
+                ("Enter".into(), "Switch workspace…".into()),
+                ("←→".into(), "Running sessions".into()),
+                ("F5".into(), "refresh".into()),
+            ];
+        }
         if self.filtering {
             return [("Enter", "keep filter"), ("Esc", "clear")]
                 .iter()
@@ -1103,6 +1296,10 @@ impl Pane for SessionsPane {
             .chain(
                 (self.confirm.is_none() && self.view.host_heading.is_some())
                     .then_some(("h", "Add from host")),
+            )
+            .chain(
+                (self.confirm.is_none() && self.browser.multiple())
+                    .then_some(("←→", "Running sessions")),
             )
             .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -1176,7 +1373,11 @@ mod tests {
         let (lines, at) = pane.lines();
         assert_eq!(at.len(), 1);
         let text = lines[at[0]].to_string();
-        assert!(text.trim_start().starts_with("○ 构建 Kit") && text.contains("stable"));
+        assert!(
+            text.starts_with("└─ >_ 构建 Kit")
+                && text.contains("○ detached")
+                && text.contains("stable")
+        );
         assert_eq!(
             Item::Session(pane.view.rows[0].clone()).key(),
             "s local stable"
@@ -1192,7 +1393,10 @@ mod tests {
         assert!(text[at[0]].contains("robotou-12345678-1"), "{text:#?}");
         assert!(text[at[0]].contains("○ detached"), "{text:#?}");
         assert!(text[at[1]].contains("● here "), "{text:#?}");
-        assert!(text[at[1]].contains("  1m  bash"), "{text:#?}");
+        assert!(
+            text[at[1]].contains("  1m") && text[at[1]].contains("  bash"),
+            "{text:#?}"
+        );
         assert!(
             text[at[1]].contains("/p/robotou-dev-p-00aa11bb"),
             "{text:#?}"
@@ -1368,8 +1572,13 @@ mod tests {
         assert!(text[at[2]].contains("running") && text[at[2]].contains("make j1"));
         assert!(text[at[3]].contains("failed 2") && text[at[3]].contains("2.0 KiB"));
         assert!(text[at[4]].contains("language server") && text[at[4]].contains("rust"));
-        assert!(text.iter().any(|l| l == "Jobs on the host"), "{text:?}");
-        assert!(text.iter().any(|l| l == "Attached while connected"));
+        assert!(
+            text.iter().any(|l| l.starts_with("▾ Jobs on the host")),
+            "{text:?}"
+        );
+        assert!(text
+            .iter()
+            .any(|l| l.starts_with("▾ Attached while connected")));
     }
 
     #[test]
@@ -1661,7 +1870,7 @@ mod tests {
         assert_eq!(ids(&pane), ["j2", "j1"]);
         assert!(texts(&pane)
             .iter()
-            .any(|l| l == "Jobs on the host · by output"));
+            .any(|l| l.starts_with("▾ Jobs on the host · by output")));
         pane.handle_key(key(KeyCode::Char('s')), &mut ctx);
         pane.handle_key(key(KeyCode::Char('s')), &mut ctx);
         assert_eq!(pane.sort, JobSort::Newest);

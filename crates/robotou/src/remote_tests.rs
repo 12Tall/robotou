@@ -13385,6 +13385,64 @@ fn add_from_host_discovers_unassigned_shells_only_for_the_current_workspace_gene
 
 #[cfg(unix)]
 #[test]
+fn host_session_import_confirms_sharing_before_switching_only_to_the_owning_workspace() {
+    let data = tempfile::tempdir().unwrap();
+    let _guard = crate::workspaces::test_data_dir(data.path());
+    let (_link, client, run, _server) = host_with_server("import-workspace");
+    let root = run.canonicalize().unwrap().to_string_lossy().into_owned();
+    let _peer = client
+        .attach_with_options(
+            "other-terminal",
+            &root,
+            "/bin/sh",
+            24,
+            80,
+            robotou_server::AttachOptions {
+                workspace_root: Some(root.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut app =
+        remote_workspace_app(&scratch("import-current"), &scratch("import-current-cache"));
+    let mut other = remote_workspace_app(&scratch("import-owner"), &scratch("import-owner-cache"));
+    app.desk.id = 10;
+    app.session_name = "first".into();
+    other.desk.id = 20;
+    other.session_name = "owner".into();
+    other.remote.workspace.as_mut().unwrap().root = root;
+    let mut desk = crate::desk::Desk::default();
+    desk.park_for_test(other);
+    desk.sync(&mut app);
+    app.execute("sessions.open", vec![]).unwrap();
+    let choose = |app: &mut App| {
+        app.execute("sessions.host", vec![]).unwrap();
+        wait_until(
+            app,
+            "live inventory",
+            |a| matches!(&a.mode,Mode::HostSessions(p) if p.rows().iter().any(|s|s.contains("other-terminal"))),
+        );
+        app.handle_key(KeyCode::Enter.into());
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+    };
+    choose(&mut app);
+    app.handle_key(KeyCode::Esc.into());
+    desk.poll(&mut app);
+    assert_eq!(app.desk.id, 10);
+    assert_eq!(app.modal, Some(crate::app::Launcher::Sessions));
+    choose(&mut app);
+    app.answer_confirm(true);
+    assert!(desk.poll(&mut app));
+    assert_eq!(app.desk.id, 20);
+    assert_eq!(app.modal, None);
+    wait_until(&mut app, "attached in the owning workspace", |a| {
+        a.panes[&a.docks.terminal].host_terminal_shown("other-terminal (host)")
+    });
+    client.stop().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn sessions_shared_name_keeps_the_attach_key_and_follows_another_client() {
     use ratatui::crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
     let (_link, client, run, _server) = host_with_server("sessions-shared-name");
@@ -14445,16 +14503,15 @@ fn the_sessions_tab_shows_use_renames_marks_interrupts_and_detaches() {
     });
     assert_eq!(client.jobs(Some(mine)).unwrap()[0].name, "busy loop");
 
-    // It ends while another pane has the keys: the tab is marked until it is looked at.
-    app.focus = crate::app::Focus::Dock(crate::app::DockKind::Terminal);
+    // Closing the manager must keep job notices alive on its launcher.
+    app.close_modal();
     app.execute("sessions.job_end", vec![spin.clone()]).unwrap();
-    wait_until(&mut app, "the tab was never marked", |app| {
-        screen_text_sized(app, 220, 50).contains("Sessions •1")
+    wait_until(&mut app, "the session launcher was never marked", |app| {
+        screen_text_sized(app, 220, 50).contains("Session manager •1")
     });
-    app.focus = crate::app::Focus::Center;
-    app.execute("sessions.refresh", Vec::new()).unwrap();
+    app.execute("sessions.open", Vec::new()).unwrap();
     wait_until(&mut app, "the mark never went", |app| {
-        !screen_text_sized(app, 220, 50).contains("Sessions •")
+        !screen_text_sized(app, 220, 50).contains("Session manager •")
     });
 
     // A host terminal: interrupted (the shell is back long before its `sleep 60` would end),

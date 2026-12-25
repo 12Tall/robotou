@@ -374,7 +374,8 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         }
     }
     let mut words = Vec::new();
-    for (rect, hit) in render_tab_bar(frame, r.tabs, app, title) {
+    let (bar, strip) = render_tab_bar(frame, r.tabs, app, title);
+    for (rect, hit) in bar {
         if let Hit::Menu(index) = hit {
             words.resize(crate::menubar::MENUS.len(), 0);
             words[index] = rect.x;
@@ -382,6 +383,7 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         hits.push(rect, hit);
     }
     app.menu_words = words;
+    app.desk.render_strip(frame, strip);
     // Dividers win over the borders they cover, and what is in a header over the divider that the
     // rest of its row is.
     for (id, boundary, _) in app.dividers(area) {
@@ -788,13 +790,14 @@ fn paint_notice_badge(buf: &mut ratatui::buffer::Buffer, rect: Rect, count: usiz
     );
 }
 
-/// Draws the tab bar and returns the rectangle of every tab label and dock toggle.
+/// Draws the tab bar and returns the rectangle of every tab label and dock toggle, and where the
+/// launcher row leaves the open sessions to the desk (empty on short screens).
 fn render_tab_bar(
     frame: &mut Frame,
     mut area: Rect,
     app: &App,
     title: Option<&mut WindowTitle<'_>>,
-) -> Vec<(Rect, Hit)> {
+) -> (Vec<(Rect, Hit)>, Rect) {
     let full = area;
     let mut reserve = 0;
     if let Some(title) = &title {
@@ -881,45 +884,12 @@ fn render_tab_bar(
     });
     let mut hits = Vec::new();
     let split = area.height > 1;
-    if split {
-        let mut row = Vec::new();
-        let mut x = full.x;
-        let compact = tabs[first_launcher..]
-            .iter()
-            .map(|t| t.0.width() + 1)
-            .sum::<usize>()
-            > full.width as usize;
-        for (text, style, hit) in tabs.drain(first_launcher..) {
-            let text = if compact {
-                text.split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                text
-            };
-            // Keep access to the full menu when even the icon row overflows.
-            if x as usize + text.width() + usize::from(compact) > full.right() as usize {
-                if x < full.right() {
-                    push_label(
-                        &mut row,
-                        &mut hits,
-                        x,
-                        full.y + 1,
-                        "…".into(),
-                        style,
-                        Some(Hit::MainMenu),
-                    );
-                }
-                break;
-            }
-            x = push_label(&mut row, &mut hits, x, full.y + 1, text, style, hit);
-        }
-        frame.render_widget(
-            Paragraph::new(Line::from(row)).style(Style::default().bg(Color::Rgb(25, 35, 50))),
-            Rect::new(full.x, full.y + 1, full.width, 1),
-        );
-    }
+    let strip = if split {
+        let launchers = tabs.drain(first_launcher..).collect();
+        launcher_row(frame, full, app, launchers, &mut hits)
+    } else {
+        Rect::default()
+    };
     // The tab strip only when there is more than the code tab to choose from.
     let visible = app.ws.visible_indices();
     if visible.len() > 1 {
@@ -1145,7 +1115,105 @@ fn render_tab_bar(
             paint_notice_badge(frame.buffer_mut(), *rect, count);
         }
     }
-    hits
+    (hits, strip)
+}
+
+/// The second row of a tall screen: the session manager, the open sessions (the desk draws them
+/// in the area returned) and the launchers at the right. To keep the active session whole the
+/// launchers keep only their symbols, then the button its own, then launchers that still do not
+/// fit go behind `…` (the main menu).
+fn launcher_row(
+    frame: &mut Frame,
+    full: Rect,
+    app: &App,
+    launchers: Vec<Label>,
+    hits: &mut Vec<(Rect, Hit)>,
+) -> Rect {
+    let y = full.y + 1;
+    let need = usize::from(app.desk.strip_need());
+    let symbol = |text: &str| {
+        text.split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let width_of = |compact: bool| -> usize {
+        launchers
+            .iter()
+            .map(|(text, _, _)| {
+                1 + if compact {
+                    symbol(text).width()
+                } else {
+                    text.width()
+                }
+            })
+            .sum()
+    };
+    // Each label has a space after it; `│ ` follows the button and precedes the launchers, and
+    // a gap follows the sessions.
+    let fixed = |button: &str| button.width() + 1 + 2 + need + 1 + 2;
+    let mut wide = format!(" ≡ {} ", tr("Session manager"));
+    if app.sessions.unseen > 0 {
+        wide.push_str(&format!("•{} ", app.sessions.unseen));
+    }
+    let narrow = " ≡ ".to_owned();
+    let (button, compact) = [
+        (&wide, false),
+        (&narrow, false),
+        (&wide, true),
+        (&narrow, true),
+    ]
+    .into_iter()
+    .find(|(button, compact)| fixed(button) + width_of(*compact) <= usize::from(full.width))
+    .unwrap_or((&narrow, true));
+    let open = app.launcher_open(crate::app::Launcher::Sessions);
+    let style = if open {
+        robotou_core::theme::header_style(true)
+    } else {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    };
+    let rule = Style::default().fg(Color::DarkGray);
+    let mut spans = Vec::new();
+    let hit = Some(Hit::Launcher("sessions"));
+    let mut x = push_label(&mut spans, hits, full.x, y, button.clone(), style, hit);
+    if full.width >= 16 {
+        x = push_label(&mut spans, hits, x, y, "│".into(), rule, None);
+    }
+    let start = x;
+    let room = usize::from(full.right()).saturating_sub(usize::from(start) + need + 1 + 2);
+    let count = launchers.len();
+    let (mut right, mut used) = (Vec::new(), 0);
+    for (i, (text, style, hit)) in launchers.into_iter().enumerate() {
+        let text = if compact { symbol(&text) } else { text };
+        // Keep access to the full menu when even the symbols overflow.
+        let more = if i + 1 < count { 2 } else { 0 };
+        if used + text.width() + 1 + more > room {
+            if used + 2 <= room {
+                right.push(("…".to_owned(), style, Some(Hit::MainMenu)));
+                used += 2;
+            }
+            break;
+        }
+        used += text.width() + 1;
+        right.push((text, style, hit));
+    }
+    let sep = if right.is_empty() { 0 } else { 2 };
+    let end = full.right().saturating_sub(used as u16 + sep);
+    spans.push(Span::raw(" ".repeat(usize::from(end.saturating_sub(x)))));
+    x = x.max(end);
+    if sep > 0 {
+        x = push_label(&mut spans, hits, x, y, "│".into(), rule, None);
+    }
+    for (text, style, hit) in right {
+        x = push_label(&mut spans, hits, x, y, text, style, hit);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(25, 35, 50))),
+        Rect::new(full.x, y, full.width, 1),
+    );
+    Rect::new(start, y, end.saturating_sub(start + 1), 1)
 }
 
 /// The input row while no input layer is open: what keys do now. The mode is on the status bar.

@@ -311,7 +311,7 @@ Alt+4 for the terminal. Panes are separated by a line; the focused pane's title 
 | It changed on disk since you opened it, so it was not saved: save yours over it | `editor overwrite` |
 | The same: take the file on disk instead (undo brings yours back) | `editor revert` |
 | Toggle terminal | Alt+4 |
-| Files / Sessions / git / agent: show and focus; again hides it where it can | Alt+1 / Alt+2 / Alt+9 / Alt+0 |
+| Toggle Files / Session manager / Git / Agent | Alt+1 / Alt+2 / Alt+9 / Alt+0 |
 | Problems / Debug | Alt+6 / Alt+5 |
 | New terminal / connect to a host / new agent chat | Alt+Shift+T / Alt+Shift+C / Alt+Shift+A |
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
@@ -816,8 +816,10 @@ Choose **Manage sessions…** for Save As, Rename, Delete and pruning missing wo
 Reordering launchers preserves their shortcuts.
 
 **Running sessions.** Choose a running row with Alt+O, click its tab, or press
-Alt+Shift+PageUp/PageDown (`session prev` / `session next`). The extra row appears
-only with multiple sessions and enough room. A cyan edge marks the active session.
+Alt+Shift+PageUp/PageDown (`session prev` / `session next`). On screens at least 12 rows tall, the
+session manager and open workspaces share the second row with the plugin buttons.
+A cyan edge marks the active session. Click **+N** to choose from all running sessions.
+Shorter windows use a separate compact strip when space permits.
 A star means unsaved edits. ▶ marks running jobs and ! marks alerts. Local, remote,
 connecting, disconnected and separate windows have distinct icons. Narrow tabs omit the text.
 Right-click a tab to see jobs or messages, or choose **Close session**. Check the
@@ -825,7 +827,7 @@ session name and any unsaved files before confirming. Esc cancels. Sessions → 
 shows the full list. Sessions → Workspace activity (`session activity`) opens a job or
 notice in its originating session. Switching parks the old workspace in this process:
 its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
-current session after confirmation, returning to another one if present. This is not
+current session after confirmation, returning to the most recently used main-window workspace when available. This is not
 crash recovery: save edits before exiting. In a regular launch, detach can keep server
 terminals but not the TUI. For a replaceable display use the resident mode below.
 
@@ -1718,14 +1720,14 @@ so, and `robotou server stop` ends them (`status` counts them). Shells that a mu
 kept in tmux are left running there but not shown any more; while there are some, robotou says so at
 start. See them with `tmux -L robotou attach`, or end them all with `tmux -L robotou kill-server`.
 
-**Shared terminal labels.** Open **Sessions** with **Alt+2**, select a running local or
+**Shared terminal labels.** Open **Session manager** with **Alt+2**, select a running local or
 host terminal and press **F2**, or right-click it and choose **Rename shared terminal…**.
 Only the highlighted terminal changes, even when several rows are marked. Edit the label
 and press **Ctrl+S** or **Enter** to save. **Ctrl+U** clears the field. Save the empty
 field to restore the default, or press **Esc** to cancel. The limit is 64 UTF-16 units
 on one line. If another client has changed the name, reopen the editor to see the new value.
 
-With the Sessions tab open, robotou subscribes to changes for up to 16 terminals per
+With the session manager open, robotou subscribes to changes for up to 16 terminals per
 server. The regular three-second refresh covers the remaining rows. **F5** refreshes
 immediately. Older servers still list sessions but need an update to support shared names.
 The local sub-tab title set by `term rename` remains independent.
@@ -1733,7 +1735,7 @@ The local sub-tab title set by `term rename` remains independent.
 From the command line, copy a running terminal's name from the fourth column of
 `robotou server list`. For example, to label terminal `dev`, run
 `printf '%s\n' 'Build output' | robotou server label dev`. Send an empty line to reset it.
-The Sessions tab displays and filters the label alongside the original name. The original
+The session manager displays and filters the label alongside the original name. The original
 name still selects the terminal for attach, interrupt and kill. Everyone using the same
 server can read and change labels. Keep secrets out of them.
 
@@ -1781,7 +1783,7 @@ With the shells kept:
 ### Telnet and serial sessions
 
 Open **Sessions → Telnet / Serial**, run `sessions devices`, or press **n** on the
-Sessions tab (**Alt+2**). Choose **New Telnet session** or **New serial session**.
+session manager (**Alt+2**). Choose **New Telnet session** or **New serial session**.
 Each connection runs in a terminal sub-tab on the client, including in an SSH
 workspace. No external shell, Telnet executable or serial console program is needed.
 
@@ -1815,12 +1817,14 @@ are never reopened automatically on workspace restore.
 ### Terminal sessions
 
 In an SSH workspace, choose **Sessions → Add from host** or run `sessions host`.
-You can also press **h** in Terminal sessions. The host lists running shells from all its
+You can also press **h** in the session manager. The host lists running shells from all its
 workspaces and any unassigned shells. Type to filter, press **Ctrl+U** to clear or **F5** to refresh.
 Press **Enter** or double-click to open a shell. **Esc** closes the picker.
 
 The host checks the instance before reconnecting. If a shell was replaced, refresh and select it again.
-Older servers may need an update. The imported tab shares live input with existing clients.
+Older servers may need an update. If another client is attached, confirm shared input first.
+Robotou switches to a matching open workspace on the same SSH host and root when available.
+Unassigned shells open in the current workspace. The shell’s working directory does not determine its owner.
 Closing it leaves the shell running. The list, imported tab and any history returned by the host
 stay in memory only. SSH profiles, layouts and unsaved drafts keep their existing storage settings.
 
@@ -1830,7 +1834,12 @@ Split again to nest layouts. Click a shell or its tab to focus it. Drag a divide
 In a very small panel only the active shell is shown. Expand it to see the group again.
 Closing a shell gives its remaining space to its neighbor. Split positions last for this run.
 
-**Sessions** (`sessions`, or Sessions → Terminal sessions) is a tab listing the workspace's terminal
+Click **Session manager**, press **Alt+2** or run `sessions` to open the dialog.
+The numbered strip shows open workspaces. Click a name or use ←/→ or 1–9 to preview a different workspace.
+Press Enter or click the switch button to activate it. Esc closes the preview without switching.
+The preview is read-only. F5 refreshes it. The active workspace retains its own filters and marks.
+
+**Session manager** lists the workspace's terminal
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a
 terminal shows it (green `here`; yellow `elsewhere`, another robotou or terminal; grey
 `detached`), how long it has been idle, the program in front, its name and its folder. It lists
@@ -1844,13 +1853,13 @@ All terminal input is sent before the kills; successful rows disappear and failu
 with one counted result. `i` types Ctrl+C into a session (shown or not). `d` detaches the other
 terminals showing it (another robotou, or a terminal attached by hand): it keeps running. A
 robotou that was showing a host session says `another robotou took this terminal` instead of
-reconnecting (its Sessions tab shows it again); one showing a local kept shell closes that
+reconnecting (its session manager shows it again); one showing a local kept shell closes that
 sub-tab. On a host with robotou's server, a session shown here
 stays shown; elsewhere one shown here is refused, as it would be detached here too. On the host
 it also lists sessions left under the names robotou used before each folder had its own
 (`robotou-<profile>`, `robotou-<profile>-2`), marked `old name`, so they can be ended.
 
-The tab also lists the workspace's **kept jobs**, on this machine or on the host (the agent's and
+The manager also lists the workspace's **kept jobs**, on this machine or on the host (the agent's and
 plugins' commands, and any started with the server's `job_start`), newest first: a mark (green: running;
 red ✗: failed; grey ✓: exited 0), how it stands (`running`, `exited 0`, `failed 2`, or what ended
 it, such as `ended: host restarted`), how long it ran, when it started, how much it wrote, its
@@ -1874,10 +1883,9 @@ the filter and gives the keys back, Esc clears it.
 
 `o` lists the jobs of the host's other workspaces too, marked `another workspace`, so nothing is
 left running unseen (`F` still forgets only this workspace's). A job of the workspace seen running
-that ends while the tab is not in front is told on the status line: `job ended: cargo test
-(failed 101)`, or `3 jobs ended (1 failed)`, and the tab's title counts them (`Sessions •2`)
-until it is looked at; while the tab is closed robotou looks every 10
-seconds as long as one it saw is running. Under the jobs, **Attached while connected** lists what
+that ends while the manager is closed appears on the status line. The launcher counts unseen
+completions (`Session manager •2`) until you reopen it. While known jobs are running, Robotou checks
+every three seconds just after closing the dialog and every ten seconds thereafter. Under the jobs, **Attached while connected** lists what
 runs for the workspace (here or on a host) only while robotou is connected: language servers, the debugger and port
 forwards, with how each stands; `c` copies one, `R` restarts a language server, and each is
 stopped with its own command (`lsp`, `debug`, `ports`).
@@ -2279,7 +2287,7 @@ Hosts without `workspace-layout-history-v1` still support their existing save an
 | After a conflict: take the host's file instead of yours | `remote revert` |
 | Compare your copy with the host's file | `remote diff` |
 | Pick a port the host listens on and forward it here (Enter again stops it) | `ports` (Ctrl+Alt+P, or File → Ports) |
-| See and end the workspace's terminal sessions, here and on the host | `sessions` (or Sessions → Terminal sessions) |
+| See and end the workspace's terminal sessions, here and on the host | `sessions` (or Sessions → Session manager) |
 | Forward a local port to the host | `remote forward 8080`, `8080:3000` or `15432:db:5432` |
 | Stop forwarding / list forwards | `remote unforward <port>` / `remote forwards` |
 | Connect only (pick a host) | `ssh connect` |
@@ -2387,11 +2395,11 @@ While a remote workspace is open:
   the sub-tab reattaches once to the same session by itself. `remote terminal` later, even after
   `detach`, also reattaches to it. **Alt+W**, **×** or `term close` on a connected terminal
   ends that shell and its running commands. Reusing its tab name starts a fresh shell.
-  Closing a disconnected tab cannot reliably end the remote shell; check **Terminal sessions**
+  Closing a disconnected tab cannot reliably end the remote shell; check **Session manager**
   after reconnecting. Choosing **Close terminals** when quitting or typing `exit` also ends it.
   Sessions an older robotou left in tmux on the host are not shown any more: attach to them there by hand
   (`tmux attach`). `remote close` closes the sub-tab and leaves the session running on the host (end
-  it with `exit`, in the Sessions tab, or with `robotou server kill <name>` there;
+  it with `exit`, in the session manager, or with `robotou server kill <name>` there;
   `robotou server interrupt <name>` types Ctrl+C into it);
 - `remote server install` puts robotou's server on a host that has none, or upgrades one too old
   for this robotou (robotou suggests it once when you connect to such a host; a remote workspace

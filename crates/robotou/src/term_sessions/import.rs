@@ -13,11 +13,15 @@ struct Entry {
     name: String,
     instance: String,
     line: String,
+    root: Option<String>,
+    clients: u32,
 }
 
 fn entries(list: WorkspaceList) -> Vec<Entry> {
     let mut rows = Vec::new();
-    let mut append = |root: &str, live: LiveSession| {
+    let mut append = |workspace: Option<&str>, live: LiveSession| {
+        let other = t!("Unassigned");
+        let root = workspace.unwrap_or(&other);
         let Some(instance) = live.instance.filter(|s| !s.is_empty()) else {
             return;
         };
@@ -33,6 +37,8 @@ fn entries(list: WorkspaceList) -> Vec<Entry> {
         let mut line = format!("{label}  ·  {root}  ·  {}  ·  {}", s.command, s.dir);
         line.retain(|c| !c.is_control());
         rows.push(Entry {
+            root: workspace.map(str::to_owned),
+            clients: s.clients,
             name: s.name,
             instance,
             line,
@@ -40,12 +46,11 @@ fn entries(list: WorkspaceList) -> Vec<Entry> {
     };
     for group in list.workspaces {
         for live in group.sessions {
-            append(&group.root, live);
+            append(Some(&group.root), live);
         }
     }
-    let other = t!("Unassigned");
     for live in list.unassigned {
-        append(&other, live);
+        append(None, live);
     }
     rows
 }
@@ -231,14 +236,21 @@ impl App {
             K::Enter if key.kind == KeyEventKind::Press => {
                 if let Some(&i) = p.visible.get(p.selected) {
                     let row = &p.all[i];
-                    self.sync_terminal_size();
-                    let result = self
-                        .terminal_pane_mut()
-                        .ok_or_else(|| t!("Terminal unavailable"))
-                        .and_then(|pane| pane.resume_host_session(&row.name, &row.instance));
-                    match result {
-                        Ok(()) => self.focus_terminal_panel(),
-                        Err(err) => self.notify(err),
+                    let target = Attach {
+                        source: Arc::downgrade(&link),
+                        generation: p.generation,
+                        host: p.host.clone(),
+                        root: row.root.clone(),
+                        name: row.name.clone(),
+                        instance: row.instance.clone(),
+                    };
+                    if row.clients > 0 && !self.host_sessions_shown().contains_key(&row.name) {
+                        self.ask_then(
+                            share_question(&row.line),
+                            crate::confirm::Then::AttachHost(Box::new(target)),
+                        );
+                    } else {
+                        self.accept_host_attachment(target);
                     }
                     return;
                 }
@@ -247,6 +259,90 @@ impl App {
         }
         self.overlay_scrollbar_content.changed();
         self.mode = Mode::HostSessions(p);
+    }
+}
+
+/// Only a matching live workspace may take over an import. Never interpret
+/// an unassigned shell's current directory as a workspace identity.
+#[derive(Debug)]
+pub(crate) struct Attach {
+    source: Weak<HostLink>,
+    generation: u64,
+    host: String,
+    root: Option<String>,
+    name: String,
+    instance: String,
+}
+
+impl Attach {
+    fn current(&self, app: &App) -> bool {
+        self.generation == app.workspace_generation
+            && app
+                .remote
+                .workspace
+                .as_ref()
+                .and_then(|w| w.host_link())
+                .is_some_and(|link| self.source.ptr_eq(&Arc::downgrade(&link)))
+    }
+
+    fn belongs_to(&self, app: &App) -> bool {
+        app.remote
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.key == self.host && Some(&w.root) == self.root.as_ref())
+    }
+
+    pub(crate) fn target(&self, app: &App, parked: &[App]) -> Option<u64> {
+        if !self.current(app) {
+            return None;
+        }
+        if !self.belongs_to(app) {
+            if let Some(other) = parked.iter().rev().find(|other| self.belongs_to(other)) {
+                return Some(other.desk.id);
+            }
+        }
+        Some(app.desk.id)
+    }
+}
+
+pub(super) fn share_question(label: &str) -> robotou_core::Confirm {
+    robotou_core::Confirm {
+        title: t!("Share terminal input?"),
+        message: t!(
+            "Another client is connected. Both clients will be able to type into this terminal."
+        ),
+        items: vec![label.to_owned()],
+        yes: t!("Share input"),
+        command: "sessions.host".into(),
+        args: Vec::new(),
+    }
+}
+
+impl App {
+    pub(crate) fn accept_host_attachment(&mut self, target: Attach) {
+        if !target.current(self) {
+            self.notify(t!("Refresh the host session list and try again."));
+        } else if self.desk.attached()
+            && !self.desk.secondary
+            && target.root.is_some()
+            && !target.belongs_to(self)
+        {
+            self.desk.attachment = Some(target);
+        } else {
+            self.attach_host_terminal(target);
+        }
+    }
+
+    pub(crate) fn attach_host_terminal(&mut self, target: Attach) {
+        self.sync_terminal_size();
+        let result = self
+            .terminal_pane_mut()
+            .ok_or_else(|| t!("Terminal unavailable"))
+            .and_then(|pane| pane.resume_host_session(&target.name, &target.instance));
+        match result {
+            Ok(()) => self.focus_terminal_panel(),
+            Err(err) => self.notify(err),
+        }
     }
 }
 

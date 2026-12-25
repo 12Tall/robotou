@@ -1,8 +1,8 @@
-//! The Sessions tab's data and actions: the workspace's kept terminal sessions, here (its
+//! The session manager's data and actions: the workspace's kept terminal sessions, here (its
 //! kept shells) and on its host (its terminals there, and any left under robotou's old names),
 //! its kept jobs on the host (M8-5c: shown, interrupted, ended, run again, forgotten) and what
-//! runs for it while connected; listed off the UI thread every few seconds while the tab is
-//! open. A job of the workspace that ends while the tab is not in front is told on the status
+//! runs for it while connected; listed off the UI thread every few seconds while the manager is
+//! open. A job of the workspace that ends while the manager is not in front is told on the status
 //! line.
 
 pub(crate) mod import;
@@ -22,9 +22,9 @@ use robotou_core::{PaneEvent, PaneKind};
 use robotou_server::jobs::{JobInfo, JobState};
 use robotou_term::kept;
 
-use crate::app::{App, DockKind, Focus};
+use crate::app::{App, DockKind, Focus, Launcher};
 
-/// How often the open tab lists the sessions again.
+/// How often the open manager lists the sessions again.
 const EVERY: Duration = Duration::from_secs(3);
 
 /// What one listing found: the kept shells here (or why not), and the host's sessions with
@@ -50,13 +50,14 @@ struct EndManyResult {
     succeeded: Vec<String>,
 }
 
-/// How often the workspace's jobs are looked at for ends to tell, when the tab is not open.
+/// How often the workspace's jobs are looked at for ends to tell, when the manager is not open.
 const NOTICE_EVERY: Duration = Duration::from_secs(10);
 
-/// The listing on its way, and when the last one was asked for.
+/// The active listing and the separate read-only preview of a parked workspace.
 #[derive(Default)]
 pub struct SessionsState {
     labels: labels::Watches,
+    preview: Option<(u64, Receiver<Listing>)>,
     pending: Option<Receiver<Listing>>,
     asked: Option<Instant>,
     /// Asked again while a listing was on its way.
@@ -77,7 +78,7 @@ pub struct SessionsState {
     /// Each running job's processor time at the listing before, and when that came.
     samples: HashMap<String, (Instant, u64)>,
     /// Jobs of the workspace that ended while the tab was not in front.
-    unseen: usize,
+    pub(crate) unseen: usize,
     /// What the actions on their own threads have to say, for the status line.
     told: Option<(Sender<String>, Receiver<String>)>,
     /// Per-key results of marked end actions.
@@ -117,20 +118,13 @@ fn now_here() -> u64 {
 }
 
 impl App {
-    /// `sessions`: shows the Sessions tab, opening it when it is not there, and lists now.
-    pub(crate) fn open_sessions(&mut self, toggle: bool) {
-        let id = match self.find_center_pane(&PaneKind::Sessions) {
-            Some(id)
-                if toggle && self.focus == Focus::Center && self.ws.active_tab().focus == id =>
-            {
-                self.run_command("pane.close", Vec::new());
-                return;
-            }
-            Some(id) => id,
-            None => self.open_center_pane(PaneKind::Sessions),
-        };
-        self.focus_pane(id);
-        self.refresh_sessions();
+    // Older saved layouts may still contain an inline Sessions pane.
+    fn sessions_id(&self) -> Option<robotou_core::PaneId> {
+        if self.modal == Some(Launcher::Sessions) {
+            self.modal_pane()
+        } else {
+            self.find_center_pane(&PaneKind::Sessions)
+        }
     }
 
     /// `sessions.<action>`.
@@ -146,7 +140,7 @@ impl App {
         };
         match id {
             "sessions.host" => self.add_from_host()?,
-            "sessions.open" => self.open_sessions(true),
+            "sessions.open" => self.toggle_modal(Launcher::Sessions),
             "sessions.device_show" | "sessions.device_close" => {
                 let name = args.first().context(t!("which session?"))?;
                 let terminal = self
@@ -170,6 +164,13 @@ impl App {
             }
             "sessions.refresh" => self.refresh_sessions(),
             "sessions.label_prompt" => self.edit_session_label()?,
+            "sessions.share" => {
+                let (place, name) = target()?;
+                self.ask_then(
+                    import::share_question(&name),
+                    crate::confirm::Then::ShareSession(self.workspace_generation, place, name),
+                );
+            }
             "sessions.show" => {
                 let (place, name) = target()?;
                 self.show_session(place, &name)?;
@@ -267,6 +268,76 @@ impl App {
             return;
         }
         self.sessions.asked = Some(Instant::now());
+        let end = std::mem::take(&mut self.sessions.end_on_host);
+        self.sessions.pending = Some(self.list_sessions(end));
+    }
+
+    pub(crate) fn sync_session_browser(&mut self) {
+        if self.modal == Some(Launcher::Sessions) {
+            if let Some(pane) = self
+                .modal_pane()
+                .and_then(|id| self.panes.get_mut(&id))
+                .and_then(|p| {
+                    (p.as_mut() as &mut dyn std::any::Any)
+                        .downcast_mut::<crate::panes::sessions::SessionsPane>()
+                })
+            {
+                pane.set_workspaces(self.desk.id, &self.desk.tabs);
+            }
+        }
+    }
+
+    /// Only the selected slot is queried. Keep its reply separate from the live pane and
+    /// never take pending mutations or label watches out of the parked workspace.
+    pub(crate) fn poll_session_browser(&mut self, parked: &[App]) -> bool {
+        if self.modal != Some(Launcher::Sessions) {
+            self.sessions.preview = None;
+            return false;
+        }
+        let Some(pane) = self
+            .modal_pane()
+            .and_then(|id| self.panes.get_mut(&id))
+            .and_then(|p| {
+                (p.as_mut() as &mut dyn std::any::Any)
+                    .downcast_mut::<crate::panes::sessions::SessionsPane>()
+            })
+        else {
+            return false;
+        };
+        let Some(id) = pane.preview_id() else {
+            self.sessions.preview = None;
+            return false;
+        };
+        let Some(slot) = parked.iter().find(|s| s.desk.id == id) else {
+            return false;
+        };
+        if self
+            .sessions
+            .preview
+            .as_ref()
+            .is_none_or(|(target, _)| *target != id)
+            && pane.needs_preview()
+        {
+            self.sessions.preview = Some((id, slot.list_sessions(Vec::new())));
+        }
+        let Some((target, rx)) = &self.sessions.preview else {
+            return false;
+        };
+        if *target != id {
+            return false;
+        }
+        match rx.try_recv() {
+            Ok(list) if list.generation == slot.workspace_generation => {
+                pane.show_preview(slot.sessions_view(list))
+            }
+            Err(TryRecvError::Empty) => return false,
+            _ => {}
+        }
+        self.sessions.preview = None;
+        true
+    }
+
+    fn list_sessions(&self, end: Vec<String>) -> Receiver<Listing> {
         let prefix = self
             .panes
             .get(&self.docks.terminal)
@@ -277,7 +348,6 @@ impl App {
             .workspace
             .as_ref()
             .map(|ws| ws.file_ops.host_link());
-        let end = std::mem::take(&mut self.sessions.end_on_host);
         let jobs_of = self.jobs_link();
         let others = self.sessions.others;
         let generation = self.workspace_generation;
@@ -315,22 +385,26 @@ impl App {
                 jobs,
             });
         });
-        self.sessions.pending = Some(rx);
+        rx
     }
 
     /// Takes a listing that arrived and shows it; lists again every few seconds while the tab
-    /// is open. True when the tab changed.
+    /// is open. True when the manager changed.
     pub(crate) fn poll_sessions(&mut self) -> bool {
         let told = self.poll_session_label()
             | self.poll_job_output()
             | self.poll_job_notices()
             | self.poll_told()
             | self.poll_ended();
-        let Some(id) = self.find_center_pane(&PaneKind::Sessions) else {
-            self.sessions.pending = None;
+        let id = self.sessions_id();
+        if id.is_none() {
             self.sessions.labels = Default::default();
-            return told;
-        };
+            // A refresh explicitly requested after opening job output still updates
+            // job state. Do not keep polling the closed manager.
+            if self.sessions.pending.is_none() {
+                return told;
+            }
+        }
         if self.sessions.labels.changed() {
             self.refresh_sessions();
         }
@@ -358,6 +432,12 @@ impl App {
             self.note_job_ends(jobs);
             self.sessions.jobs = jobs.clone();
         }
+        let Some(id) = id else {
+            if std::mem::take(&mut self.sessions.again) {
+                self.refresh_sessions()
+            }
+            return true;
+        };
         if self.sessions_in_front() {
             self.sessions.unseen = 0;
         }
@@ -457,10 +537,19 @@ impl App {
         view
     }
 
-    /// Whether the Sessions tab is what the user looks at.
+    /// Whether the user is looking at the current workspace’s session list.
     fn sessions_in_front(&self) -> bool {
-        self.find_center_pane(&PaneKind::Sessions)
-            .is_some_and(|id| self.focus == Focus::Center && self.ws.active_tab().focus == id)
+        self.sessions_id().is_some_and(|id| {
+            id == self.focused_id()
+                && self
+                    .panes
+                    .get(&id)
+                    .and_then(|p| {
+                        (p.as_ref() as &dyn std::any::Any)
+                            .downcast_ref::<crate::panes::sessions::SessionsPane>()
+                    })
+                    .is_some_and(|pane| pane.preview_id().is_none())
+        })
     }
 
     /// Puts each running job's memory and processor share (from its processor time now and at
@@ -520,7 +609,7 @@ impl App {
         };
         let any = !results.is_empty();
         for result in results {
-            if let Some(id) = self.find_center_pane(&PaneKind::Sessions) {
+            if let Some(id) = self.sessions_id() {
                 self.deliver(id, &PaneEvent::SessionsEnded(result.succeeded));
             }
             self.notify(result.text);
@@ -716,7 +805,7 @@ impl App {
         rows
     }
 
-    /// Tells the workspace's jobs that were seen running and have ended now, unless the tab is
+    /// Tells the workspace's jobs that were seen running and have ended now, unless the manager is
     /// in front (its rows say so).
     fn note_job_ends(&mut self, jobs: &[JobInfo]) {
         let Some(root) = self.jobs_root() else {
@@ -753,7 +842,7 @@ impl App {
         self.notify(text);
     }
 
-    /// Looks at the workspace's jobs every [`NOTICE_EVERY`] while some run and the tab is not
+    /// Looks at the workspace's jobs every [`NOTICE_EVERY`] while some run and the manager is not
     /// open (it lists them itself), to tell their ends. True when a look came back.
     fn poll_job_notices(&mut self) -> bool {
         if let Some(rx) = &self.sessions.notices {
@@ -769,11 +858,15 @@ impl App {
             return false;
         }
         if self.sessions.running.is_empty()
-            || self.find_center_pane(&PaneKind::Sessions).is_some()
-            || self
-                .sessions
-                .notices_asked
-                .is_some_and(|at| at.elapsed() < NOTICE_EVERY)
+            || self.sessions_id().is_some()
+            || self.sessions.notices_asked.is_some_and(|at| {
+                // Keep the existing refresh cadence just after leaving the manager.
+                let recent = self
+                    .sessions
+                    .asked
+                    .is_some_and(|t| t.elapsed() < NOTICE_EVERY);
+                at.elapsed() < if recent { EVERY } else { NOTICE_EVERY }
+            })
         {
             return false;
         }
@@ -920,7 +1013,10 @@ impl App {
 
     /// Shows the terminal panel and focuses it.
     fn focus_terminal_panel(&mut self) {
-        if self.focus != Focus::Dock(DockKind::Terminal) {
+        if self.modal == Some(Launcher::Sessions) {
+            self.close_modal();
+        }
+        if self.focus != Focus::Dock(DockKind::Terminal) || !self.ws.active_tab().docks.terminal {
             self.toggle_dock(DockKind::Terminal);
         }
     }

@@ -71,6 +71,27 @@ impl Tab {
     }
 
     fn line(&self, width: usize, active: bool) -> Line<'static> {
+        self.cell(width, active, true)
+    }
+
+    /// The cells that show the whole title and counts, without the status word.
+    fn natural(&self) -> usize {
+        4 + usize::from(self.dirty) + self.title.width().max(4) + self.counts().width()
+    }
+
+    fn counts(&self) -> String {
+        let mut detail = String::new();
+        if !self.jobs.is_empty() {
+            let symbol = if self.status().0 == "▶" { "" } else { "▶" };
+            detail.push_str(&format!(" {symbol}{}", self.jobs.len()));
+        }
+        if !self.alerts.is_empty() {
+            detail.insert_str(0, &format!(" {}", self.alerts.len()));
+        }
+        detail
+    }
+
+    fn cell(&self, width: usize, active: bool, words: bool) -> Line<'static> {
         let (icon, status, color) = self.status();
         let base = if active {
             Style::default()
@@ -84,21 +105,14 @@ impl Tab {
                 .add_modifier(Modifier::BOLD)
         };
         let accent = base.fg(color);
-        let mut detail = String::new();
-        if !self.jobs.is_empty() {
-            let symbol = if icon == "▶" { "" } else { "▶" };
-            detail.push_str(&format!(" {symbol}{}", self.jobs.len()));
-        }
-        if !self.alerts.is_empty() {
-            detail.insert_str(0, &format!(" {}", self.alerts.len()));
-        }
+        let mut detail = self.counts();
         let dirty = if self.dirty { "*" } else { "" };
         let room = width.saturating_sub(4 + dirty.len());
         if detail.width() + 4 > room {
             detail.clear();
         }
         let mut name_room = room.saturating_sub(detail.width());
-        if name_room >= status.width() + 9 {
+        if words && name_room >= status.width() + 9 {
             name_room -= status.width() + 1;
             detail.insert_str(0, &format!(" {status}"));
         }
@@ -120,6 +134,15 @@ impl Tab {
             ),
         ])
     }
+}
+
+/// The widest a session grows in the launcher row's strip.
+const CELL: usize = 28;
+/// The strip's `+N`, which lists the running sessions.
+const MORE: u64 = u64::MAX;
+
+fn more_label(hidden: usize) -> Option<String> {
+    (hidden > 0).then(|| format!(" +{hidden} "))
 }
 
 #[derive(Default)]
@@ -146,6 +169,7 @@ pub(crate) struct State {
     pub tabs: Vec<Tab>,
     hits: Vec<(Rect, u64)>,
     pub request: Option<u64>,
+    pub(crate) attachment: Option<crate::term_sessions::import::Attach>,
     pub(crate) chats: Option<Arc<agent::ChatStore>>,
     private_chats: bool,
     pub(crate) other_chats: Vec<(u64, u64, String)>,
@@ -234,8 +258,86 @@ impl State {
         );
     }
 
+    /// The extra session row of short screens. From 12 rows (`ui::regions` splits the top bar)
+    /// the sessions share the launcher row instead.
     pub fn has_bar(&self, screen: Rect) -> bool {
-        !self.secondary && self.tabs.len() > 1 && screen.height >= 8 && screen.width >= 16
+        !self.secondary
+            && self.tabs.len() > 1
+            && (8..12).contains(&screen.height)
+            && screen.width >= 16
+    }
+
+    fn strip_widths(&self) -> (Vec<usize>, usize) {
+        let widths = self.tabs.iter().map(|t| t.natural().min(CELL)).collect();
+        let active = self.tabs.iter().position(|t| t.id == self.id).unwrap_or(0);
+        (widths, active)
+    }
+
+    /// Cells the launcher row's strip needs: the active session whole, with `+N` beside it when
+    /// there are others. Zero when nothing is shown.
+    pub(crate) fn strip_need(&self) -> u16 {
+        if self.secondary || self.tabs.is_empty() {
+            return 0;
+        }
+        let (widths, active) = self.strip_widths();
+        let more = more_label(widths.len() - 1).map_or(0, |m| m.width() + 1);
+        (widths[active] + more) as u16
+    }
+
+    /// Draws the open sessions in `area` of the launcher row: the active one always, as many
+    /// around it as fit, and `+N` for the rest. Each hit is exactly the cells drawn.
+    pub(crate) fn render_strip(&mut self, frame: &mut Frame, area: Rect) {
+        if self.secondary || self.tabs.is_empty() || area.width == 0 {
+            return;
+        }
+        let room = usize::from(area.width);
+        let (widths, active) = self.strip_widths();
+        let len = widths.len();
+        let span = |r: &std::ops::Range<usize>| {
+            widths[r.clone()].iter().sum::<usize>() + r.len() - 1
+                + more_label(len - r.len()).map_or(0, |m| m.width() + 1)
+        };
+        let mut range = active..active + 1;
+        loop {
+            let after = (range.end < len).then(|| range.start..range.end + 1);
+            let before = (range.start > 0).then(|| range.start - 1..range.end);
+            match [after, before]
+                .into_iter()
+                .flatten()
+                .find(|r| span(r) <= room)
+            {
+                Some(wider) => range = wider,
+                None => break,
+            }
+        }
+        // The active session wins over `+N` when both do not fit.
+        let mut more = more_label(len - range.len());
+        let mut more_width = more.as_ref().map_or(0, |m| m.width() + 1);
+        if room < more_width + 6 {
+            (more, more_width) = (None, 0);
+        }
+        let mut x = area.x;
+        for i in range {
+            let width = if i == active {
+                widths[i].min(room - more_width)
+            } else {
+                widths[i]
+            };
+            let rect = Rect::new(x, area.y, width as u16, 1);
+            let tab = &self.tabs[i];
+            frame.render_widget(Paragraph::new(tab.cell(width, i == active, false)), rect);
+            self.hits.push((rect, tab.id));
+            x += width as u16 + 1;
+        }
+        if let Some(label) = more {
+            let rect = Rect::new(x, area.y, label.width() as u16, 1);
+            let style = Style::default()
+                .fg(Color::Gray)
+                .bg(Color::Rgb(32, 43, 58))
+                .add_modifier(Modifier::BOLD);
+            frame.render_widget(Paragraph::new(label).style(style), rect);
+            self.hits.push((rect, MORE));
+        }
     }
 
     pub fn render(&mut self, frame: &mut Frame, row: u16) {
@@ -431,6 +533,9 @@ impl App {
             return false;
         };
         match ev.kind {
+            MouseEventKind::Down(MouseButton::Left | MouseButton::Right) if id == MORE => {
+                self.running_menu(false)
+            }
             MouseEventKind::Down(MouseButton::Left) if id == 0 => self.open_workspace_picker(),
             MouseEventKind::Down(MouseButton::Left) => self.request_slot(id, None),
             MouseEventKind::Down(MouseButton::Right) if id == 0 => self.running_menu(false),
@@ -576,7 +681,14 @@ impl Desk {
             return false;
         }
         app.desk.tabs = tabs;
+        app.sync_session_browser();
         true
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn park_for_test(&mut self, mut slot: App) {
+        slot.desk.parked = true;
+        self.parked.push(slot);
     }
 
     fn activate(&mut self, app: &mut App, mut next: App, close: bool) {
@@ -734,11 +846,25 @@ impl Desk {
         if routed {
             self.activate_window = true;
         }
+        let attachment = app.desk.attachment.take();
         if let Some(to) = app.switch_to.take() {
             self.open(app, to);
             return true;
         }
-        if let Some(id) = app.desk.request.take() {
+        let id = if let Some(attach) = &attachment {
+            if app.desk.request.is_some() || !matches!(app.mode, Mode::Normal) {
+                app.notify(t!("Refresh the host session list and try again."));
+                return true;
+            }
+            let Some(id) = attach.target(app, &self.parked) else {
+                app.notify(t!("Refresh the host session list and try again."));
+                return true;
+            };
+            Some(id)
+        } else {
+            app.desk.request.take()
+        };
+        if let Some(id) = id {
             let agent_request = app
                 .desk
                 .agent_request
@@ -753,6 +879,15 @@ impl Desk {
                 let Some(index) = self.parked.iter().position(|other| other.desk.id == id) else {
                     return false;
                 };
+                let next = &self.parked[index];
+                if attachment.is_some()
+                    && (!matches!(next.mode, Mode::Normal)
+                        || next.modal.is_some()
+                        || next.desk.secondary)
+                {
+                    app.notify(t!("Open the target workspace and try again."));
+                    return true;
+                }
                 if !app.allow_leave_focused() {
                     return true;
                 }
@@ -763,7 +898,9 @@ impl Desk {
                 let next = self.parked.remove(index);
                 self.activate(app, next, false);
             }
-            if let Some((_, chat, name)) = agent_request {
+            if let Some(attach) = attachment {
+                app.attach_host_terminal(attach);
+            } else if let Some((_, chat, name)) = agent_request {
                 if let Err(error) = app.show_agent_chat(chat, name.as_deref()) {
                     app.alert(error.to_string());
                 }
@@ -794,7 +931,8 @@ impl Desk {
             }
             other.tick_slot();
         }
-        self.sync(app) || routed || renamed
+        let preview = app.poll_session_browser(&self.parked);
+        self.sync(app) || routed || renamed || preview
     }
 }
 
@@ -959,5 +1097,118 @@ mod tests {
         second.cache = Some(second.claim_cache(Path::new("host-two/project")).unwrap());
         drop(first);
         assert!(second.claim_cache(root).is_ok());
+    }
+    #[test]
+    fn narrow_strip_keeps_active_tab_more_button_and_avoids_launchers() {
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        use ratatui::Terminal;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 10;
+        app.session_name = "active-ws".into();
+        for (id, name) in [
+            (20, "alpha-ws"),
+            (30, "beta-ws"),
+            (40, "gamma-ws"),
+            (50, "delta-ws"),
+        ] {
+            let mut other = App::new_default();
+            other.desk.id = id;
+            other.session_name = name.into();
+            other.desk.parked = true;
+            desk.parked.push(other);
+        }
+        desk.sync(&mut app);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row = 1u16;
+        let row_text: String = (0..60).map(|x| buf[(x, row)].symbol()).collect();
+        assert!(row_text.contains("active-ws"), "{row_text}");
+
+        let (active_rect, _) = *app.desk.hits.iter().find(|(_, id)| *id == 10).unwrap();
+        let (more_rect, _) = *app.desk.hits.iter().find(|(_, id)| *id == MORE).unwrap();
+        assert!(active_rect.width > 0 && more_rect.width > 0);
+        assert_eq!(active_rect.y, row);
+        assert_eq!(more_rect.y, row);
+
+        let sep_x = (more_rect.right()..60)
+            .find(|&x| buf[(x, row)].symbol() == "│")
+            .expect("separator before launcher area");
+        for (rect, _) in &app.desk.hits {
+            assert!(
+                rect.right() <= sep_x,
+                "overlap with plugins: {rect:?} vs {sep_x}"
+            );
+        }
+        assert!((sep_x + 1..60).any(|x| !buf[(x, row)].symbol().trim().is_empty()));
+
+        assert!(app.desk_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: more_rect.x,
+            row: more_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.mode, Mode::Context(_)));
+        app.handle_key(KeyCode::Esc.into());
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn sessions_modal_browses_cancels_switches_and_restores_focus() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 10;
+        app.session_name = "first".into();
+        app.ws.active_tab_mut().docks.terminal = true;
+        app.focus_pane(app.docks.terminal);
+        let prev_focus = app.focused_id();
+
+        let mut other = App::new_default();
+        other.desk.id = 20;
+        other.session_name = "second".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+
+        app.execute("sessions.open", vec![]).unwrap();
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        app.handle_key(KeyCode::Right.into());
+        assert_eq!(app.desk.id, 10);
+        assert!(app.desk.request.is_none());
+
+        app.handle_key(KeyCode::Esc.into());
+        assert_eq!(app.modal, None);
+        desk.poll(&mut app);
+        assert_eq!(app.desk.id, 10);
+        assert_eq!(app.session_name, "first");
+        assert_eq!(app.focused_id(), prev_focus);
+
+        app.execute("sessions.open", vec![]).unwrap();
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        app.handle_key(KeyCode::Char('2').into());
+        app.handle_key(KeyCode::Enter.into());
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.desk.id, 20);
+        assert_eq!(app.session_name, "second");
+        assert_eq!(app.modal, None);
+
+        app.execute("sessions.open", vec![]).unwrap();
+        app.handle_key(KeyCode::Left.into());
+        app.handle_key(KeyCode::Enter.into());
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.desk.id, 10);
+        assert_eq!(app.focused_id(), prev_focus);
     }
 }

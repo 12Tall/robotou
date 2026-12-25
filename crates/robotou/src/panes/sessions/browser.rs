@@ -1,0 +1,217 @@
+//! The top of the manager browses live slots. Only Enter or the switch button
+//! activates one. Commands for the current workspace must never act on a preview.
+use super::*;
+use crate::desk::Tab;
+
+#[derive(Default)]
+pub(super) struct Browser {
+    current: u64,
+    tabs: Vec<(u64, String, String)>,
+    selected: Option<u64>,
+    hits: Vec<(std::ops::Range<u16>, u64)>,
+    height: u16,
+    action: Option<std::ops::Range<u16>>,
+    filter: Option<std::ops::Range<u16>>,
+    preview: Option<Box<SessionsPane>>,
+    scroll: usize,
+}
+
+impl SessionsPane {
+    pub(crate) fn set_workspaces(&mut self, current: u64, tabs: &[Tab]) {
+        let b = &mut self.browser;
+        b.current = current;
+        b.tabs = tabs
+            .iter()
+            .map(|t| (t.id, t.title.clone(), t.place.clone()))
+            .collect();
+        if !b.tabs.iter().any(|t| Some(t.0) == b.selected) {
+            b.select(current);
+        }
+    }
+
+    pub(crate) fn needs_preview(&self) -> bool {
+        self.browser.preview.is_none()
+    }
+    pub(crate) fn preview_id(&self) -> Option<u64> {
+        self.browser.selected
+    }
+    pub(crate) fn show_preview(&mut self, view: SessionsView) {
+        let mut preview = SessionsPane::with_clipboard(Clipboard::internal_only());
+        preview.view = Arc::new(view);
+        self.browser.preview = Some(Box::new(preview));
+    }
+
+    pub(super) fn render_browser(&mut self, area: &mut Rect, screen: &mut Buffer) -> bool {
+        let marks = (!self.marks.is_empty() && self.preview_id().is_none()).then(|| self.title());
+        let b = &mut self.browser;
+        b.hits.clear();
+        b.action = None;
+        b.filter = None;
+        b.height = 0;
+        if b.tabs.is_empty() || area.width == 0 {
+            return false;
+        }
+        let index = b.index();
+        let width = usize::from(area.width);
+        let visible = (width / 15).max(1).min(b.tabs.len());
+        let start = index
+            .saturating_sub(visible / 2)
+            .min(b.tabs.len() - visible);
+        let accent = Style::default().fg(Color::Cyan);
+        if area.height >= 4 {
+            let mut x = 0;
+            for (i, (id, name, _)) in b.tabs.iter().enumerate().skip(start).take(visible) {
+                let text = cells::cut(&format!(" {} {name} ", i + 1), (width / visible).min(32));
+                let end = x + cells::width(&text) as u16;
+                let style = if i == index {
+                    accent
+                        .bg(Color::Cyan)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD)
+                } else if *id == b.current {
+                    accent
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                screen.set_string(area.x + x, area.y, text, style);
+                b.hits.push((x..end, *id));
+                x = end;
+            }
+            b.height = 1;
+        }
+        if area.height >= 3 {
+            let action = if b.selected.is_some() {
+                format!("[Enter {}]", tr("Switch workspace…"))
+            } else if self.view.host_heading.is_some() {
+                format!("[h {}]", tr("Add from host"))
+            } else {
+                format!("[F5 {}]", tr("Refresh"))
+            };
+            let x = area.width.saturating_sub(cells::width(&action) as u16);
+            let y = area.y + b.height;
+            let filter = format!("[{}]", tr("Ctrl+F Filter"));
+            let room = if b.selected.is_none() && x as usize > cells::width(&filter) + 12 {
+                let start = x - 1 - cells::width(&filter) as u16;
+                screen.set_string(area.x + start, y, filter, accent);
+                b.filter = Some(start..x - 1);
+                start
+            } else {
+                x
+            };
+            screen.set_string(
+                area.x,
+                y,
+                cells::cut(
+                    marks.as_deref().unwrap_or(&b.tabs[index].2),
+                    usize::from(room.saturating_sub(1)),
+                ),
+                Style::default().fg(Color::DarkGray),
+            );
+            screen.set_stringn(area.x + x, y, action, width, accent);
+            b.action = Some(x..area.width);
+            b.height += 1;
+        }
+        area.y += b.height;
+        area.height -= b.height;
+        if b.selected.is_none() {
+            return false;
+        }
+        if let Some(preview) = &b.preview {
+            let lines = preview.tree_lines(width).0;
+            b.scroll = b
+                .scroll
+                .min(lines.len().saturating_sub(area.height as usize));
+            Paragraph::new(lines)
+                .scroll((b.scroll as u16, 0))
+                .render(*area, screen);
+        } else {
+            Paragraph::new(t!("Listing host sessions…")).render(*area, screen);
+        }
+        true
+    }
+
+    pub(super) fn browse_key(&mut self, key: &KeyEvent, ctx: &mut Ctx) -> bool {
+        let b = &mut self.browser;
+        if b.tabs.is_empty() || !key.modifiers.is_empty() {
+            return false;
+        }
+        let index = b.index();
+        let n = b.tabs.len();
+        let target = match key.code {
+            KeyCode::Left => (index + n - 1) % n,
+            KeyCode::Right => (index + 1) % n,
+            KeyCode::Char(c @ '1'..='9') => c as usize - '1' as usize,
+            _ => {
+                let Some(id) = b.selected else { return false };
+                match key.code {
+                    KeyCode::Enter => ctx.run("session.focus", vec![id.to_string()]),
+                    KeyCode::F(5) => b.preview = None,
+                    KeyCode::Up => b.scroll = b.scroll.saturating_sub(1),
+                    KeyCode::Down => b.scroll = b.scroll.saturating_add(1),
+                    KeyCode::Esc => return false,
+                    _ => {}
+                }
+                return true;
+            }
+        };
+        if let Some(&(id, _, _)) = b.tabs.get(target) {
+            b.select(id);
+        }
+        true
+    }
+
+    pub(super) fn browse_mouse(&mut self, ev: &mut MouseEvent, ctx: &mut Ctx) -> bool {
+        let b = &mut self.browser;
+        if ev.row >= b.height {
+            ev.row -= b.height;
+            if b.selected.is_none() {
+                return false;
+            }
+            match ev.kind {
+                MouseEventKind::ScrollUp => b.scroll = b.scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => b.scroll = b.scroll.saturating_add(3),
+                _ => {}
+            }
+        } else if ev.kind == MouseEventKind::Down(MouseButton::Left) && !self.filtering {
+            if ev.row + 1 == b.height {
+                if b.filter.as_ref().is_some_and(|r| r.contains(&ev.column)) {
+                    self.filtering = true;
+                    self.cursor.selected = 0;
+                } else if b.action.as_ref().is_some_and(|r| r.contains(&ev.column)) {
+                    if let Some(id) = b.selected {
+                        ctx.run("session.focus", vec![id.to_string()])
+                    } else if self.view.host_heading.is_some() {
+                        ctx.run("sessions.host", vec![])
+                    } else {
+                        ctx.run("sessions.refresh", vec![])
+                    }
+                }
+            } else if let Some(&(_, id)) =
+                b.hits.iter().find(|(range, _)| range.contains(&ev.column))
+            {
+                b.select(id);
+            }
+        }
+        true
+    }
+}
+
+impl Browser {
+    fn index(&self) -> usize {
+        self.tabs
+            .iter()
+            .position(|t| t.0 == self.selected.unwrap_or(self.current))
+            .unwrap_or(0)
+    }
+    fn select(&mut self, id: u64) {
+        self.selected = (id != self.current).then_some(id);
+        self.preview = None;
+        self.scroll = 0;
+    }
+    pub(super) fn height(&self) -> u16 {
+        self.height
+    }
+    pub(super) fn multiple(&self) -> bool {
+        self.tabs.len() > 1
+    }
+}

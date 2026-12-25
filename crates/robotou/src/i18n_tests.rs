@@ -71,10 +71,10 @@ fn chrome() -> BTreeSet<String> {
         add(&pane.esc_hint());
     }
     // The boxes' names, the history's too though the top row does not show it.
-    for launcher in crate::app::Launcher::ALL
-        .into_iter()
-        .chain([crate::app::Launcher::History])
-    {
+    for launcher in crate::app::Launcher::ALL.into_iter().chain([
+        crate::app::Launcher::History,
+        crate::app::Launcher::Sessions,
+    ]) {
         if let crate::app::Launcher::Addon(alias) = launcher {
             if crate::addons::launcher_for_alias(alias).is_none() {
                 continue;

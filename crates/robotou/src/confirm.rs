@@ -156,6 +156,8 @@ pub enum Then {
     /// Quit with an extra option to leave resumable terminals running.
     Quit,
     ExitDesk(crate::desk::ExitPlan),
+    AttachHost(Box<crate::term_sessions::import::Attach>),
+    ShareSession(u64, robotou_core::sessions::SessionPlace, String),
     SaveRemoteLayout {
         generation: u64,
         snapshot: Box<robotou_server::workspace_layout::Snapshot>,
@@ -610,6 +612,14 @@ impl App {
         match state.then {
             Then::AgentAuto(id, scope, all_tools) => {
                 self.enable_auto_approval(id, scope, all_tools)
+            }
+            Then::AttachHost(target) => self.accept_host_attachment(*target),
+            Then::ShareSession(generation, place, name) => {
+                if generation == self.workspace_generation {
+                    self.run_command("sessions.show", vec![place.word().into(), name]);
+                } else {
+                    self.notify(tr("Refresh the host session list and try again."));
+                }
             }
             Then::ExitDesk(plan) => self.desk.confirmed_exit = Some(plan),
             Then::SaveRemoteLayout {

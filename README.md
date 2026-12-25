@@ -53,7 +53,9 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - Paste a list into Todo or Calendar, one item per line. Try `09:30 Team meeting`
   on a selected day. Review the preview and press **Ctrl+S** to save all or **Esc** to cancel.
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
-- Press **F2** on a running terminal in Sessions to change its shared display name.
+- Open workspaces share a row with plugin buttons. Click a tab to switch or **+N** to see the full list.
+- Open **Session manager** with **Alt+2**. Use the left and right arrows to preview workspaces and **Enter** to switch.
+- Press **F2** on a running terminal in the manager to change its shared display name.
   The server restores it for the same launch folder and terminal ID after restart.
 - Shell terminal tabs and a Git panel with log, diffs, stage/unstage, commit and push.
 - Multi-provider AI chats, context mentions and approval-gated editing, command and network tools.

@@ -220,7 +220,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
         #[cfg(any(target_os = "linux", windows))]
         6 if app.desk.secondary => vec![
             ("Return to main window", "session.popout", Always),
-            ("Terminal sessions…", "sessions.open", Always),
+            ("Session manager", "sessions.open", Always),
             ("Add from host", "sessions.host", Always),
             ("Telnet / Serial", "sessions.devices", Always),
         ],
@@ -244,7 +244,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("Connection center", "session.connections", Always),
             ("New session…", "session.new_prompt", Always),
             ("Manage sessions…", "session.manage", Always),
-            ("Terminal sessions…", "sessions.open", Always),
+            ("Session manager", "sessions.open", Always),
             ("Add from host", "sessions.host", Always),
             ("Telnet / Serial", "sessions.devices", Always),
         ],
