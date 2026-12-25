@@ -168,6 +168,52 @@ fn agent_command(command: &str) -> bool {
     })
 }
 
+/// Called with the publication lock held, before snapshot and subscription.
+/// Never replay control sequences, private checkpoints or alternate-screen rows.
+pub(crate) fn resume_info(
+    screen: &mut Screen,
+    limit: Option<crate::proto::HistoryLimit>,
+) -> crate::proto::ResumeInfo {
+    let (rows, cols) = screen.size();
+    let alternate_screen = screen.alternate_screen();
+    let history = limit.map(|limit| {
+        let retained = if alternate_screen {
+            0
+        } else {
+            screen.scrollback_len()
+        };
+        let offset = screen.scrollback();
+        let mut lines = Vec::new();
+        let mut bytes = 0;
+        // Even if every byte needs JSON quoting, stay below one control frame.
+        let budget = (limit.max_bytes as usize).min(crate::proto::MAX_BODY / 4);
+        for n in 1..=retained.min(limit.max_lines as usize).min(HISTORY_ROWS) {
+            screen.set_scrollback(n);
+            let mut line = screen.rows(0, cols.get()).next().unwrap_or_default();
+            line.retain(|c| !c.is_control());
+            if bytes + line.len() + 1 > budget {
+                break;
+            }
+            bytes += line.len() + 1;
+            lines.push(line);
+        }
+        screen.set_scrollback(offset);
+        lines.reverse();
+        crate::proto::Scrollback {
+            truncated: lines.len() < retained,
+            at_capacity: retained == HISTORY_ROWS,
+            lines,
+            bytes,
+        }
+    });
+    crate::proto::ResumeInfo {
+        rows: rows.get(),
+        cols: cols.get(),
+        alternate_screen,
+        history,
+    }
+}
+
 /// A pane joining mid-TUI missed the launch. Recreate its local checkpoint
 /// before painting the current screen. Only replay rendered cells, never the
 /// original PTY bytes (which can contain clipboard writes and queries).

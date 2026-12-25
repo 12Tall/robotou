@@ -1695,7 +1695,7 @@ name still selects the terminal for attach, interrupt and kill. Everyone using t
 server can read and change labels. Keep secrets out of them.
 
 The server stores labels under `workspace-labels-v1` in its private server directory.
-The key combines the original launch directory and the exact attach name. Changing directories
+The key combines the declared workspace root (or original launch directory) and exact attach name. Changing directories
 inside the shell does not change the key. Starting that terminal again in the same workspace
 restores its label after a normal exit or server restart. Sending an empty line or explicitly
 running `robotou server kill dev` removes the saved label. Older servers may keep it in memory
@@ -1706,6 +1706,20 @@ pairs for labeled terminals. `robotou server watch-label dev` prints the initial
 subsequent changes as lines beginning with `display` and a tab. Ignore empty heartbeat lines.
 Legacy five-column output stays unchanged. Protocol clients check `session-labels-v1` in
 the welcome capabilities before using the new control requests.
+
+**Find running terminals from another device.** Run `robotou server workspaces` on the
+host to get JSON for the current account. It includes only workspaces with live terminals.
+Terminals without a declared workspace appear under `unassigned`, including all terminals
+when the daemon only supports the older five-column `robotou server list`.
+
+Desktop workspace terminals declare their root automatically. To do this from a shell,
+use `robotou server attach dev --workspace /work/app --cwd /work/app/src`. The root
+must be an existing absolute directory on the host. The server records it at creation.
+Running `cd`, changing a label or attaching again leaves the association intact.
+
+For a fresh client, [the stdio recovery protocol](architecture/terminal-recovery.md)
+can check a terminal instance and return up to 2,000 rendered history rows (256 KiB).
+Ordinary `server attach` still starts with the current screen.
 
 With the shells kept:
 

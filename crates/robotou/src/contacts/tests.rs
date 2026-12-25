@@ -3,10 +3,10 @@ use robotou_core::graphics;
 
 #[test]
 fn contact_form_persistence_and_scannable_card() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("face.png");
+    let root = crate::test_temp::dir("contact-card");
+    let path = root.join("face.png");
     image::RgbImage::from_pixel(25, 30, image::Rgb([111, 22, 33])).save(&path)?;
-    let mut b = Book::new(Some(root.path().into()));
+    let mut b = Book::new(Some(root.clone()));
     let mut ctx = Ctx::new();
     b.press(K::Char('n').into());
     b.press(KeyEvent::new(K::Char('s'), M::CONTROL));
@@ -32,7 +32,7 @@ fn contact_form_persistence_and_scannable_card() -> Result<()> {
     assert!(b.note.is_empty(), "{}", b.note);
     assert_eq!(b.people.len(), 1);
     drop(b);
-    let mut b = Book::new(Some(root.path().into()));
+    let mut b = Book::new(Some(root));
     let p = b.current().unwrap().clone();
     assert_eq!(p.extras[0].0, "QQ");
     assert!(b.photo.is_some());
@@ -108,8 +108,8 @@ fn contact_form_persistence_and_scannable_card() -> Result<()> {
 
 #[test]
 fn handoff_only_passes_one_contact_address() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut book = Book::new(Some(root.path().into()));
+    let root = crate::test_temp::dir("contact-handoff");
+    let mut book = Book::new(Some(root));
     let mut person = Person::default();
     person.fields[0] = "Example".into();
     person.fields[2] = "person@example.org".into();
@@ -129,8 +129,8 @@ fn handoff_only_passes_one_contact_address() -> Result<()> {
 
 #[test]
 fn sender_matches_only_the_email_field_and_never_replaces_a_draft() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut b = Book::new(Some(root.path().into()));
+    let root = crate::test_temp::dir("contact-sender");
+    let mut b = Book::new(Some(root.clone()));
     let address = "sender@example.org";
     let mut person = Person::default();
     person.fields[0] = "Alias".into();
@@ -157,7 +157,7 @@ fn sender_matches_only_the_email_field_and_never_replaces_a_draft() -> Result<()
     let selected = b.current().unwrap().id();
     let mut ctx = Ctx::new();
     assert!(b.run_command("contacts.prefer_sender", &[], &mut ctx));
-    let mut b = Book::new(Some(root.path().into()));
+    let mut b = Book::new(Some(root));
     b.open_sender(address)?;
     assert_eq!(b.current().unwrap().id(), selected);
     assert!(b.filter.is_empty());

@@ -3188,6 +3188,7 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     let args = [
         "host-1".to_string(),
         dir.path().to_string_lossy().into_owned(),
+        "dev".to_string(),
     ];
     let mut session =
         TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();
@@ -3205,6 +3206,13 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     // Hidden (the workspace detached, or the connection dropped): the host keeps it.
     drop(session);
     let client = robotou_server::Client::connect(&place).unwrap();
+    let inventory = client.workspaces().unwrap();
+    let workspace = &inventory.workspaces[0];
+    assert_eq!(
+        workspace.root,
+        dir.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(workspace.sessions[0].session.name, "host-1");
     let since = Instant::now();
     while !client
         .list()
