@@ -1077,6 +1077,47 @@ impl Client {
         serde_json::from_value(self.request(Op::List)?).map_err(io::Error::other)
     }
 
+    /// Group live sessions by declared workspace. Older servers cannot prove ownership.
+    pub fn workspaces(&self) -> io::Result<crate::proto::WorkspaceList> {
+        if self.can(crate::proto::CAN_SESSION_WORKSPACES) {
+            return self.typed(Op::Workspaces);
+        }
+        Ok(crate::proto::WorkspaceList {
+            workspaces: Vec::new(),
+            unassigned: self
+                .list()?
+                .into_iter()
+                .map(|session| crate::proto::LiveSession {
+                    session,
+                    instance: None,
+                })
+                .collect(),
+        })
+    }
+
+    /// Resume only a listed instance. A legacy Attach could create a replacement shell.
+    pub fn resume(
+        &self,
+        name: &str,
+        instance: &str,
+        history: Option<crate::proto::HistoryLimit>,
+    ) -> io::Result<(Attached, crate::proto::ResumeInfo)> {
+        if !self.can(crate::proto::CAN_SESSION_WORKSPACES)
+            || (history.is_some() && !self.can(crate::proto::CAN_SESSION_HISTORY))
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (channel, reply) = self.open(Op::Resume {
+            name: name.into(),
+            instance: instance.into(),
+            history,
+        })?;
+        let reply: crate::proto::TerminalOpened =
+            serde_json::from_value(reply).map_err(io::Error::other)?;
+        let info = reply.resume.ok_or(io::ErrorKind::InvalidData)?;
+        Ok((Attached::from_opened(channel, reply.opened), info))
+    }
+
     /// Types Ctrl+C into the session `name`.
     pub fn interrupt(&self, name: &str) -> io::Result<()> {
         self.request(Op::Interrupt {
@@ -1529,6 +1570,9 @@ impl Client {
             .then_some(options.environment)
             .flatten();
         let (channel, reply) = self.open(Op::Attach {
+            workspace_root: options
+                .workspace_root
+                .filter(|_| self.can(crate::proto::CAN_SESSION_WORKSPACES)),
             name: name.to_string(),
             cwd: cwd.to_string(),
             shell: shell.to_string(),
@@ -1546,15 +1590,7 @@ impl Client {
                 format!("bad Attach reply: {error}"),
             )
         })?;
-        Ok(Attached {
-            channel,
-            created: opened.created,
-            snapshot_bytes: opened.snapshot_bytes,
-            integration: opened.integration,
-            attachment: opened.attachment,
-            foreign_sequence: opened.foreign_sequence,
-            foreign_count: opened.foreign_count,
-        })
+        Ok(Attached::from_opened(channel, opened))
     }
 }
 
@@ -2229,6 +2265,8 @@ pub enum Incoming {
 /// Optional behavior for a newly created attachment. Older servers ignore it client-side.
 #[derive(Debug, Clone)]
 pub struct AttachOptions {
+    /// Host-native root, independent of the initial and current shell directory.
+    pub workspace_root: Option<String>,
     /// Only internal terminal panes, not raw terminals, may request a checkpoint.
     pub agent_checkpoint: bool,
     pub integration: bool,
@@ -2241,6 +2279,7 @@ pub struct AttachOptions {
 impl Default for AttachOptions {
     fn default() -> Self {
         Self {
+            workspace_root: None,
             agent_checkpoint: false,
             integration: false,
             load_bash_completion: true,
@@ -2265,6 +2304,18 @@ pub struct Attached {
 }
 
 impl Attached {
+    fn from_opened(channel: Channel, opened: Opened) -> Self {
+        Self {
+            channel,
+            created: opened.created,
+            snapshot_bytes: opened.snapshot_bytes,
+            integration: opened.integration,
+            attachment: opened.attachment,
+            foreign_sequence: opened.foreign_sequence,
+            foreign_count: opened.foreign_count,
+        }
+    }
+
     /// Whether this attachment made the session rather than finding it already running.
     pub fn created(&self) -> bool {
         self.created

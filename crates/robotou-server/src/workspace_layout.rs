@@ -166,24 +166,33 @@ pub(crate) fn exchange_checked(
     read_layout(&path)
 }
 
-fn layout_file(place: &Place, root: &str) -> io::Result<std::path::PathBuf> {
+pub(crate) fn canonical_root(root: &str) -> io::Result<String> {
+    let invalid_root = || io::Error::new(io::ErrorKind::InvalidData, "invalid workspace root");
     let root = Path::new(root);
     if !root.is_absolute()
         || root
             .components()
             .any(|p| p == std::path::Component::ParentDir)
     {
-        return Err(invalid());
+        return Err(invalid_root());
     }
     let root = root.canonicalize()?;
     if !root.is_dir() {
-        return Err(invalid());
+        return Err(invalid_root());
     }
-    let key = Sha256::digest(root.to_str().ok_or_else(invalid)?.as_bytes());
+    root.into_os_string()
+        .into_string()
+        .map_err(|_| invalid_root())
+}
+
+pub(crate) fn workspace_id(root: &str) -> String {
+    format!("{:x}", Sha256::digest(root.as_bytes()))
+}
+
+fn layout_file(place: &Place, root: &str) -> io::Result<std::path::PathBuf> {
+    let key = workspace_id(&canonical_root(root)?);
     // The server owns this private directory. Never write into the project itself.
-    let path = place
-        .dir()
-        .join(format!("workspace-layout-v1-{key:x}.json"));
+    let path = place.dir().join(format!("workspace-layout-v1-{key}.json"));
     Ok(path)
 }
 

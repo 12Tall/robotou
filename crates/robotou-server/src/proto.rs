@@ -38,6 +38,11 @@ pub const CAN_LSP_INSTALL: &str = "lsp-install";
 /// Kept terminals have a separate, mutable display name and a control stream.
 pub const CAN_SESSION_LABELS: &str = "session-labels-v1";
 
+/// Live workspace discovery, creation-time ownership and instance-checked resume.
+pub const CAN_SESSION_WORKSPACES: &str = "session-workspaces-v1";
+/// Optional rendered scrollback in a Resume reply.
+pub const CAN_SESSION_HISTORY: &str = "session-history-v1";
+
 /// Shared by the server and the display-name editor. Empty resets the label.
 pub fn valid_session_label(label: &str) -> bool {
     label.encode_utf16().nth(64).is_none() && !label.chars().any(|c| {
@@ -93,6 +98,8 @@ pub const CAN: &[&str] = &[
     #[cfg(unix)]
     CAN_NETWORK_ADDRESSES,
     CAN_SESSION_LABELS,
+    CAN_SESSION_WORKSPACES,
+    CAN_SESSION_HISTORY,
     CAN_SCOPED_FILES,
     crate::pixels::CAP,
     crate::pixels::PAN_CAP,
@@ -502,6 +509,15 @@ pub enum Op {
     },
     /// The sessions running.
     List,
+    /// Only workspaces with live sessions, plus explicitly unassigned sessions.
+    Workspaces,
+    /// Attach only to this instance, at its existing geometry. Never creates a shell.
+    Resume {
+        name: String,
+        instance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history: Option<HistoryLimit>,
+    },
     /// Set a live terminal's display name. Empty clears it. Never changes the attach key.
     SetSessionLabel {
         name: String,
@@ -517,6 +533,9 @@ pub enum Op {
     Attach {
         name: String,
         cwd: String,
+        /// Absolute host workspace root. Only consulted when creating a session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
         /// The program to start; empty for the default shell.
         #[serde(default)]
         shell: String,
@@ -1062,6 +1081,61 @@ impl Reply {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveSession {
+    #[serde(flatten)]
+    pub session: SessionInfo,
+    /// Absent only on fallback to legacy List.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveWorkspace {
+    pub id: String,
+    pub root: String,
+    pub sessions: Vec<LiveSession>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceList {
+    pub workspaces: Vec<LiveWorkspace>,
+    pub unassigned: Vec<LiveSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryLimit {
+    pub max_lines: u32,
+    pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scrollback {
+    /// Oldest first. Each rendered row costs its UTF-8 length plus one LF.
+    pub lines: Vec<String>,
+    pub bytes: usize,
+    pub truncated: bool,
+    pub at_capacity: bool,
+}
+
+/// Geometry, optional plain text history and the channel snapshot share one cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeInfo {
+    pub rows: u16,
+    pub cols: u16,
+    pub alternate_screen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<Scrollback>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TerminalOpened {
+    #[serde(flatten)]
+    pub opened: Opened,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeInfo>,
+}
+
 /// One session, as [`Op::List`] reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -1159,6 +1233,7 @@ mod tests {
             op: Op::Attach {
                 name: "robotou-x-1".into(),
                 cwd: "/p".into(),
+                workspace_root: None,
                 shell: String::new(),
                 rows: 24,
                 cols: 80,

@@ -1997,6 +1997,7 @@ struct HostState {
 
 struct HostShared {
     session: String,
+    workspace_root: Option<String>,
     dir: String,
     state: Mutex<HostState>,
     changed: Condvar,
@@ -2306,6 +2307,8 @@ impl TermSession {
         )));
         let shared = Arc::new(HostShared {
             session: session.clone(),
+            // Only workspace launches carry an identity. Legacy relays may use ".".
+            workspace_root: rest.first().map(|_| dir.clone()),
             dir: dir.clone(),
             state: Mutex::new(HostState {
                 phase: HostPhase::Waiting,
@@ -3909,6 +3912,7 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
         size.0,
         size.1,
         robotou_server::client::AttachOptions {
+            workspace_root: shared.workspace_root.clone(),
             agent_checkpoint: true,
             ..Default::default()
         },

@@ -25,7 +25,7 @@ pub enum Ending {
 /// Shows the session `name` (made in `cwd` with `shell` when missing) of the server at `place`,
 /// starting the server from `exe` when needed, until it ends or this terminal goes.
 pub fn attach(place: &Place, exe: &Path, name: &str, cwd: &str, shell: &str) -> io::Result<Ending> {
-    attach_with_options(place, exe, name, cwd, shell, false, Vec::new(), None, false)
+    relay(place, exe, name, cwd, shell, AttachOptions::default())
 }
 
 /// As [`attach`], opting a robotou-owned local relay into integration when supported.
@@ -41,23 +41,35 @@ pub fn attach_with_options(
     attachment: Option<u64>,
     agent_checkpoint: bool,
 ) -> io::Result<Ending> {
-    let (cols, rows) = terminal::size().unwrap_or((80, 24));
-    let initial = (cols.max(10), rows.max(2));
-    let attached = Client::connect_or_start(place, exe)?.attach_with_options(
+    relay(
+        place,
+        exe,
         name,
         cwd,
         shell,
-        initial.1,
-        initial.0,
         AttachOptions {
-            agent_checkpoint,
             integration,
             history_exclude,
-            environment: integration.then(crate::proto::Environment::here),
             attachment,
-            ..AttachOptions::default()
+            agent_checkpoint,
+            ..Default::default()
         },
-    )?;
+    )
+}
+
+pub(crate) fn relay(
+    place: &Place,
+    exe: &Path,
+    name: &str,
+    cwd: &str,
+    shell: &str,
+    mut options: AttachOptions,
+) -> io::Result<Ending> {
+    options.environment = options.integration.then(crate::proto::Environment::here);
+    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+    let initial = (cols.max(10), rows.max(2));
+    let attached = Client::connect_or_start(place, exe)?
+        .attach_with_options(name, cwd, shell, initial.1, initial.0, options)?;
     let size = terminal::size()
         .map(|(cols, rows)| (cols.max(10), rows.max(2)))
         .unwrap_or(initial);

@@ -54,6 +54,8 @@ impl Attach {
             .unwrap();
         let mut cmd = CommandBuilder::new(EXE);
         cmd.args(["server", "attach", name, "--shell", shell_and_sum().0]);
+        cmd.arg("--workspace");
+        cmd.arg(owned_root(dir));
         cmd.arg("--cwd");
         cmd.arg(owned_root(dir));
         cmd.arg("--dir");
@@ -723,6 +725,15 @@ fn a_kept_shell_outlives_its_attach_and_shows_again() {
         code == 0 && list.iter().any(|s| s.name == "kept-1" && s.clients == 0)
     });
 
+    let (code, json) = server(&dir, &["workspaces"]);
+    assert_eq!(code, 0);
+    let listing: robotou_server::proto::WorkspaceList = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        listing.workspaces[0].root,
+        owned_root(&dir).canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(listing.workspaces[0].sessions[0].session.name, "kept-1");
+    assert_eq!(server(&dir, &["list"]).1.trim_end().split('\t').count(), 5);
     let mut again = Attach::start(&dir, "kept-1");
     again.wait_for("42");
     drop(again);
@@ -1522,6 +1533,14 @@ fn kept_shells_outlive_their_pane_and_are_not_shared() {
         first.tick();
         robotou_term::kept::attached(&name)
     });
+    let (code, json) = server(&run, &["workspaces"]);
+    assert_eq!(code, 0);
+    let listing: robotou_server::proto::WorkspaceList = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        listing.workspaces[0].root,
+        project.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(listing.workspaces[0].sessions[0].session.name, name);
     let (returned_first, returned_ctx) =
         dir.cleanup_request("robotou-test-term-paste", move || {
             first.run_command("term.paste", &["echo kept-marker".into()], &mut ctx);
