@@ -2909,12 +2909,27 @@ fn integration_options_fall_back_to_an_ordinary_attach_on_an_old_server() {
             ),
         )
         .unwrap();
+        let list: crate::proto::Request = read_frame(&mut server_in)
+            .unwrap()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(list.op, crate::proto::Op::List);
+        let sessions = serde_json::json!([{
+            "name":"old","clients":0,"activity":0,"command":"sh","dir":"/tmp"
+        }]);
+        write_frame(
+            &mut server_out,
+            &Frame::json(Kind::Reply, &Reply::ok(list.id, sessions)),
+        )
+        .unwrap();
         let request = read_frame(&mut server_in).unwrap().unwrap();
         let value: serde_json::Value = request.parse().unwrap();
         assert_eq!(value["op"], "attach");
         assert!(value.get("integration").is_none(), "{value}");
         assert!(value.get("environment").is_none(), "{value}");
         assert!(value.get("subscribe_integration").is_none(), "{value}");
+        assert!(value.get("workspace_root").is_none(), "{value}");
         write_frame(
             &mut server_out,
             &Frame::json(
@@ -2944,6 +2959,13 @@ fn integration_options_fall_back_to_an_ordinary_attach_on_an_old_server() {
         }
     });
     let client = Client::over(client_in, client_out).unwrap();
+    assert!(
+        matches!(client.resume("old", "stale", None), Err(e) if e.kind() == std::io::ErrorKind::Unsupported)
+    );
+    let list = client.workspaces().unwrap();
+    assert!(list.workspaces.is_empty());
+    assert_eq!(list.unassigned[0].session.dir, "/tmp");
+    assert!(list.unassigned[0].instance.is_none());
     let attached = client
         .attach_with_options(
             "old",
@@ -2952,6 +2974,7 @@ fn integration_options_fall_back_to_an_ordinary_attach_on_an_old_server() {
             24,
             80,
             AttachOptions {
+                workspace_root: Some("/project".into()),
                 integration: true,
                 ..AttachOptions::default()
             },
@@ -2994,6 +3017,7 @@ fn kept_bash_startup_preserves_errexit_nounset_and_hook_status() {
             "bash",
             AttachOptions {
                 agent_checkpoint: false,
+                workspace_root: None,
                 integration: true,
                 load_bash_completion: false,
                 history_exclude: Vec::new(),
@@ -3102,6 +3126,7 @@ fn kept_bash_hook_toggled_promptvars_keeps_literal_prompt_geometry() {
         "bash",
         AttachOptions {
             agent_checkpoint: false,
+            workspace_root: None,
             integration: true,
             load_bash_completion: false,
             history_exclude: Vec::new(),
@@ -3172,6 +3197,7 @@ fn integration_attach_uses_client_environment_and_reattaches_with_metadata() {
     let cwd = std::env::temp_dir().to_string_lossy().into_owned();
     let options = AttachOptions {
         agent_checkpoint: false,
+        workspace_root: None,
         integration: true,
         load_bash_completion: false,
         history_exclude: Vec::new(),
@@ -3497,6 +3523,9 @@ fn shell_home_owners_are_kept_when_attachment_closes_without_exit() {
         |_| Ok(None),
     );
 }
+
+#[cfg(unix)]
+mod recovery;
 
 #[test]
 fn terminal_labels_notify_two_clients_without_retargeting_or_polluting_the_pty() {

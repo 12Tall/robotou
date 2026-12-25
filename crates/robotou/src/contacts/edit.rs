@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Form {
     original: Person,
+    pub discard: bool,
     pub fields: Vec<Draft>,
     pub at: usize,
     pub choices: SuggestionList,
@@ -30,11 +31,21 @@ impl Form {
         }
         Self {
             original: p,
+            discard: false,
             fields,
             relations,
             at: 0,
             choices: Default::default(),
         }
+    }
+    pub fn changed(&self, rows: &[Person]) -> bool {
+        let initial = Self::new(self.original.clone(), rows);
+        self.relations != initial.relations
+            || self
+                .fields
+                .iter()
+                .map(Draft::value)
+                .ne(initial.fields.iter().map(Draft::value))
     }
     pub fn label(&self, index: usize) -> &'static str {
         if index < LABELS.len() {

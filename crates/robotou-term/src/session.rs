@@ -1997,6 +1997,9 @@ struct HostState {
 
 struct HostShared {
     session: String,
+    // A borrowed shell is never created, killed or reconnected by name alone.
+    instance: Option<String>,
+    workspace_root: Option<String>,
     dir: String,
     state: Mutex<HostState>,
     changed: Condvar,
@@ -2170,7 +2173,7 @@ impl TermSession {
         kept_probe: Option<(String, Option<u64>)>,
     ) -> Result<TermSession> {
         if program == HOST_PROGRAM {
-            return TermSession::on_host(name, cwd, size, args, host.cloned());
+            return TermSession::on_host(name, cwd, size, args, host.cloned(), None);
         }
         let size = clamp_size(size);
         let pair = native_pty_system()
@@ -2266,12 +2269,13 @@ impl TermSession {
 
     /// The session `args[0]` on the host, made in `args[1]` when it is not there, shown through
     /// the host's server (see [`use_host`]). The attachment itself runs on its worker.
-    fn on_host(
+    pub(crate) fn on_host(
         name: &str,
         cwd: &Path,
         size: Size,
         args: &[String],
         host: Option<HostDialer>,
+        instance: Option<String>,
     ) -> Result<TermSession> {
         let [session, dir, rest @ ..] = args else {
             anyhow::bail!("{HOST_PROGRAM} needs a session name and a folder");
@@ -2306,6 +2310,9 @@ impl TermSession {
         )));
         let shared = Arc::new(HostShared {
             session: session.clone(),
+            instance,
+            // Only workspace launches carry an identity. Legacy relays may use ".".
+            workspace_root: rest.first().map(|_| dir.clone()),
             dir: dir.clone(),
             state: Mutex::new(HostState {
                 phase: HostPhase::Waiting,
@@ -2430,6 +2437,10 @@ impl TermSession {
 
     pub(crate) fn host_session_name(&self) -> Option<&str> {
         self.host.as_ref().map(|host| host.shared.session.as_str())
+    }
+
+    pub(crate) fn imported_instance(&self) -> Option<&str> {
+        self.host.as_ref()?.shared.instance.as_deref()
     }
 
     pub(crate) fn host_is_shown(&self) -> bool {
@@ -3902,19 +3913,42 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
         shared.finish_closed();
         return;
     }
-    let attached = match client.attach_with_options(
-        &shared.session,
-        &shared.dir,
-        "",
-        size.0,
-        size.1,
-        robotou_server::client::AttachOptions {
-            agent_checkpoint: true,
-            ..Default::default()
-        },
-    ) {
-        Ok(attached) if !client.is_closed() => attached,
-        Ok(attached) => {
+    let opening = if let Some(instance) = &shared.instance {
+        let history = client
+            .can(robotou_server::proto::CAN_SESSION_HISTORY)
+            .then_some(robotou_server::proto::HistoryLimit {
+                max_lines: SCROLLBACK as u32,
+                max_bytes: 256 * 1024,
+            });
+        client
+            .resume(&shared.session, instance, history)
+            .and_then(|(attached, info)| {
+                // Match the daemon's pty_size bounds before allocating the parser.
+                if !(2..=1000).contains(&info.rows) || !(10..=1000).contains(&info.cols) {
+                    attached.detach();
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                Ok((attached, Some(info)))
+            })
+    } else {
+        client
+            .attach_with_options(
+                &shared.session,
+                &shared.dir,
+                "",
+                size.0,
+                size.1,
+                robotou_server::client::AttachOptions {
+                    workspace_root: shared.workspace_root.clone(),
+                    agent_checkpoint: true,
+                    ..Default::default()
+                },
+            )
+            .map(|attached| (attached, None))
+    };
+    let (attached, resume) = match opening {
+        Ok(pair) if !client.is_closed() => pair,
+        Ok((attached, _)) => {
             let cleanup = shared.attachment_failed(
                 id,
                 std::io::Error::new(
@@ -3950,6 +3984,7 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
         integration.lifecycle = None;
     }
     let legacy_snapshot = attached.snapshot_bytes().is_none();
+    let size = resume.as_ref().map_or(size, |info| (info.rows, info.cols));
     match shared.prepare_attachment(id, size, legacy_snapshot) {
         PreparedAttachment::Close(cleanup) => {
             drop(attach_turn);
@@ -3973,6 +4008,9 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
                 let mut parser = lock(&shared.parser);
                 sync.reset();
                 *parser = new_parser(size);
+                if let Some(info) = resume {
+                    seed_host_history(&mut parser, info);
+                }
             }
             *shared.ended.lock().unwrap_or_else(PoisonError::into_inner) = None;
             shared.detached.store(false, Ordering::Relaxed);
@@ -4017,6 +4055,31 @@ fn host_worker(shared: Arc<HostShared>, worker: u64) {
     }
 }
 
+/// Populate only the in-memory scrollback before the screen snapshot. Never interpret
+/// control characters from history as terminal commands, even from a faulty server.
+fn seed_host_history(parser: &mut Parser, info: robotou_server::proto::ResumeInfo) {
+    if info.alternate_screen {
+        parser.process(b"\x1b[?1049h");
+        return;
+    }
+    let Some(history) = info.history.filter(|h| !h.lines.is_empty()) else {
+        return;
+    };
+    let mut budget = 256 * 1024;
+    for mut line in history.lines.into_iter().take(SCROLLBACK) {
+        if line.len() + 1 > budget {
+            break;
+        }
+        budget -= line.len() + 1;
+        line.retain(|c| !c.is_control());
+        parser.process(line.as_bytes());
+        parser.process(b"\r\n");
+    }
+    for _ in 1..info.rows {
+        parser.process(b"\r\n");
+    }
+}
+
 fn close_host_attachment(
     shared: &HostShared,
     client: &robotou_server::Client,
@@ -4027,10 +4090,11 @@ fn close_host_attachment(
     let HostCleanup { mode, turn } = cleanup;
     let turn = turn.unwrap_or_else(|| host_name_turn(client, &shared.session).enqueue());
     let _turn = turn.acquire();
-    let kill = mode == HostClose::Kill
-        || (late
-            && mode == HostClose::Normal
-            && attached.is_some_and(robotou_server::Attached::created));
+    let kill = shared.instance.is_none()
+        && (mode == HostClose::Kill
+            || (late
+                && mode == HostClose::Normal
+                && attached.is_some_and(robotou_server::Attached::created)));
     let wait_for_end = if kill {
         match client.kill(&shared.session) {
             Ok(()) => true,

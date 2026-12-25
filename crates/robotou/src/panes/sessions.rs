@@ -856,6 +856,7 @@ impl Pane for SessionsPane {
             },
             KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
+            KeyCode::Char('h') if self.view.host_heading.is_some() => ctx.run("sessions.host", Vec::new()),
             KeyCode::Char('n') => ctx.run("sessions.devices", Vec::new()),
             KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
             KeyCode::F(5) => ctx.run("sessions.refresh", Vec::new()),
@@ -900,7 +901,10 @@ impl Pane for SessionsPane {
             "forget this workspace's finished jobs",
             "list.key_F",
         ));
-        menu.push(menu_item("w", "other workspaces' jobs", "list.key_o"));
+        menu.push(menu_item("o", "other workspaces' jobs", "list.key_o"));
+        if self.view.host_heading.is_some() {
+            menu.push(menu_item("h", "Add from host", "sessions.host"));
+        }
         menu.push(menu_item("n", "Telnet / Serial", "sessions.devices"));
         menu.push(menu_item("F5", "refresh", "sessions.refresh"));
         menu
@@ -1096,6 +1100,10 @@ impl Pane for SessionsPane {
         };
         keys.iter()
             .copied()
+            .chain(
+                (self.confirm.is_none() && self.view.host_heading.is_some())
+                    .then_some(("h", "Add from host")),
+            )
             .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
@@ -1686,5 +1694,26 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn host_picker_is_only_offered_in_remote_sessions_and_never_while_filtering() {
+        let mut p = pane();
+        let mut ctx = Ctx::new();
+        assert!(p.hints().iter().any(|(key, _)| key == "h"));
+        p.handle_key(key(KeyCode::Char('h')), &mut ctx);
+        assert_eq!(runs(&mut ctx), vec![("sessions.host".into(), vec![])]);
+        p.filtering = true;
+        p.handle_key(key(KeyCode::Char('h')), &mut ctx);
+        assert_eq!(p.filter, "h");
+        assert!(runs(&mut ctx).is_empty());
+        p.filtering = false;
+        p.handle_event(
+            &PaneEvent::Sessions(Arc::new(SessionsView::default())),
+            &mut ctx,
+        );
+        assert!(!p.hints().iter().any(|(key, _)| key == "h"));
+        p.handle_key(key(KeyCode::Char('h')), &mut ctx);
+        assert!(runs(&mut ctx).is_empty());
     }
 }

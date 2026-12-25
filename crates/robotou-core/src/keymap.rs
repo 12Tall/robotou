@@ -326,6 +326,8 @@ impl Keymap {
         for scope in [
             "calendar",
             "todo",
+            "contacts",
+            "memo",
             "files",
             "git",
             "history",
@@ -972,6 +974,8 @@ mod tests {
         for scope in [
             "calendar",
             "todo",
+            "contacts",
+            "memo",
             "files",
             "git",
             "history",

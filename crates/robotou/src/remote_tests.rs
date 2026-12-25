@@ -13350,6 +13350,41 @@ fn ending_a_connecting_host_session_cancels_its_sub_tab() {
 
 #[cfg(unix)]
 #[test]
+fn add_from_host_discovers_unassigned_shells_only_for_the_current_workspace_generation() {
+    let (_link, client, run, _server) = host_with_server("import-picker");
+    let mut app = remote_workspace_app(&scratch("import-local"), &scratch("import-cache"));
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let listed = |a: &mut App| matches!(&a.mode, Mode::HostSessions(p) if p.rows().iter().any(|row|row.contains("foreign-shell")));
+    app.execute("sessions.host", vec![]).unwrap();
+    app.handle_key(press(KeyCode::Esc));
+    assert!(matches!(app.mode, Mode::Normal));
+    client
+        .attach("foreign-shell", &run.to_string_lossy(), "sh", 24, 80)
+        .unwrap()
+        .detach();
+    app.execute("sessions.host", vec![]).unwrap();
+    wait_until(&mut app, "host picker", listed);
+    app.workspace_generation += 1;
+    app.handle_key(press(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(!app.terminal_has("foreign-shell (host)"));
+    app.execute("sessions.host", vec![]).unwrap();
+    app.handle_paste("FOREIGN");
+    wait_until(&mut app, "updated picker", listed);
+    app.handle_key(press(KeyCode::F(5)));
+    wait_until(&mut app, "refreshed picker", listed);
+    let _ = screen_text_sized(&mut app, 32, 10);
+    let saved = app.remote.workspace.as_ref().unwrap().terminals.clone();
+    app.handle_key(press(KeyCode::Enter));
+    wait_until(&mut app, "imported terminal", |a| {
+        a.panes[&a.docks.terminal].host_terminal_shown("foreign-shell (host)")
+    });
+    assert_eq!(app.remote.workspace.as_ref().unwrap().terminals, saved);
+    client.stop().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn sessions_shared_name_keeps_the_attach_key_and_follows_another_client() {
     use ratatui::crossterm::event::{KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
     let (_link, client, run, _server) = host_with_server("sessions-shared-name");

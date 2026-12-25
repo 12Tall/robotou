@@ -1738,7 +1738,7 @@ name still selects the terminal for attach, interrupt and kill. Everyone using t
 server can read and change labels. Keep secrets out of them.
 
 The server stores labels under `workspace-labels-v1` in its private server directory.
-The key combines the original launch directory and the exact attach name. Changing directories
+The key combines the declared workspace root (or original launch directory) and exact attach name. Changing directories
 inside the shell does not change the key. Starting that terminal again in the same workspace
 restores its label after a normal exit or server restart. Sending an empty line or explicitly
 running `robotou server kill dev` removes the saved label. Older servers may keep it in memory
@@ -1749,6 +1749,20 @@ pairs for labeled terminals. `robotou server watch-label dev` prints the initial
 subsequent changes as lines beginning with `display` and a tab. Ignore empty heartbeat lines.
 Legacy five-column output stays unchanged. Protocol clients check `session-labels-v1` in
 the welcome capabilities before using the new control requests.
+
+**Find running terminals from another device.** Run `robotou server workspaces` on the
+host to get JSON for the current account. It includes only workspaces with live terminals.
+Terminals without a declared workspace appear under `unassigned`, including all terminals
+when the daemon only supports the older five-column `robotou server list`.
+
+Desktop workspace terminals declare their root automatically. To do this from a shell,
+use `robotou server attach dev --workspace /work/app --cwd /work/app/src`. The root
+must be an existing absolute directory on the host. The server records it at creation.
+Running `cd`, changing a label or attaching again leaves the association intact.
+
+For a fresh client, [the stdio recovery protocol](architecture/terminal-recovery.md)
+can check a terminal instance and return up to 2,000 rendered history rows (256 KiB).
+Ordinary `server attach` still starts with the current screen.
 
 With the shells kept:
 
@@ -1799,6 +1813,16 @@ the profile to reconnect. Device connections stay out of shell history and
 are never reopened automatically on workspace restore.
 
 ### Terminal sessions
+
+In an SSH workspace, choose **Sessions → Add from host** or run `sessions host`.
+You can also press **h** in Terminal sessions. The host lists running shells from all its
+workspaces and any unassigned shells. Type to filter, press **Ctrl+U** to clear or **F5** to refresh.
+Press **Enter** or double-click to open a shell. **Esc** closes the picker.
+
+The host checks the instance before reconnecting. If a shell was replaced, refresh and select it again.
+Older servers may need an update. The imported tab shares live input with existing clients.
+Closing it leaves the shell running. The list, imported tab and any history returned by the host
+stay in memory only. SSH profiles, layouts and unsaved drafts keep their existing storage settings.
 
 With Terminal focused, use **View → Split right** (Ctrl+Alt+\) or **Split down** (Ctrl+Alt+−).
 Alt+A also accepts `vsplit` or `split`. These commands follow the current keymap.
@@ -4209,7 +4233,8 @@ Use **View → Memos** or **Alt+A** and `memo`. Enable the add-on once when prom
 The left tree groups memos by folder, including **Unfiled**. Click a folder to expand or collapse it.
 Use ↑/↓ to select and ←/→ to fold or enter a folder. Click a memo to preview it on the right.
 Narrow windows show the selected memo at full width. Esc returns through the current view and closes the plugin from its list.
-Use **Organize memo** to assign a folder and comma-separated tags, then **Ctrl+S**.
+Use **Organize memo** to assign a folder and comma-separated tags.
+Move between fields with **Tab** or **Shift+Tab** and save with **Ctrl+S**.
 Use **Manage folders** and **Enter** to filter by a folder or tag. In the folder list, **n** creates,
 **F2** renames and **Delete** then **y** removes the folder while keeping its memos.
 
@@ -4271,7 +4296,9 @@ The visual editor uses the system WebView with bundled Tiptap and KaTeX.
 Keep the workspace open while saving. The workspace holds the database connection and checks the memo revision.
 Use **Ctrl+M** for Markdown source when preserving specialized formatting matters.
 The terminal editor uses Markdown source with a title on the first line.
-Press **F9** to toggle formatting, **Ctrl+S** to save or **Esc** to cancel.
+Use **Preview** or **Ctrl+M** to toggle formatting. If your terminal sends Enter for Ctrl+M, use the button.
+**Home** and **End** move within a line. **Ctrl+Home** and **Ctrl+End** move to the ends of the draft.
+Press **Ctrl+S** to save. After changes, press **Esc** then **y** to discard or **Esc** again to keep editing.
 KaTeX supports mathematical expressions. Full LaTeX documents and custom packages are outside this editor's scope.
 
 ### Automatic sync (experimental)
@@ -4653,11 +4680,15 @@ back-off as plugins.
 ## Address book
 
 Press Alt+A, type `contacts` and enable the plugin when prompted. Press **n** to add a contact,
-**F2** to edit, **Ctrl+F** to search and **Delete** to remove a contact after confirmation.
+**Enter** or **F2** to edit, **Ctrl+F** to search and **F5** to refresh.
+Double-click a contact to edit it. Scroll over the details to read them without changing the selection.
+Press **Delete** then **y** to remove the selected contact and its relationships.
 The name is required. Use a local JPEG or PNG for the avatar. For a company or related person,
 press **Ctrl+Space**, select with arrows, then press **Tab** to accept.
 Use **Add field** for a custom field such as QQ or a license plate, **Add relationship** for a relationship,
-and **Remove pair** to remove the selected pair. **Ctrl+S** saves and **Esc** returns.
+and **Remove pair** to remove the selected pair. **Tab** and **Shift+Tab** move between fields.
+Close suggestions with **Esc** before saving with **Ctrl+S**.
+After changes, press **Esc** then **y** to discard or **Esc** again to keep editing.
 
 With Mail enabled, select a contact with an email address and choose **Write email to contact**.
 The composer uses the current account. Unlock Mail if prompted. Only the recipient is filled in.

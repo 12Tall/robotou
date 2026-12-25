@@ -105,6 +105,11 @@ impl Notebook {
                         && self.layout.list.width == self.layout.width;
                 }
                 self.tree_select(index, !self.tree.sticky.pinned(slot));
+                if ctx.double_click()
+                    && matches!(self.tree.nodes.get(index), Some(tree::Node::Memo(_)))
+                {
+                    return self.press(K::Enter);
+                }
             }
             _ => return Handled::No,
         }
@@ -121,15 +126,18 @@ impl Notebook {
         let muted = Style::default().fg(Color::Rgb(143, 166, 190));
         let row = |x, y, w| Rect::new(area.x + x, area.y + y, w, 1);
         let width = area.width;
-        let mut header = Line::from(vec![
-            Span::styled(format!("  {}  {}  ", tr("Memos"), self.rows.len()), accent),
-            Span::styled("Markdown  ·  LaTeX", muted),
-        ]);
+        let mut header = Line::from(vec![Span::styled(
+            format!("  {}  {}  ", tr("Memos"), self.rows.len()),
+            accent,
+        )]);
         if !self.filter.is_empty() {
             header.push_span(Span::styled(
                 format!("   {}  {}", tr("Find"), self.filter),
                 accent,
             ));
+        }
+        if self.filter.is_empty() && width >= 36 {
+            header.push_span(Span::styled("Markdown  ·  LaTeX", muted));
         }
         header.render(row(0, 0, width), buf);
         let (mut x, mut y) = (0, 1);
@@ -157,7 +165,7 @@ impl Notebook {
                 x = 0;
                 y += 1;
             }
-            if y >= area.height.saturating_sub(1) {
+            if y > (if area.height >= 8 { 2 } else { 1 }) || y >= area.height.saturating_sub(1) {
                 break;
             }
             part.render(row(x, y, w), buf);
@@ -169,10 +177,12 @@ impl Notebook {
             return;
         }
         if !self.note.is_empty() || self.rows.is_empty() {
-            let message = if self.note.is_empty() {
-                tr("No memos found · n New or Ctrl+F Find")
-            } else {
+            let message = if !self.note.is_empty() {
                 &self.note
+            } else if !self.filter.is_empty() || self.folder.is_some() || !self.tag.is_empty() {
+                tr("No memos found · Esc Clear filter · n New")
+            } else {
+                tr("No memos found · n New or Ctrl+F Find")
             };
             Line::styled(message, Style::default().fg(Color::Yellow)).render(row(0, y, width), buf);
             y += 1;
@@ -246,7 +256,7 @@ impl Notebook {
         let Some((key, text)) = &self.preview else {
             return;
         };
-        let start = (left + 2).min(width);
+        let start = if left == 0 { 0 } else { (left + 2).min(width) };
         let w = width - start;
         if w == 0 {
             return;

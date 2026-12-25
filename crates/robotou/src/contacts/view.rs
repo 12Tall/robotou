@@ -60,6 +60,8 @@ fn qr(code: &qrcode::QrCode, area: Rect, buf: &mut Buffer) {
 impl Book {
     pub(super) fn draw(&mut self, a: Rect, b: &mut Buffer) {
         self.hits.clear();
+        self.detail = Rect::default();
+        self.max = 0;
         if a.width < 3 || a.height < 3 {
             return;
         }
@@ -68,25 +70,39 @@ impl Book {
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD);
         let on = Style::default().fg(Color::Black).bg(Color::Cyan);
-        let body = Rect::new(a.x, a.y + 1, a.width, a.height - 2);
-        let h = body.height as usize;
-        let mut x = 0;
+        let mut x = 0u16;
+        let mut bar_y = a.y;
+        let max_bar_y = if a.height >= 6 { a.y + 1 } else { a.y };
         let mut button = |title: &str, key: KeyEvent| {
             let text = format!(" {} ", tr(title));
-            let len = (cells::width(&text) as u16).min(a.width.saturating_sub(x));
-            if len > 0 {
+            let full = cells::width(&text) as u16;
+            if x > 0 && x + full > a.width && bar_y < max_bar_y {
+                x = 0;
+                bar_y += 1;
+            }
+            let len = full;
+            if x + len <= a.width {
                 b.set_stringn(
                     a.x + x,
-                    a.y,
+                    bar_y,
                     text,
                     len as usize,
                     Style::default().bg(Color::DarkGray).fg(Color::White),
                 );
-                self.hits.push((Rect::new(x, 0, len, 1), Hit::Key(key)));
+                self.hits
+                    .push((Rect::new(x, bar_y - a.y, len, 1), Hit::Key(key)));
                 x += len + 1;
             }
         };
         match &mut self.mode {
+            Mode::Edit(f) if f.discard => {
+                button("Cancel", K::Esc.into());
+                button("Discard", K::Char('y').into());
+            }
+            Mode::Edit(f) if f.choices.is_open() => {
+                button("apply", K::Tab.into());
+                button("Close", K::Esc.into());
+            }
             Mode::Edit(f) => {
                 button("Save", KeyEvent::new(K::Char('s'), M::CONTROL));
                 button("Cancel", K::Esc.into());
@@ -95,6 +111,34 @@ impl Book {
                 if f.at >= LABELS.len() {
                     button("Remove pair", KeyEvent::new(K::Delete, M::CONTROL));
                 }
+            }
+            Mode::Search(_) => {
+                button("Find", K::Enter.into());
+                button("Cancel", K::Esc.into());
+            }
+            Mode::Delete(_) => {
+                button("Cancel", K::Esc.into());
+                button("Delete", K::Char('y').into());
+            }
+            Mode::Browse => {
+                button("New contact", K::Char('n').into());
+                button("Find", KeyEvent::new(K::Char('f'), M::CONTROL));
+                if !self.visible.is_empty() {
+                    button("Edit", K::F(2).into());
+                    button("Delete", K::Delete.into());
+                }
+            }
+        }
+        let top = bar_y + 1;
+        let body = Rect::new(a.x, top, a.width, a.bottom().saturating_sub(top + 1));
+        let h = body.height as usize;
+        match &mut self.mode {
+            Mode::Edit(f) if f.discard => {
+                Paragraph::new(tr("Discard unsaved changes? y discard · Esc keep editing"))
+                    .wrap(Wrap { trim: false })
+                    .render(body, b);
+            }
+            Mode::Edit(f) => {
                 let first = (f.at + 1).saturating_sub(h);
                 let col = (a.width / 3).min(19);
                 let mut field = Rect::default();
@@ -115,7 +159,15 @@ impl Book {
                     } else {
                         cells::cut(&d.value(), w as usize)
                     };
-                    b.set_stringn(a.x + col, y, text, w as usize, Style::default());
+                    let value_style = if active {
+                        Style::default().bg(Color::DarkGray).fg(Color::White)
+                    } else {
+                        Style::default()
+                    };
+                    if active {
+                        b.set_style(Rect::new(a.x + col, y, w, 1), value_style);
+                    }
+                    b.set_stringn(a.x + col, y, text, w as usize, value_style);
                     if active {
                         field = Rect::new(a.x + col, y, w, 1);
                         if f.dropdown() {
@@ -128,26 +180,16 @@ impl Book {
                 f.choices.render(body, field, (a.x, a.y), b);
             }
             Mode::Search(d) => {
-                button("Find", K::Enter.into());
-                button("Cancel", K::Esc.into());
                 b.set_stringn(a.x, body.y, d.prompt(a.width), width, accent);
             }
-            Mode::Delete => {
-                button("Cancel", K::Esc.into());
-                button("Delete", K::Char('y').into());
-                if let Some(p) = self.current() {
+            Mode::Delete(target) => {
+                if let Some(p) = self.people.iter().find(|p| p.key == Some(*target)) {
                     Paragraph::new(t!("Delete {name} and all relationships?", name = p.label()))
                         .wrap(Wrap { trim: false })
                         .render(body, b);
                 }
             }
             Mode::Browse => {
-                button("New contact", K::Char('n').into());
-                button("Find", KeyEvent::new(K::Char('f'), M::CONTROL));
-                if !self.visible.is_empty() {
-                    button("Edit", K::F(2).into());
-                    button("Delete", K::Delete.into());
-                }
                 let mut list = (a.width / 3).min(38);
                 if graphics::cell_size().is_none() {
                     if let Some(code) = &self.qr {
@@ -191,13 +233,15 @@ impl Book {
                         .push((Rect::new(0, y - a.y, list, 1), Hit::Row(i)));
                 }
                 if self.visible.is_empty() {
-                    b.set_stringn(
-                        a.x,
-                        body.y,
-                        tr("No contacts here. Press n to add one."),
-                        width,
-                        accent,
-                    );
+                    let msg = if self.filter.is_empty() {
+                        tr("No contacts here. Press n to add one.")
+                    } else {
+                        tr("No matching contacts · Esc clear filter · n new")
+                    };
+                    Paragraph::new(msg)
+                        .style(accent)
+                        .wrap(Wrap { trim: false })
+                        .render(body, b);
                 } else {
                     let mut detail = if wide {
                         Rect::new(a.x + list + 1, body.y, a.width - list - 1, body.height)
@@ -209,6 +253,8 @@ impl Book {
                             body.height - count as u16,
                         )
                     };
+                    self.detail =
+                        Rect::new(detail.x - a.x, detail.y - a.y, detail.width, detail.height);
                     let p = &self.people[self.visible[self.selected]];
                     if wide {
                         for y in body.y..body.bottom() {
@@ -271,39 +317,41 @@ impl Book {
                             detail.height -= 4;
                         }
                     }
-                    if detail.height == 0 {
-                        return;
-                    }
-                    b.set_stringn(detail.x, detail.y, p.label(), detail.width as usize, accent);
-                    detail.y += 1;
-                    detail.height -= 1;
-                    let mut lines = Vec::new();
-                    for (label, v) in LABELS.iter().zip(&p.fields).skip(1) {
-                        if !v.is_empty() {
-                            lines.push(format!("{}  {v}", tr(label)));
+                    if detail.height > 0 {
+                        b.set_stringn(detail.x, detail.y, p.label(), detail.width as usize, accent);
+                        detail.y += 1;
+                        detail.height -= 1;
+                        let mut lines = Vec::new();
+                        for (label, v) in LABELS.iter().zip(&p.fields).skip(1) {
+                            if !v.is_empty() {
+                                lines.push(format!("{}  {v}", tr(label)));
+                            }
                         }
-                    }
-                    for (label, v) in &p.extras {
-                        lines.push(format!("{label}  {v}"));
-                    }
-                    for (peer, rel) in &p.links {
-                        if let Some(other) = self.people.iter().find(|other| other.id() == *peer) {
-                            lines.push(format!("→ {rel} · {}", other.label()));
+                        for (label, v) in &p.extras {
+                            lines.push(format!("{label}  {v}"));
                         }
-                    }
-                    for other in &self.people {
-                        for (_, rel) in other.links.iter().filter(|(id, _)| *id == p.id()) {
-                            lines.push(format!("← {rel} · {}", other.label()));
+                        for (peer, rel) in &p.links {
+                            if let Some(other) =
+                                self.people.iter().find(|other| other.id() == *peer)
+                            {
+                                lines.push(format!("→ {rel} · {}", other.label()));
+                            }
                         }
+                        for other in &self.people {
+                            for (_, rel) in other.links.iter().filter(|(id, _)| *id == p.id()) {
+                                lines.push(format!("← {rel} · {}", other.label()));
+                            }
+                        }
+                        let detail_text =
+                            Paragraph::new(lines.join("\n")).wrap(Wrap { trim: false });
+                        self.max = detail_text
+                            .line_count(detail.width.max(1))
+                            .saturating_sub(detail.height as usize);
+                        self.offset = self.offset.min(self.max);
+                        detail_text
+                            .scroll((self.offset as u16, 0))
+                            .render(detail, b);
                     }
-                    let detail_text = Paragraph::new(lines.join("\n")).wrap(Wrap { trim: false });
-                    self.max = detail_text
-                        .line_count(detail.width.max(1))
-                        .saturating_sub(detail.height as usize);
-                    self.offset = self.offset.min(self.max);
-                    detail_text
-                        .scroll((self.offset as u16, 0))
-                        .render(detail, b);
                 }
             }
         }
@@ -311,21 +359,40 @@ impl Book {
             self.note.clone()
         } else {
             match &self.mode {
-                Mode::Edit(f) if f.dropdown() => {
-                    t!("Ctrl+Space suggestions · Tab accept · Esc back")
-                }
-                Mode::Edit(_) => t!("Tab next · Ctrl+S save · Esc cancel"),
-                Mode::Browse => format!(
-                    "{}  {}  {}  {}",
-                    self.visible.len(),
-                    tr("Address book"),
-                    self.filter,
-                    if self.current().is_some() {
-                        tr("vCard · Excludes notes, avatar, custom fields and relationships")
+                Mode::Edit(f) if f.discard => String::new(),
+                Mode::Edit(f) => {
+                    let label = tr(f.label(f.at));
+                    let current = f.at + 1;
+                    let total = f.fields.len();
+                    if f.at == 0 {
+                        t!(
+                            "{current}/{total}  {label} · Required",
+                            current,
+                            total,
+                            label
+                        )
                     } else {
-                        ""
+                        format!("{current}/{total}  {label}")
                     }
-                ),
+                }
+                Mode::Browse => {
+                    let filter = if self.filter.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} {}  ", tr("Find"), self.filter)
+                    };
+                    format!(
+                        "{}  {}  {}{}",
+                        self.visible.len(),
+                        tr("Address book"),
+                        filter,
+                        if self.current().is_some() {
+                            tr("vCard · Excludes notes, avatar, custom fields and relationships")
+                        } else {
+                            ""
+                        }
+                    )
+                }
                 _ => String::new(),
             }
         };

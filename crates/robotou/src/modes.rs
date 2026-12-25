@@ -27,6 +27,7 @@ pub enum Mode {
     Ports(crate::ports::PortsState),
     Lsp(Box<crate::lsp::manage::Manager>),
     SessionLabel(Box<crate::term_sessions::labels::Editor>),
+    HostSessions(Box<crate::term_sessions::import::Picker>),
     Devices(Box<crate::device_sessions::Picker>),
     Quark(Box<crate::quark::Picker>),
     Usb(crate::usb::Picker),
@@ -62,6 +63,7 @@ impl Mode {
             Mode::Ports(_) => "PORTS",
             Mode::Lsp(_) => "LSP",
             Mode::SessionLabel(_) => "Display name",
+            Mode::HostSessions(_) => "Add from host",
             Mode::Devices(_) => "Telnet / Serial",
             Mode::Quark(_) => "Quark Drive",
             Mode::Usb(_) => "USB",
@@ -250,6 +252,7 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
+            Mode::HostSessions(_) => vec![("Enter", "Add from host"), ("F5", "refresh")],
             Mode::Devices(state) => return state.keys(),
             Mode::Quark(state) => return state.keys(),
             Mode::Usb(state) if state.sharing_active() => {

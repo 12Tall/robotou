@@ -41,7 +41,7 @@ enum Mode {
     #[default]
     Browse,
     Search(Draft),
-    Delete,
+    Delete(personal::Key),
     Edit(Box<Form>),
 }
 #[derive(Clone, Copy)]
@@ -64,6 +64,7 @@ struct Book {
     mode: Mode,
     note: String,
     hits: Vec<(Rect, Hit)>,
+    detail: Rect,
     offset: usize,
     max: usize,
 }
@@ -196,6 +197,12 @@ impl Book {
         {
             return Ok(Handled::Yes);
         }
+        if key.kind == KeyEventKind::Repeat && key.modifiers.intersects(M::CONTROL | M::ALT) {
+            return Ok(Handled::Yes);
+        }
+        if key.kind == KeyEventKind::Repeat && matches!(&self.mode, Mode::Edit(f) if f.discard) {
+            return Ok(Handled::Yes);
+        }
         if key.kind == KeyEventKind::Repeat
             && !matches!(self.mode, Mode::Edit(_) | Mode::Search(_))
             && !matches!(code, K::Up | K::Down)
@@ -209,6 +216,7 @@ impl Book {
             return Ok(Handled::No);
         }
         self.note.clear();
+        let target = self.current().and_then(|p| p.key);
         let id = self.current().map_or(0, Person::id);
         match &mut self.mode {
             Mode::Browse => match code {
@@ -231,7 +239,11 @@ impl Book {
                     )))
                 }
                 K::F(5) => self.refresh(id)?,
-                K::Delete if id != 0 && !ctrl => self.mode = Mode::Delete,
+                K::Delete if !ctrl => {
+                    if let Some(key) = target {
+                        self.mode = Mode::Delete(key);
+                    }
+                }
                 _ => return Ok(Handled::No),
             },
             Mode::Search(d) => match code {
@@ -245,19 +257,26 @@ impl Book {
                 _ if !ctrl => d.edit(code)?,
                 _ => (),
             },
-            Mode::Delete => match code {
+            Mode::Delete(target) => match code {
                 K::Esc | K::Char('n') => self.mode = Mode::Browse,
                 K::Char('y') => {
-                    if let Some(k) = self.current().and_then(|p| p.key) {
-                        store::delete(self.db.as_ref().unwrap(), k)?;
-                    }
+                    store::delete(
+                        self.db.as_ref().context(tr("Address book unavailable"))?,
+                        *target,
+                    )?;
                     self.mode = Mode::Browse;
                     self.refresh(0)?;
                 }
                 _ => (),
             },
             Mode::Edit(form) => {
-                if suggest::save_key(&key) {
+                if form.discard {
+                    match code {
+                        K::Char('y') if key.kind == KeyEventKind::Press => self.mode = Mode::Browse,
+                        K::Esc | K::Char('n') => form.discard = false,
+                        _ => (),
+                    }
+                } else if suggest::save_key(&key) {
                     if form.choices.is_open() {
                         form.choices.close();
                         return Ok(Handled::Yes);
@@ -276,7 +295,11 @@ impl Book {
                         _ => (),
                     }
                 } else if code == K::Esc && !form.choices.is_open() {
-                    self.mode = Mode::Browse;
+                    if form.changed(&self.people) {
+                        form.discard = true;
+                    } else {
+                        self.mode = Mode::Browse;
+                    }
                 } else {
                     form.key(key, &self.people)?;
                 }
@@ -302,33 +325,55 @@ impl Pane for Book {
     fn title(&self) -> String {
         t!("Address book")
     }
+    fn unsaved_files(&self) -> Vec<String> {
+        if matches!(&self.mode, Mode::Edit(f) if f.changed(&self.people)) {
+            vec![t!("Address book")]
+        } else {
+            Vec::new()
+        }
+    }
     fn wants_esc(&self) -> bool {
         !matches!(self.mode, Mode::Browse) || !self.filter.is_empty()
     }
     fn hints(&self) -> Vec<(String, String)> {
-        let items: &[(&str, &str)] = match &self.mode {
-            Mode::Browse => &[
-                ("n", "New contact"),
-                ("F2", "Edit"),
-                ("Ctrl+F", "Find"),
-                ("Delete", "Delete"),
-                ("F5", "refresh"),
-            ],
-            Mode::Edit(f) if f.choices.is_open() => {
-                &[("↑↓", "Select"), ("Tab", "apply"), ("Esc", "cancel")]
+        match &self.mode {
+            Mode::Browse if self.visible.is_empty() => {
+                let mut items = vec![("n", "New contact"), ("Ctrl+F", "Find"), ("F5", "refresh")];
+                if !self.filter.is_empty() {
+                    items.push(("Esc", "Clear filter"));
+                }
+                items
             }
-            Mode::Edit(_) => &[
+            Mode::Browse => {
+                let mut items = vec![
+                    ("n", "New contact"),
+                    ("Enter", "Edit"),
+                    ("Ctrl+F", "Find"),
+                    ("Delete", "Delete"),
+                    ("F5", "refresh"),
+                ];
+                if !self.filter.is_empty() {
+                    items.push(("Esc", "Clear filter"));
+                }
+                items
+            }
+            Mode::Edit(f) if f.discard => vec![("y", "Discard"), ("Esc", "cancel")],
+            Mode::Edit(f) if f.choices.is_open() => {
+                vec![("↑↓", "Select"), ("Tab", "apply"), ("Esc", "Close")]
+            }
+            Mode::Edit(f) if f.dropdown() => vec![
                 ("Ctrl+S", "Save"),
+                ("Tab", "Next"),
                 ("Ctrl+Space", "Suggestions"),
                 ("Esc", "cancel"),
             ],
-            Mode::Delete => &[("y", "Delete"), ("Esc", "cancel")],
-            Mode::Search(_) => &[("Enter", "Find"), ("Esc", "cancel")],
-        };
-        items
-            .iter()
-            .map(|(k, v)| (k.to_string(), tr(v).into()))
-            .collect()
+            Mode::Edit(_) => vec![("Ctrl+S", "Save"), ("Tab", "Next"), ("Esc", "cancel")],
+            Mode::Delete(_) => vec![("y", "Delete"), ("Esc", "cancel")],
+            Mode::Search(_) => vec![("Enter", "Find"), ("Esc", "cancel")],
+        }
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), tr(v).into()))
+        .collect()
     }
     fn menu(&self) -> Vec<robotou_core::MenuItem> {
         let items: &[(&str, &str)] = match &self.mode {
@@ -340,7 +385,7 @@ impl Pane for Book {
             {
                 &[("Write email to contact", "contacts.email")]
             }
-            Mode::Edit(_) => &[
+            Mode::Edit(f) if !f.discard && !f.choices.is_open() => &[
                 ("Add field", "contacts.field"),
                 ("Add relationship", "contacts.relationship"),
                 ("Remove pair", "contacts.remove"),
@@ -425,7 +470,7 @@ impl Pane for Book {
         self.press(k)
     }
     fn popup_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if self.wants_esc() || k == KeyEvent::new(K::Char('f'), M::CONTROL) {
+        if !matches!(self.mode, Mode::Browse) || (self.wants_esc() && k.code == K::Esc) {
             self.handle_key(k, ctx)
         } else {
             Handled::No
@@ -433,6 +478,7 @@ impl Pane for Book {
     }
     fn popup_paste(&mut self, text: &str, _: &mut Ctx) -> Handled {
         let d = match &mut self.mode {
+            Mode::Edit(f) if f.discard => return Handled::Yes,
             Mode::Edit(f) => {
                 f.choices.close();
                 &mut f.fields[f.at]
@@ -455,7 +501,7 @@ impl Pane for Book {
         }
         false
     }
-    fn handle_mouse(&mut self, ev: MouseEvent, _: &mut Ctx) -> Handled {
+    fn handle_mouse(&mut self, ev: MouseEvent, ctx: &mut Ctx) -> Handled {
         if let Mode::Edit(f) = &mut self.mode {
             if f.choices.is_open() {
                 let action = f.choices.mouse(&ev);
@@ -465,6 +511,19 @@ impl Pane for Book {
             }
         }
         match ev.kind {
+            Mouse::ScrollUp | Mouse::ScrollDown if !matches!(self.mode, Mode::Browse) => {
+                Handled::Yes
+            }
+            Mouse::ScrollUp | Mouse::ScrollDown
+                if self.detail.contains((ev.column, ev.row).into()) =>
+            {
+                self.offset = if ev.kind == Mouse::ScrollUp {
+                    self.offset.saturating_sub(3)
+                } else {
+                    (self.offset + 3).min(self.max)
+                };
+                Handled::Yes
+            }
             Mouse::ScrollUp => self.press(K::Up.into()),
             Mouse::ScrollDown => self.press(K::Down.into()),
             Mouse::Down(MouseButton::Left) => {
@@ -476,7 +535,12 @@ impl Pane for Book {
                 {
                     match hit {
                         Hit::Key(k) => return self.press(k),
-                        Hit::Row(i) => self.choose(i),
+                        Hit::Row(i) => {
+                            self.choose(i);
+                            if ctx.double_click() {
+                                return self.press(K::Enter.into());
+                            }
+                        }
                         Hit::Field(i) => {
                             if let Mode::Edit(f) = &mut self.mode {
                                 f.focus(i);

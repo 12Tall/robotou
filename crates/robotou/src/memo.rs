@@ -16,7 +16,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
+    widgets::{Paragraph, Widget, Wrap},
 };
 use robotou_addon_api::{AddonId, Registry, ViewId};
 use robotou_core::{i18n::tr, t, Ctx, Handled, Pane, PaneKind, ScrollbarRegion};
@@ -109,8 +109,34 @@ impl Input {
                 }
             }
             K::Right if !self.right.is_empty() => self.left.push(self.right.remove(0)),
-            K::Home => self.right.insert_str(0, &std::mem::take(&mut self.left)),
-            K::End => self.left.push_str(&std::mem::take(&mut self.right)),
+            K::Home | K::End | K::Up | K::Down => {
+                let start = self.left.rfind('\n').map_or(0, |i| i + 1);
+                let column = self.left[start..].chars().count();
+                let end = self.right.find('\n').unwrap_or(self.right.len());
+                let at_column = |line: &str| {
+                    line.char_indices()
+                        .nth(column)
+                        .map_or(line.len(), |(i, _)| i)
+                };
+                match k {
+                    K::Home => self.right.insert_str(0, &self.left.split_off(start)),
+                    K::End => self.left.extend(self.right.drain(..end)),
+                    K::Up if start > 0 => {
+                        let prev = self.left[..start - 1]
+                            .rsplit('\n')
+                            .next()
+                            .unwrap_or_default();
+                        let target = start - 1 - prev.len() + at_column(prev);
+                        self.right.insert_str(0, &self.left.split_off(target));
+                    }
+                    K::Down if end < self.right.len() => {
+                        let next = self.right[end + 1..].split('\n').next().unwrap_or_default();
+                        let target = end + 1 + at_column(next);
+                        self.left.extend(self.right.drain(..target));
+                    }
+                    _ => (),
+                }
+            }
             _ => (),
         }
     }
@@ -313,6 +339,9 @@ impl Notebook {
             return self.organize(k);
         }
         if self.discard {
+            if !matches!(k, K::Char('y' | 'n') | K::Esc) {
+                return Ok(());
+            }
             if k == K::Char('y') {
                 self.mode = Mode::Browse;
                 self.refresh();
@@ -466,7 +495,15 @@ impl Pane for Notebook {
             return Vec::new();
         }
         [
-            ("Enter", "Edit memo", "memo.edit"),
+            (
+                if self.rich.link().is_some() {
+                    ""
+                } else {
+                    "Enter"
+                },
+                "Edit memo",
+                "memo.edit",
+            ),
             ("Space", "Toggle memo preview", "memo.preview"),
             ("", "Linked tasks and events", "memo.related"),
             ("", "Create task from memo title", "memo.task"),
@@ -494,40 +531,124 @@ impl Pane for Notebook {
         .collect()
     }
     fn hints(&self) -> Vec<(String, String)> {
-        let keys: &[(&str, &str)] = match self.mode {
-            Mode::Browse => &[
-                ("n", "new"),
-                ("Enter", "Edit memo"),
-                ("Space", "Toggle memo preview"),
-                ("PgUp/PgDn", "Scroll preview"),
-                ("Ctrl+F", "Find"),
-                ("F5", "refresh"),
-                ("Delete", "Delete"),
+        let filtered = !self.filter.is_empty() || self.folder.is_some() || !self.tag.is_empty();
+        match &self.mode {
+            Mode::Browse if self.rows.is_empty() => {
+                let mut keys = vec![("n", "new"), ("Ctrl+F", "Find"), ("F5", "refresh")];
+                if filtered {
+                    keys.push(("Esc", "Clear filter"));
+                }
+                keys
+            }
+            Mode::Browse if self.tree.heading.is_some() => {
+                let mut keys = vec![
+                    ("Enter", "Toggle folder"),
+                    ("←→", "Folders"),
+                    ("n", "new"),
+                    ("Ctrl+F", "Find"),
+                    ("F5", "refresh"),
+                ];
+                if filtered {
+                    keys.push(("Esc", "Clear filter"));
+                }
+                keys
+            }
+            Mode::Browse => {
+                let mut keys = vec![
+                    ("n", "new"),
+                    (
+                        "Enter",
+                        if self.rich.link().is_some() {
+                            "Open link"
+                        } else {
+                            "Edit memo"
+                        },
+                    ),
+                    ("Space", "Toggle memo preview"),
+                    ("PgUp/PgDn", "Scroll preview"),
+                    ("Ctrl+F", "Find"),
+                    ("F5", "refresh"),
+                    ("Delete", "Delete"),
+                ];
+                if self.rich.has_links() {
+                    keys.push(("Tab", "Select link"));
+                }
+                if self.rich.link().is_some() {
+                    keys.push(("Esc", "Clear selection"));
+                } else if self.expanded {
+                    keys.push(("Esc", "List"));
+                } else if filtered {
+                    keys.push(("Esc", "Clear filter"));
+                }
+                keys
+            }
+            Mode::Related(_) => vec![("Enter", "Open"), ("Esc", "cancel")],
+            Mode::Delete(_) => vec![("y", "Delete"), ("Esc", "cancel")],
+            Mode::Organize(p) => p.hints(),
+            Mode::Source(..) if self.discard => vec![("y", "Discard"), ("Esc", "cancel")],
+            Mode::Source(..) => vec![
+                ("Ctrl+S", "Save"),
+                (
+                    "Ctrl+M",
+                    if self.raw {
+                        "Preview"
+                    } else {
+                        "Markdown source"
+                    },
+                ),
+                ("Esc", "cancel"),
             ],
-            Mode::Related(_) => &[("Enter", "Open"), ("Esc", "cancel")],
-            Mode::Delete(_) => &[("y", "Delete"), ("Esc", "cancel")],
-            Mode::Organize(_) => &[("Enter", "apply"), ("Esc", "cancel")],
-            Mode::Source(..) => &[("Ctrl+S", "Save"), ("Esc", "cancel")],
-            Mode::Find(_) => &[("Enter", "apply"), ("Esc", "cancel")],
-        };
-        let mut hints: Vec<_> = keys
-            .iter()
-            .map(|(k, l)| (k.to_string(), tr(l).into()))
-            .collect();
-        if matches!(self.mode, Mode::Browse) && self.rich.has_links() {
-            hints.insert(0, ("Tab / Enter".into(), t!("Select / open link")));
+            Mode::Find(_) => vec![("Enter", "apply"), ("Esc", "cancel")],
         }
-        hints
+        .into_iter()
+        .map(|(k, l)| (k.to_string(), tr(l).into()))
+        .collect()
     }
     fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
-        if k.kind == KeyEventKind::Repeat && matches!(k.code, K::Esc | K::Enter | K::F(_)) {
+        if k.kind == KeyEventKind::Repeat
+            && (k.modifiers.intersects(M::CONTROL | M::ALT)
+                || matches!(k.code, K::Esc | K::Enter | K::F(_))
+                || matches!(self.mode, Mode::Delete(_))
+                || self.discard)
+        {
             return Handled::Yes;
         }
         if k.kind == KeyEventKind::Release {
             return Handled::No;
         }
+        if k.kind == KeyEventKind::Repeat
+            && matches!(&self.mode, Mode::Organize(p) if !p.is_typing())
+            && !matches!(k.code, K::Up | K::Down)
+        {
+            return Handled::Yes;
+        }
         if matches!(self.mode, Mode::Related(_)) {
             return self.related_key(k, ctx);
+        }
+        // F9 and F10 identify toolbar actions internally. Physical keys belong to the debugger.
+        if matches!(k.code, K::F(9 | 10)) {
+            return Handled::No;
+        }
+        if self.discard {
+            if k.modifiers.is_empty() {
+                return self.press(k.code);
+            }
+            return Handled::Yes;
+        }
+        if k.modifiers == M::CONTROL {
+            if let Mode::Source(_, input) = &mut self.mode {
+                match k.code {
+                    K::Home => {
+                        input.right.insert_str(0, &std::mem::take(&mut input.left));
+                        return Handled::Yes;
+                    }
+                    K::End => {
+                        input.left.push_str(&std::mem::take(&mut input.right));
+                        return Handled::Yes;
+                    }
+                    _ => (),
+                }
+            }
         }
         if k.code == K::Char('m')
             && k.modifiers == M::CONTROL
@@ -588,16 +709,21 @@ impl Pane for Notebook {
         self.press(k.code)
     }
     fn popup_key(&mut self, k: KeyEvent, c: &mut Ctx) -> Handled {
-        if self.wants_esc() {
+        if !matches!(self.mode, Mode::Browse) || (self.wants_esc() && k.code == K::Esc) {
             self.handle_key(k, c)
         } else {
             Handled::No
         }
     }
     fn popup_paste(&mut self, s: &str, _: &mut Ctx) -> Handled {
+        if self.discard {
+            return Handled::Yes;
+        }
         match &mut self.mode {
             Mode::Organize(panel) => panel.paste(s),
-            Mode::Source(_, i) => i.left.push_str(s),
+            Mode::Source(_, i) => i
+                .left
+                .push_str(&s.replace("\r\n", "\n").replace('\r', "\n")),
             Mode::Find(i) => i.left.extend(s.chars().filter(|c| !c.is_control())),
             _ => return Handled::No,
         }
@@ -752,14 +878,12 @@ impl Pane for Notebook {
     }
     fn render(&mut self, area: Rect, buf: &mut Buffer, _: bool, _: &mut Vec<ScrollbarRegion>) {
         let accent = Style::default().fg(Color::LightCyan);
-        let mut lines = vec![Line::styled(
-            format!(
-                "  {}   /   Markdown  ·  LaTeX      {}",
-                tr("Memos"),
-                self.rows.len()
-            ),
-            accent,
-        )];
+        let title = match self.mode {
+            Mode::Source(None, _) => tr("New memo"),
+            Mode::Source(Some(_), _) => tr("Edit memo"),
+            _ => tr("Memos"),
+        };
+        let mut lines = vec![Line::styled(title, accent)];
         let actions: &[(K, &str)] = match &mut self.mode {
             Mode::Related(list) => return list.draw(area, buf),
             Mode::Browse => return self.browse(area, buf),
@@ -784,7 +908,11 @@ impl Pane for Notebook {
         let mut bar = Line::default();
         for &(k, label) in actions {
             let part = Span::styled(
-                format!(" {} ", tr(label)),
+                if area.width < 18 {
+                    tr(label).to_string()
+                } else {
+                    format!(" {} ", tr(label))
+                },
                 Style::default().bg(Color::Rgb(33, 50, 69)),
             );
             let x = bar.width() as u16;
@@ -796,16 +924,20 @@ impl Pane for Notebook {
             bar.push_span(" ");
         }
         lines.push(bar);
-        lines.push(Line::styled(
-            self.note.clone(),
-            Style::default().fg(Color::Yellow),
-        ));
+        if !self.note.is_empty() {
+            lines.push(Line::styled(
+                self.note.clone(),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         match &self.mode {
             Mode::Source(_, i) => {
-                lines.push(Line::styled(
-                    tr("First line is the title · Markdown below"),
-                    accent,
-                ));
+                if area.height > 5 && self.note.is_empty() {
+                    lines.push(Line::styled(
+                        tr("First line is the title · Markdown below"),
+                        accent,
+                    ));
+                }
                 let width = area.width.max(1) as usize;
                 let render = if self.raw {
                     robotou_agent::markdown::plain
@@ -817,7 +949,8 @@ impl Pane for Notebook {
                     .iter()
                     .position(|r| r.to_string().contains('▏'))
                     .unwrap_or(0);
-                let skip = (head + 1).saturating_sub(usize::from(area.height.saturating_sub(4)));
+                let skip =
+                    (head + 1).saturating_sub(usize::from(area.height).saturating_sub(lines.len()));
                 lines.extend(rows.into_iter().skip(skip));
             }
             Mode::Delete(_) => {
@@ -831,7 +964,19 @@ impl Pane for Notebook {
             Mode::Find(i) => lines.push(Line::raw(format!("{}   {}", tr("Find"), i.shown()))),
             Mode::Related(_) | Mode::Browse | Mode::Organize(_) => unreachable!(),
         }
-        Paragraph::new(lines).render(area, buf);
+        if matches!(self.mode, Mode::Source(..)) {
+            Paragraph::new(lines).render(area, buf);
+        } else {
+            // Keep toolbar hit rectangles aligned even when the title is clipped.
+            let body = lines.split_off(2);
+            Paragraph::new(lines).render(area, buf);
+            if area.height > 2 {
+                Paragraph::new(body).wrap(Wrap { trim: false }).render(
+                    Rect::new(area.x, area.y + 2, area.width, area.height - 2),
+                    buf,
+                );
+            }
+        }
     }
 }
 
@@ -1192,6 +1337,63 @@ mod tests {
         p.press(K::Delete);
         p.press(K::Char('y'));
         assert!(p.rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_navigation_discard_and_shortcuts_keep_a_single_save_path() -> Result<()> {
+        let mut p = notebook();
+        let mut ctx = Ctx::new();
+        p.source(None)?;
+        let compact = Rect::new(2, 1, 12, 6);
+        p.render(compact, &mut Buffer::empty(compact), true, &mut vec![]);
+        assert!(p.hits.iter().any(|(_, key)| *key == K::Esc));
+        assert!(p.hits.iter().any(|(_, key)| *key == K::F(10)));
+        p.popup_paste("标题\r\nabc\r\n你好", &mut ctx);
+        p.press(K::Up);
+        assert!(matches!(&p.mode,Mode::Source(_,i) if i.left=="标题\nab"));
+        p.press(K::Home);
+        p.press(K::Down);
+        p.press(K::End);
+        assert!(matches!(&p.mode,Mode::Source(_,i) if i.left=="标题\nabc\n你好"));
+        for key in [K::F(9), K::F(10)] {
+            assert_eq!(p.handle_key(key.into(), &mut ctx), Handled::No);
+        }
+        assert!(p.raw && p.rows.is_empty());
+        let save = KeyEvent::new(K::Char('s'), M::CONTROL);
+        p.handle_key(
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..save
+            },
+            &mut ctx,
+        );
+        assert!(p.rows.is_empty());
+        p.press(K::Esc);
+        p.popup_paste("ignored", &mut ctx);
+        p.press(K::Char('j'));
+        assert!(p.discard && !p.hints().iter().any(|(k, _)| k == "Ctrl+S"));
+        p.press(K::Esc);
+        p.handle_key(save, &mut ctx);
+        assert_eq!(p.preview.as_ref().unwrap().1, "abc\n你好");
+        p.press(K::F(3));
+        p.press(K::Enter);
+        assert!(matches!(p.mode, Mode::Organize(_)));
+        assert!(p.hints().iter().any(|(k, _)| k == "Ctrl+S"));
+        p.press(K::Esc);
+        for w in [3, 18, 39, 72, 112] {
+            let area = Rect::new(2, 1, w, 10);
+            p.render(area, &mut Buffer::empty(area), true, &mut vec![]);
+            let keys = p.hints();
+            assert_eq!(
+                keys.iter()
+                    .map(|(k, _)| k)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                keys.len()
+            );
+            assert!(p.hits.iter().all(|(r, _)| r.right() <= w && r.y <= 2));
+        }
         Ok(())
     }
 }

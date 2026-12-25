@@ -3188,6 +3188,7 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     let args = [
         "host-1".to_string(),
         dir.path().to_string_lossy().into_owned(),
+        "dev".to_string(),
     ];
     let mut session =
         TermSession::spawn_argv("dev (remote)", dir.path(), (24, 80), HOST_PROGRAM, &args).unwrap();
@@ -3205,6 +3206,13 @@ fn a_host_session_is_shown_through_the_server_and_kept_when_hidden() {
     // Hidden (the workspace detached, or the connection dropped): the host keeps it.
     drop(session);
     let client = robotou_server::Client::connect(&place).unwrap();
+    let inventory = client.workspaces().unwrap();
+    let workspace = &inventory.workspaces[0];
+    assert_eq!(
+        workspace.root,
+        dir.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(workspace.sessions[0].session.name, "host-1");
     let since = Instant::now();
     while !client
         .list()
@@ -3486,4 +3494,105 @@ fn nested_terminal_splits_resize_focus_and_collapse_without_killing_tabs() {
     pane.close_tab(1);
     screen_text(&mut pane, 81, 12, true);
     assert_eq!(sizes(&pane), [(11, 81)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn imported_host_shell_resumes_only_that_instance_without_persistence_or_ownership() {
+    let run = tempfile::tempdir().unwrap();
+    let place = robotou_server::Place::at(run.path().join("run"));
+    let (ready, started) = std::sync::mpsc::channel();
+    let at = place.clone();
+    let worker = std::thread::spawn(move || {
+        robotou_server::daemon::serve(&at, Duration::from_secs(60), move || {
+            let _ = ready.send(());
+        })
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let client = robotou_server::Client::connect(&place).unwrap();
+    let dial: crate::session::HostDialer =
+        std::sync::Arc::new(move || robotou_server::Client::connect(&place));
+    let name = "existing-shell";
+    let args = [name.into(), run.path().display().to_string()];
+    let mut first = TermSession::on_host(
+        "source",
+        run.path(),
+        (6, 80),
+        &args,
+        Some(dial.clone()),
+        None,
+    )
+    .unwrap();
+    first
+        .write(b"for i in $(seq 1 30); do echo prior-$i; done; echo ready-$((9*9))\r")
+        .unwrap();
+    wait_session(&first, "original shell", |t| t.contains("ready-81"));
+    let inventory = client.workspaces().unwrap();
+    let live = inventory
+        .workspaces
+        .iter()
+        .flat_map(|g| g.sessions.iter())
+        .chain(&inventory.unassigned)
+        .find(|s| s.session.name == name)
+        .unwrap();
+    let instance = live.instance.as_deref().unwrap();
+    let mut pane = TerminalPane::new_detached();
+    pane.size = (6, 80);
+    pane.set_remote(true);
+    pane.bind_host(Some(dial));
+    pane.resume_host_session(name, instance).unwrap();
+    pane.resume_host_session(name, instance).unwrap();
+    assert_eq!(pane.sessions.len(), 1);
+    wait_session(&pane.sessions[0], "server snapshot", |t| {
+        t.contains("ready-81")
+    });
+    pane.sessions[0].set_scrollback(100);
+    let history = session_text(&pane.sessions[0]);
+    assert!(history.contains("prior-1"), "{history:?}");
+    pane.sessions[0].set_scrollback(0);
+    pane.sessions[0].write(b"echo live-$((8*8))\r").unwrap();
+    wait_session(&first, "shared input", |t| t.contains("live-64"));
+    assert!(pane.host_terminal_sessions().is_empty());
+    assert_eq!(pane.terminal_exit_options(), (false, false));
+    let state = pane.save_state().to_string();
+    for transient in [name, instance, "prior-1", "live-64"] {
+        assert!(!state.contains(transient), "{state}");
+    }
+    pane.close_tab(0);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !client
+        .list()
+        .unwrap()
+        .iter()
+        .any(|s| s.name == name && s.clients == 1)
+    {
+        assert!(Instant::now() < until, "closing the tab must detach only");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.kill(name).unwrap();
+    drop(first);
+    // Kill acknowledges the signal before the exit watcher removes the old name.
+    let until = Instant::now() + Duration::from_secs(10);
+    while client.list().unwrap().iter().any(|s| s.name == name) {
+        assert!(Instant::now() < until, "old shell still listed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let replacement = client.attach(name, &args[1], "", 6, 80).unwrap();
+    assert!(replacement.created());
+    pane.resume_host_session(name, instance).unwrap();
+    let mut ctx = Ctx::new();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !pane.sessions.is_empty() {
+        pane.relaunch_due(Instant::now(), &mut ctx);
+        assert!(Instant::now() < until, "must reject a stale instance");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(client
+        .list()
+        .unwrap()
+        .iter()
+        .any(|s| s.name == name && s.clients == 1));
+    replacement.detach();
+    client.stop().unwrap();
+    worker.join().unwrap().unwrap();
 }

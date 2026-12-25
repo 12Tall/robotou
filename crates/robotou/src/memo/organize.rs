@@ -143,11 +143,11 @@ impl Notebook {
             },
             Edit::Assign(Key(mid, rev), fields, at) => match k {
                 K::Esc => (),
-                K::Tab | K::BackTab | K::Up | K::Down => {
+                K::Tab | K::BackTab | K::Up | K::Down | K::Enter => {
                     *at = 1 - *at;
                     return Ok(());
                 }
-                K::F(10) | K::Enter => {
+                K::F(10) => {
                     let folder = clean(&fields[0])?;
                     let tags = clean(&fields[1])?;
                     let tx = db.unchecked_transaction()?;
@@ -191,6 +191,24 @@ impl Notebook {
     }
 }
 impl Panel {
+    pub(super) fn is_typing(&self) -> bool {
+        matches!(self.edit, Edit::Name(..) | Edit::Assign(..))
+    }
+    pub(super) fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        match self.edit {
+            Edit::Browse => {
+                let mut keys = vec![("Enter", "Open"), ("n", "New folder")];
+                if self.items.get(self.at).is_some_and(|(id, _)| id.is_some()) {
+                    keys.extend([("F2", "Rename"), ("Delete", "Delete")]);
+                }
+                keys.push(("Esc", "Back"));
+                keys
+            }
+            Edit::Name(..) => vec![("Ctrl+S", "Save"), ("Esc", "cancel")],
+            Edit::Assign(..) => vec![("Ctrl+S", "Save"), ("Tab", "Next"), ("Esc", "cancel")],
+            Edit::Delete(_) => vec![("y", "Delete"), ("Esc", "cancel")],
+        }
+    }
     pub fn paste(&mut self, s: &str) {
         let input = match &mut self.edit {
             Edit::Name(_, i) => i,
@@ -221,10 +239,16 @@ impl Panel {
         };
         let mut bar = Line::default();
         for &(k, title) in actions {
+            if matches!(k, K::F(2) | K::Delete) && self.items[self.at].0.is_none() {
+                continue;
+            }
             let s = Span::styled(
                 format!(" {} ", tr(title)),
                 Style::default().bg(Color::DarkGray),
             );
+            if bar.width() + s.width() > usize::from(a.width) {
+                continue;
+            }
             hits.push((Rect::new(bar.width() as u16, 1, s.width() as u16, 1), k));
             bar.push_span(s);
             bar.push_span(" ");

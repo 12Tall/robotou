@@ -5,6 +5,7 @@
 //! open. A job of the workspace that ends while the tab is not in front is told on the status
 //! line.
 
+pub(crate) mod import;
 pub(crate) mod labels;
 
 use std::collections::HashMap;
@@ -144,6 +145,7 @@ impl App {
             Ok((place, name.clone()))
         };
         match id {
+            "sessions.host" => self.add_from_host()?,
             "sessions.open" => self.open_sessions(true),
             "sessions.device_show" | "sessions.device_close" => {
                 let name = args.first().context(t!("which session?"))?;

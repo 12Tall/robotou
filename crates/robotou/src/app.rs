@@ -1683,6 +1683,7 @@ impl App {
         dirty |= self.show_next_lsp_install_question();
         dirty |= self.poll_debug();
         dirty |= self.poll_sessions();
+        dirty |= self.poll_host_sessions();
         dirty |= self.poll_agent_jobs();
         {
             let workspace =
@@ -1784,6 +1785,7 @@ impl App {
             Mode::Ports(_) => self.handle_ports_key(key),
             Mode::Lsp(_) => self.lsp_manager_key(key),
             Mode::SessionLabel(_) => self.session_label_key(key),
+            Mode::HostSessions(_) => self.host_session_key(key),
             Mode::Devices(_) => self.device_key(key, None),
             Mode::Quark(_) => self.handle_quark_key(key),
             Mode::Usb(_) => self.handle_usb_key(key),
@@ -1882,6 +1884,11 @@ impl App {
         }
         if let Mode::SessionLabel(editor) = &mut self.mode {
             editor.insert(text);
+            return;
+        }
+        if let Mode::HostSessions(state) = &mut self.mode {
+            state.insert(text);
+            self.overlay_scrollbar_content.changed();
             return;
         }
         if let Mode::Devices(state) = &mut self.mode {
@@ -5462,6 +5469,7 @@ fn build_registry() -> CommandRegistry {
             "Sessions: the workspace's terminal sessions and kept jobs, here and on the host",
         )
         .slash("sessions"),
+        CommandSpec::new("sessions.host", "Add from host").slash("sessions host"),
         CommandSpec::new("sessions.devices", "Telnet / Serial").slash("sessions devices"),
         CommandSpec::new("sessions.telnet", "New Telnet session")
             .slash("telnet")

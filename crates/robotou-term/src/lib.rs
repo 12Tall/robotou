@@ -275,6 +275,12 @@ impl TerminalPane {
 
     /// Bind only this workspace's terminal; never replace another window's dialer.
     pub fn bind_host(&mut self, dialer: Option<session::HostDialer>) {
+        // Imported tabs belong to this connection, never to the next workspace.
+        for index in (0..self.sessions.len()).rev() {
+            if self.sessions[index].imported_instance().is_some() {
+                self.close_tab(index);
+            }
+        }
         self.host_dialer = dialer;
     }
 
@@ -479,7 +485,7 @@ impl TerminalPane {
         };
         #[cfg(windows)]
         let attachment = None;
-        let (program, args) = kept::attach_command_with_probe(
+        let (program, mut args) = kept::attach_command_with_probe(
             &kept_name,
             cwd,
             &default_shell(),
@@ -487,6 +493,9 @@ impl TerminalPane {
             attachment,
         )
         .ok_or_else(|| t!("no robotou server here to show it in"))?;
+        if let Some(root) = self.root.to_str().filter(|_| self.root.is_absolute()) {
+            args.extend(["--workspace".into(), root.into()]);
+        }
         let mut session = TermSession::spawn_kept_argv(
             name,
             cwd,
@@ -699,6 +708,59 @@ impl TerminalPane {
             .filter(|s| s.endpoint().is_some())
             .map(|s| (s.name.clone(), !s.exited()))
             .collect()
+    }
+
+    /// Show a live shell without claiming it as a terminal owned by this workspace.
+    pub fn resume_host_session(&mut self, name: &str, instance: &str) -> Result<(), String> {
+        let dialer = self
+            .host_dialer
+            .clone()
+            .ok_or_else(|| t!("no connection to the host's robotou server"))?;
+        if instance.is_empty() || name.is_empty() || !self.remote {
+            return Err(t!("Refresh the host session list and try again."));
+        }
+        self.ensure_started();
+        if let Some(index) = self.sessions.iter().position(|s| {
+            s.host_session_name() == Some(name)
+                && (s.imported_instance() == Some(instance)
+                    || (s.imported_instance().is_none() && s.host_is_shown()))
+                && !s
+                    .relaunch
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.state, relaunch::RelaunchState::Ended(_)))
+        }) {
+            self.activate(index);
+            self.sessions[index].unread = false;
+            self.hide = false;
+            return Ok(());
+        }
+        let base = format!("{name} (host)");
+        let mut tab = base.clone();
+        let mut suffix = 2;
+        while self.sessions.iter().any(|s| s.name == tab) {
+            tab = format!("{base} {suffix}");
+            suffix += 1;
+        }
+        let args = [name.to_owned(), ".".into()];
+        let mut shell = TermSession::on_host(
+            &tab,
+            &self.root,
+            self.size,
+            &args,
+            Some(dialer),
+            Some(instance.into()),
+        )
+        .map_err(|e| e.to_string())?;
+        shell.relaunch = Some(relaunch::Relaunch::pending(
+            session::HOST_PROGRAM,
+            &args,
+            Duration::from_secs(1),
+        ));
+        self.sessions.push(shell);
+        self.activate(self.sessions.len() - 1);
+        self.start_error = None;
+        self.hide = false;
+        Ok(())
     }
 
     /// Opens a session running `program` with `args` instead of a shell, called `name`, or
@@ -951,6 +1013,7 @@ impl TerminalPane {
     fn host_terminal_sessions(&self) -> Vec<String> {
         self.sessions
             .iter()
+            .filter(|s| s.imported_instance().is_none())
             .filter_map(TermSession::host_session_name)
             .map(str::to_string)
             .collect()
@@ -959,10 +1022,9 @@ impl TerminalPane {
     /// Ends one host terminal and removes its sub-tab. Its live worker owns the kill; a waiting
     /// terminal returns false so the caller can kill it after the tab can no longer reconnect.
     fn end_host_terminal(&mut self, name: &str) -> Option<(String, bool)> {
-        let index = self
-            .sessions
-            .iter()
-            .position(|session| session.host_session_name() == Some(name))?;
+        let index = self.sessions.iter().position(|session| {
+            session.imported_instance().is_none() && session.host_session_name() == Some(name)
+        })?;
         let gone = self.sessions.remove(index);
         let tab = gone.name.clone();
         let worker_owns_kill = gone.end_host_when_stalled();
@@ -976,6 +1038,10 @@ impl TerminalPane {
         self.sessions
             .iter()
             .filter_map(|session| {
+                if session.imported_instance().is_some() {
+                    session.detach_host_for_exit(deadline);
+                    return None;
+                }
                 let name = session.host_session_name()?;
                 session.end_host(deadline).then(|| name.to_string())
             })
@@ -1040,7 +1106,7 @@ impl TerminalPane {
 
     fn close_tab(&mut self, index: usize) {
         let mut gone = self.sessions.remove(index);
-        if gone.host_is_shown() {
+        if gone.host_is_shown() && gone.imported_instance().is_none() {
             // Unlike workspace detach, an explicit close ends the displayed host shell.
             // Its worker reserves the name before a replacement can attach to it.
             gone.end_host_when_stalled();
@@ -1895,6 +1961,9 @@ impl Pane for TerminalPane {
         let mut resumable = self.pending.iter().any(|tab| tab.kept.is_some());
         let mut temporary = false;
         for session in &self.sessions {
+            if session.imported_instance().is_some() {
+                continue;
+            }
             if session.kept.is_some() || session.host_session_name().is_some() {
                 resumable = true;
             } else if !self.detached && !session.exited() {
