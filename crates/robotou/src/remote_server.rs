@@ -264,7 +264,8 @@ impl App {
         };
         let destination = conn.destination().to_string();
         let deploy = &mut self.remote.deploy;
-        if deploy.auto == crate::update::ServerUpdates::Never
+        if caps.server_updated
+            || deploy.auto == crate::update::ServerUpdates::Never
             || deploy.running.is_some()
             || deploy.checked.contains(&destination)
         {
@@ -274,6 +275,7 @@ impl App {
         let (Some(target), Some(link)) = (deploy::target_for(caps), conn.link()) else {
             return false;
         };
+        let installed = caps.installed.clone();
         let (latest, commit_of, terminals_of) =
             (deploy.latest, deploy.host_commit, deploy.host_terminals);
         let (tx, rx) = channel();
@@ -281,7 +283,11 @@ impl App {
             let check = || {
                 let host = commit_of(&link)?;
                 let (newest, short) = latest(target).ok()?;
-                if newest == host {
+                if newest == host
+                    || installed
+                        .as_ref()
+                        .is_some_and(|build| build.matches_commit(&newest))
+                {
                     return None;
                 }
                 let terminals = terminals_of(&link)?;
@@ -693,6 +699,7 @@ impl App {
                         conn.connect();
                     }
                     if !removing {
+                        conn.mark_server_updated();
                         if let Some(pending) = self.remote.deploy.open_after.take() {
                             self.remote.pending_open = Some(pending);
                         }

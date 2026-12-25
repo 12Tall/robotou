@@ -972,6 +972,67 @@ fn upgrade_uses_one_sibling_for_an_incompatible_server_without_stopping_it() {
 }
 
 #[test]
+fn safe_restart_waits_for_detached_terminals_and_every_connection() {
+    let server = TestServer::start();
+    let client = server.client();
+    let cwd = server.place.dir().to_string_lossy().into_owned();
+    let terminal = client
+        .attach("protected", &cwd, shell_and_sum().0, 24, 80)
+        .unwrap();
+    drop(terminal);
+    assert!(!client.lifecycle(false).unwrap().restarting);
+    let status = client.lifecycle(true).unwrap();
+    assert!(status.restarting);
+    assert_eq!(status.terminals, 1);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(550));
+    let a = server.client();
+    let b = server.client();
+    assert_eq!(a.lifecycle(false).unwrap().connections, 2);
+    assert!(b.lifecycle(true).unwrap().restarting);
+    assert_eq!(b.list().unwrap()[0].name, "protected");
+    a.kill("protected").unwrap();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(b.list().unwrap().is_empty());
+    drop(b);
+    wait_for("safe restart did not drain", || {
+        server.thread.as_ref().unwrap().is_finished()
+    });
+}
+
+#[test]
+fn local_reuses_an_older_server_without_optional_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    older_server(&place, &["environment", "remove"]);
+    let local = crate::local::connect_with(&place, crate::proto::Environment::here(), |_| {
+        panic!("duplicate daemon")
+    })
+    .unwrap();
+    assert_eq!(local.client.welcome().server, "older");
+    assert_eq!(
+        local.client.lifecycle(true).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[test]
+fn drained_main_does_not_strand_an_existing_capability_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place::at(dir.path().join("run"));
+    let old = Place::at(place.dir().join("beside-1234abcd"));
+    serve_there(&old).unwrap();
+    wait_for("sibling not listening", || Client::connect(&old).is_ok());
+    assert_eq!(crate::stdio::workspace_place(&place).unwrap(), old);
+    let local = crate::local::connect_with(&place, crate::proto::Environment::here(), |_| {
+        panic!("duplicate daemon")
+    })
+    .unwrap();
+    local.client.stop().unwrap();
+}
+
+#[test]
 fn an_idle_server_goes_by_itself() {
     let dir = tempfile::tempdir().unwrap();
     let place = Place::at(dir.path().join("run"));

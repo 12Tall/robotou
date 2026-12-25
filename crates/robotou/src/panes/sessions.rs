@@ -1027,6 +1027,7 @@ impl Pane for SessionsPane {
             },
             KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
+            KeyCode::Char('u') if self.view.server.is_some() => ctx.run("sessions.server_restart", Vec::new()),
             KeyCode::Char('h') if self.view.host_heading.is_some() => ctx.run("sessions.host", Vec::new()),
             KeyCode::Char('n') => ctx.run("sessions.devices", Vec::new()),
             KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
@@ -1078,6 +1079,9 @@ impl Pane for SessionsPane {
         menu.push(menu_item("o", "other workspaces' jobs", "list.key_o"));
         if self.view.host_heading.is_some() {
             menu.push(menu_item("h", "Add from host", "sessions.host"));
+        }
+        if self.view.server.is_some() {
+            menu.push(menu_item("u", "Safe restart", "sessions.server_restart"));
         }
         menu.push(menu_item("n", "Telnet / Serial", "sessions.devices"));
         menu.push(menu_item("F5", "refresh", "sessions.refresh"));
@@ -1300,6 +1304,10 @@ impl Pane for SessionsPane {
             .chain(
                 (self.confirm.is_none() && self.browser.multiple())
                     .then_some(("←→", "Running sessions")),
+            )
+            .chain(
+                (self.confirm.is_none() && self.view.server.is_some())
+                    .then_some(("u", "Safe restart")),
             )
             .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
@@ -1903,6 +1911,33 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn safe_restart_button_and_key_agree_and_respect_filter_input() {
+        let mut p = pane();
+        Arc::make_mut(&mut p.view).server = Some("Running 0.10.4 · Installed 0.10.5".into());
+        let mut ctx = Ctx::new();
+        for width in [1, 24, 96] {
+            let area = Rect::new(0, 0, width, 7);
+            p.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+            let mut click = crate::panes::list::click_at(0);
+            click.column = width - 1;
+            p.handle_mouse(click, &mut ctx);
+            assert_eq!(
+                runs(&mut ctx),
+                vec![("sessions.server_restart".into(), vec![])]
+            );
+        }
+        p.handle_key(key(KeyCode::Char('u')), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            vec![("sessions.server_restart".into(), vec![])]
+        );
+        p.filtering = true;
+        p.handle_key(key(KeyCode::Char('u')), &mut ctx);
+        assert_eq!(p.filter, "u");
+        assert!(runs(&mut ctx).is_empty());
     }
 
     #[test]

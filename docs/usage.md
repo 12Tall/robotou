@@ -1707,10 +1707,11 @@ Closing a background tab leaves the current shell selected. Closing a tab ends i
 A terminal tab also closes when its shell ends (`exit`, Ctrl+D). Closing the last one
 hides the terminal panel; showing it again starts a fresh shell.
 
-**Detach and resume.** Each local shell runs in robotou's own server, on Linux and Windows
-alike, so it can outlive robotou. The server is `robotou server`: robotou starts it when it first
-needs it, it keeps the shells (and what runs in them) with their screens, and it exits by itself a
-minute after its last shell ends. `robotou server list`, `kill <name>`, `stop` and `status` work
+**Detach and resume.** On Linux, macOS and Windows the first kept terminal starts a
+shared `server terminal-keeper` process in the server's private directory. It owns the shells,
+screen buffers and instance IDs. An empty host exits after its last link closes.
+The manager normally exits after a minute of inactivity.
+`robotou server list`, `kill <name>`, `restart`, `stop` and `status` work
 from any terminal; `robotou server uninstall` stops it and removes its files. After an
 upgrade a second server can run beside one that still keeps shells; `status` names it, and `stop` and
 `uninstall` stop both. Where no server can run apart from robotou (its data folder cannot be
@@ -1816,6 +1817,15 @@ are never reopened automatically on workspace restore.
 
 ### Terminal sessions
 
+**Create on the host.** In an SSH workspace, choose **Sessions → New session on host…**
+or run `sessions new-host`. The same action is at the top of **Add from host** when the filter is empty.
+Use the configured **New terminal** shortcut (default **Alt+Shift+T**) in that picker to open the form.
+Enter an optional display name, then press **Enter** or **Ctrl+S**. **Esc** cancels.
+The host starts its default shell in the current project directory and the client connects to that instance.
+Closing the tab detaches it. Other clients can use **Add from host** to reconnect.
+Sessions with the same display name are independent. If a connection breaks during creation,
+check the host list before trying again. The host must support instance-checked resume.
+
 In an SSH workspace, choose **Sessions → Add from host** or run `sessions host`.
 You can also press **h** in the session manager. The host lists running shells from all its
 workspaces and any unassigned shells. Type to filter, press **Ctrl+U** to clear or **F5** to refresh.
@@ -1838,6 +1848,26 @@ Click **Session manager**, press **Alt+2** or run `sessions` to open the dialog.
 The numbered strip shows open workspaces. Click a name or use ←/→ or 1–9 to preview a different workspace.
 Press Enter or click the switch button to activate it. Esc closes the preview without switching.
 The preview is read-only. F5 refreshes it. The active workspace retains its own filters and marks.
+
+**Safe restart.** The active workspace row shows the running daemon and its connections.
+SSH also shows the installed build from login. Older daemons report terminal attachments only.
+An update on disk leaves existing terminals running. After an in-place update, reconnect to see the new build number.
+
+Press **u** or choose **Safe restart** in the manager. Review the server-wide counts and confirm, or press **Esc** to cancel.
+`robotou server restart` queues the same operation. The manager waits for saved shared drafts,
+finished kept processes and closed management connections. Direct terminal links can stay open.
+The next connection starts the installed manager and rediscovers the same terminal host.
+
+Local terminals use a direct authenticated link. SSH uses a `server stdio` relay for each
+connection. A scheduled restart waits for these relays. After unexpected manager loss,
+reconnect and resume the listed instance. Screen history is bounded and input is never retried.
+A disconnected terminal can continue running while its manager is down.
+
+**Limits.** `server stop` and `server uninstall` end the terminals. Losing the shared
+terminal host or rebooting loses all its shells. Update the host itself after its last session ends.
+A compatible 0.10.4 daemon retains its own terminals while new ones run on the shared host.
+Legacy terminals without instance IDs support attachment by name only. A daemon without
+safe restart must be left running until all work ends and it has been idle for 60 seconds.
 
 **Session manager** lists the workspace's terminal
 sessions kept here and, in a remote workspace, kept by robotou's server on its host. Each row shows whether a

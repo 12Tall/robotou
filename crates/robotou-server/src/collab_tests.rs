@@ -85,6 +85,26 @@ fn join(client: &Client, root: &str, session: &str, path: &str, device: &str) ->
 }
 
 #[test]
+fn queued_restart_protects_unsaved_drafts_after_every_client_leaves() {
+    let server = TestServer::start();
+    let files = tempfile::tempdir().unwrap();
+    let root = root(&files);
+    std::fs::write(files.path().join("notes"), "saved").unwrap();
+    let client = server.client();
+    let opened = join(&client, &root, "work", "notes", "desktop");
+    let mut edit = request(&root, "work", "notes", "desktop", Some(opened.version));
+    edit.edit = Some("unsaved".into());
+    assert!(client.collaborate(edit).unwrap().dirty);
+    assert!(client.lifecycle(true).unwrap().dirty);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(600));
+    let next = server.client();
+    assert!(next.lifecycle(false).unwrap().restarting);
+    let reopened = join(&next, &root, "work", "notes", "other");
+    assert_eq!(reopened.text.as_deref(), Some("unsaved"));
+}
+
+#[test]
 fn clients_share_unicode_drafts_after_the_first_client_exits() {
     let server = TestServer::start();
     let files = tempfile::tempdir().unwrap();

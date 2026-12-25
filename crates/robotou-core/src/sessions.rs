@@ -86,6 +86,8 @@ impl SessionRow {
 /// What the Sessions tab shows: the workspace's sessions here and on its host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionsView {
+    /// Status of the active workspace server only.
+    pub server: Option<String>,
     /// `This machine · ~/project`.
     pub local_heading: String,
     /// Why there is nothing to list here (no server), or that the list is on its way.

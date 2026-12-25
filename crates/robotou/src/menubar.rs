@@ -222,6 +222,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("Return to main window", "session.popout", Always),
             ("Session manager", "sessions.open", Always),
             ("Add from host", "sessions.host", Always),
+            ("New session on host…", "sessions.host_new", Always),
             ("Telnet / Serial", "sessions.devices", Always),
         ],
         6 => vec![
@@ -246,6 +247,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("Manage sessions…", "session.manage", Always),
             ("Session manager", "sessions.open", Always),
             ("Add from host", "sessions.host", Always),
+            ("New session on host…", "sessions.host_new", Always),
             ("Telnet / Serial", "sessions.devices", Always),
         ],
         _ => vec![

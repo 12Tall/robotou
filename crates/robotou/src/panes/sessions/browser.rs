@@ -10,6 +10,7 @@ pub(super) struct Browser {
     selected: Option<u64>,
     hits: Vec<(std::ops::Range<u16>, u64)>,
     height: u16,
+    restart: Option<(u16, std::ops::Range<u16>)>,
     action: Option<std::ops::Range<u16>>,
     filter: Option<std::ops::Range<u16>>,
     preview: Option<Box<SessionsPane>>,
@@ -46,9 +47,10 @@ impl SessionsPane {
         let b = &mut self.browser;
         b.hits.clear();
         b.action = None;
+        b.restart = None;
         b.filter = None;
         b.height = 0;
-        if b.tabs.is_empty() || area.width == 0 {
+        if (b.tabs.is_empty() && self.view.server.is_none()) || area.width == 0 {
             return false;
         }
         let index = b.index();
@@ -58,7 +60,7 @@ impl SessionsPane {
             .saturating_sub(visible / 2)
             .min(b.tabs.len() - visible);
         let accent = Style::default().fg(Color::Cyan);
-        if area.height >= 4 {
+        if area.height >= 4 && !b.tabs.is_empty() {
             let mut x = 0;
             for (i, (id, name, _)) in b.tabs.iter().enumerate().skip(start).take(visible) {
                 let text = cells::cut(&format!(" {} {name} ", i + 1), (width / visible).min(32));
@@ -79,7 +81,7 @@ impl SessionsPane {
             }
             b.height = 1;
         }
-        if area.height >= 3 {
+        if area.height >= 3 && !b.tabs.is_empty() {
             let action = if b.selected.is_some() {
                 format!("[Enter {}]", tr("Switch workspace…"))
             } else if self.view.host_heading.is_some() {
@@ -109,6 +111,30 @@ impl SessionsPane {
             );
             screen.set_stringn(area.x + x, y, action, width, accent);
             b.action = Some(x..area.width);
+            b.height += 1;
+        }
+        if let Some(status) = self
+            .view
+            .server
+            .as_ref()
+            .filter(|_| b.selected.is_none() && area.height >= 5)
+        {
+            let label = format!("[u {}]", tr("Safe restart"));
+            let button = if width >= cells::width(&label) + 24 {
+                label
+            } else {
+                "[u]".into()
+            };
+            let x = area.width.saturating_sub(cells::width(&button) as u16);
+            let y = area.y + b.height;
+            screen.set_string(
+                area.x,
+                y,
+                cells::cut(status, usize::from(x.saturating_sub(1))),
+                Style::default().fg(Color::Gray),
+            );
+            screen.set_stringn(area.x + x, y, button, width, accent);
+            b.restart = Some((b.height, x..area.width));
             b.height += 1;
         }
         area.y += b.height;
@@ -173,7 +199,11 @@ impl SessionsPane {
                 _ => {}
             }
         } else if ev.kind == MouseEventKind::Down(MouseButton::Left) && !self.filtering {
-            if ev.row + 1 == b.height {
+            if let Some((_, range)) = b.restart.as_ref().filter(|(row, _)| ev.row == *row) {
+                if range.contains(&ev.column) && b.selected.is_none() {
+                    ctx.run("sessions.server_restart", vec![]);
+                }
+            } else if ev.row + 1 + u16::from(b.restart.is_some()) == b.height {
                 if b.filter.as_ref().is_some_and(|r| r.contains(&ev.column)) {
                     self.filtering = true;
                     self.cursor.selected = 0;

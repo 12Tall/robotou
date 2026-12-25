@@ -93,6 +93,20 @@ pub const CAN_USB_PROBE: &str = "usb-probe-v1";
 /// and have no empty part.
 pub const BETWEEN_PATHS: &str = "//";
 
+/// Optional. Older servers must never receive a lifecycle request.
+pub const CAN_LIFECYCLE: &str = "lifecycle";
+pub const CAN_TERMINAL_KEEPER: &str = "terminal-keeper-v1";
+pub const CAN_TERMINAL_MANAGER: &str = "terminal-manager-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lifecycle {
+    pub connections: usize,
+    pub terminals: usize,
+    pub processes: usize,
+    pub dirty: bool,
+    pub restarting: bool,
+}
+
 /// What this server can do.
 pub const CAN: &[&str] = &[
     CAN_ENVIRONMENT,
@@ -120,6 +134,7 @@ pub const CAN: &[&str] = &[
     CAN_COLLAB_PROGRESS,
     CAN_WORKSPACE_LAYOUT,
     CAN_LAYOUT_HISTORY,
+    CAN_LIFECYCLE,
 ];
 
 /// A whole environment, for a program to run as if the client had started it. It can hold keys:
@@ -483,6 +498,16 @@ impl HostMetrics {
 pub enum Op {
     /// The machine the server runs on: [`HostInfo`].
     Info,
+    /// Local clients derive the private address from their own authenticated
+    /// manager directory. Never pass a path or a bearer token over the wire.
+    TerminalEndpoint {
+        name: String,
+        create: bool,
+    },
+    /// Read state, optionally requesting a graceful exit once all work and clients are gone.
+    Lifecycle {
+        restart_when_idle: bool,
+    },
     /// Live host telemetry: [`HostMetrics`].
     Metrics,
     /// Like Metrics, with capacity for the specified host directory.

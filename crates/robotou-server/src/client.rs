@@ -371,10 +371,18 @@ pub struct Client {
     /// What programs and jobs started with this handle run in, instead of the server's.
     environment: Option<Arc<Environment>>,
     _goodbye: Arc<Goodbye>,
+    direct: Option<Arc<LocalTerminals>>,
+}
+
+// Sharing the link preserves connection-scoped operations like Detach.
+// The cache is weak so an idle workspace cannot pin an empty host.
+struct LocalTerminals {
+    place: Place,
+    current: Mutex<Weak<Goodbye>>,
 }
 
 /// Sends `Hello` with `token` and reads the `Welcome`.
-fn handshake(
+pub(crate) fn handshake(
     reader: &mut impl Read,
     writer: &mut impl Write,
     token: String,
@@ -444,12 +452,46 @@ impl Client {
         };
         #[cfg(not(unix))]
         let shutdown = None;
-        Ok(Client::start(
-            Box::new(reader),
-            Box::new(writer),
-            welcome,
-            shutdown,
-        ))
+        let mut client = Client::start(Box::new(reader), Box::new(writer), welcome, shutdown);
+        if client.can(crate::proto::CAN_TERMINAL_MANAGER) {
+            client.direct = Some(Arc::new(LocalTerminals {
+                place: crate::daemon::keepers::endpoint(place),
+                current: Mutex::new(Weak::new()),
+            }));
+        }
+        Ok(client)
+    }
+
+    // Existing SSH clients keep using the manager's multiplexed v2 connection.
+    // A local terminal can keep reading and writing even if that manager exits.
+    fn terminal_link(&self, name: &str, create: bool) -> io::Result<Client> {
+        let Some(local) = &self.direct else {
+            return Ok(self.clone());
+        };
+        if !self.typed::<bool>(Op::TerminalEndpoint {
+            name: name.into(),
+            create,
+        })? {
+            return Ok(self.clone()); // the pre-keeper daemon still owns this terminal
+        }
+        let mut current = lock(&local.current);
+        if let Some(goodbye) = current
+            .upgrade()
+            .filter(|g| !g.0.ended.load(Ordering::Relaxed))
+        {
+            return Ok(Client {
+                shared: goodbye.0.clone(),
+                environment: None,
+                _goodbye: goodbye,
+                direct: None,
+            });
+        }
+        let host = Client::connect(&local.place)?;
+        if !host.can(crate::proto::CAN_TERMINAL_KEEPER) {
+            return Err(io::Error::other("unexpected terminal endpoint"));
+        }
+        *current = Arc::downgrade(&host._goodbye);
+        Ok(host)
     }
 
     /// Talks to a server over `reader` and `writer`, e.g. the pipes of
@@ -512,6 +554,7 @@ impl Client {
         }
         std::thread::spawn(move || read_frames(read_tx, reader));
         Client {
+            direct: None,
             _goodbye: Arc::new(Goodbye(Arc::clone(&shared))),
             environment: None,
             shared,
@@ -849,6 +892,15 @@ impl Client {
         self.spawn(argv, cwd, env)?.finish(input, timeout)
     }
 
+    /// Only the idle watcher can honour a scheduled restart. Never fall back to Stop.
+    pub fn lifecycle(&self, restart_when_idle: bool) -> io::Result<crate::proto::Lifecycle> {
+        if !self.can(crate::proto::CAN_LIFECYCLE) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        serde_json::from_value(self.request(Op::Lifecycle { restart_when_idle })?)
+            .map_err(io::Error::other)
+    }
+
     /// The machine the server runs on.
     pub fn info(&self) -> io::Result<HostInfo> {
         serde_json::from_value(self.request(Op::Info)?).map_err(io::Error::other)
@@ -1107,7 +1159,7 @@ impl Client {
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let (channel, reply) = self.open(Op::Resume {
+        let (channel, reply) = self.terminal_link(name, false)?.open(Op::Resume {
             name: name.into(),
             instance: instance.into(),
             history,
@@ -1129,7 +1181,7 @@ impl Client {
     /// Stops showing the session `name` to every other client (they are told, and do not
     /// show it again on their own); how many were showing it.
     pub fn detach_others(&self, name: &str) -> io::Result<u64> {
-        let value = self.request(Op::Detach {
+        let value = self.terminal_link(name, false)?.request(Op::Detach {
             name: name.to_string(),
         })?;
         Ok(value.get("detached").and_then(Value::as_u64).unwrap_or(0))
@@ -1597,7 +1649,7 @@ impl Client {
         let environment = (supported && options.integration)
             .then_some(options.environment)
             .flatten();
-        let (channel, reply) = self.open(Op::Attach {
+        let (channel, reply) = self.terminal_link(name, true)?.open(Op::Attach {
             workspace_root: options
                 .workspace_root
                 .filter(|_| self.can(crate::proto::CAN_SESSION_WORKSPACES)),
@@ -2492,7 +2544,11 @@ pub(crate) fn start_apart(
                 Ok(())
             });
         }
-        command.spawn().map(drop)
+        let mut child = command.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
     #[cfg(windows)]
     {

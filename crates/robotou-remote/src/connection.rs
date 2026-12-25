@@ -381,6 +381,14 @@ impl Connection {
         &self.state
     }
 
+    /// Invalidate only this probe. Do not replace an established SSH link.
+    pub fn mark_server_updated(&mut self) {
+        if let ConnectionState::Connected(caps) = &mut self.state {
+            caps.installed = None;
+            caps.server_updated = true;
+        }
+    }
+
     /// The installed connection generation; zero before the first one.
     pub fn generation(&self) -> u64 {
         self.generation

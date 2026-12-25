@@ -89,6 +89,7 @@ jobs:
       - name: Test server and draft recovery
         run: |
           cargo test --locked -p robotou-server --lib -- metrics:: client_metrics_returns_live_host_telemetry_and_rtt older_server_without_metrics pixels:: collab_tests:: collab::recovery:: workspace_layout:: stopping_a_kept_process_ends_what_it_started
+          cargo test --locked -p robotou --test terminal_keeper -- --test-threads=1
           cargo test --locked -p robotou-remote --lib -- route:: address::
           cargo test --locked -p robotou-files --lib
       - name: Test Agent command targets and calendar suggestions

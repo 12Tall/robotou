@@ -422,7 +422,7 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         Mode::HostSessions(state) => render_popup(
             frame,
             area,
-            "Add from host",
+            state.title(),
             &state.header(),
             &state.rows(),
             state.selected,

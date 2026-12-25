@@ -41,6 +41,49 @@ pub struct Network {
     pub endpoint: Option<crate::route::Endpoint>,
 }
 
+/// The binary selected by SSH can differ from the daemon serving its sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledBuild {
+    pub version: String,
+    pub commit: Option<String>,
+}
+
+impl InstalledBuild {
+    fn parse(line: &str) -> Option<Self> {
+        let value = line.strip_prefix("robotou ")?;
+        let (version, commit) = match value.split_once(" (") {
+            Some((v, tail)) => {
+                let hash = tail.strip_suffix(')')?;
+                if !(7..=40).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                (v, Some(hash.to_ascii_lowercase()))
+            }
+            None => (value, None),
+        };
+        if version.len() > 64
+            || !version.starts_with(|c: char| c.is_ascii_digit())
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        {
+            return None;
+        }
+        Some(Self {
+            version: version.into(),
+            commit,
+        })
+    }
+
+    pub fn matches_commit(&self, commit: &str) -> bool {
+        self.commit.as_ref().is_some_and(|hash| {
+            commit
+                .get(..hash.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(hash))
+        })
+    }
+}
+
 /// What the probe found on a host.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Capabilities {
@@ -58,6 +101,9 @@ pub struct Capabilities {
     /// The path of a robotou on the host that has the terminal server (`robotou server`):
     /// `~/.robotou/bin/robotou`, else one on the non-interactive PATH.
     pub server: Option<String>,
+    pub installed: Option<Box<InstalledBuild>>,
+    /// The disk build changed since this probe, without replacing the active link.
+    pub server_updated: bool,
     /// git's path when git is on the non-interactive PATH.
     pub git: Option<String>,
     /// The `sftp-server` binary when it is at a usual place. Servers that use `internal-sftp`
@@ -156,6 +202,7 @@ for p in "$HOME/.robotou/bin/robotou" "$(command -v robotou 2>/dev/null)"; do
     if [ "$s" = 0 ] || [ "$s" = 3 ]; then echo "server=$p"; srv=$p; break; fi
   fi
 done
+if [ -n "$srv" ]; then "$srv" --version </dev/null 2>/dev/null; fi
 for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/sftp-server; do
   if [ -x "$p" ]; then echo "sftp=$p"; break; fi
 done
@@ -192,6 +239,10 @@ pub fn parse(stdout: &str) -> Result<Capabilities, String> {
                 return Err(t!("the probe did not report the operating system"));
             }
             return Ok(caps);
+        }
+        if caps.server.is_some() && line.starts_with("robotou ") {
+            caps.installed = InstalledBuild::parse(line).map(Box::new);
+            continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -351,6 +402,29 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.into(),
         })
+    }
+
+    #[test]
+    fn installed_build_is_distinct_from_the_running_daemon() {
+        let report = |version: &str| {
+            parse(&REPORT.replace("git=/", &format!("robotou {version}\r\ngit=/")))
+                .unwrap()
+                .installed
+        };
+        let build = report("0.10.5-linux.7 (f3eec31)").unwrap();
+        assert_eq!(build.version, "0.10.5-linux.7");
+        assert!(build.matches_commit("f3eec31abc"));
+        assert!(!build.matches_commit("f3eec32abc"));
+        assert!(!report("0.10.5").unwrap().matches_commit("f3eec31abc"));
+        for bad in [
+            "0.10.5 (f3)",
+            "0.10.5 (xxxxxxx)",
+            "0.10.5\x1b",
+            "0.10.5 (abcdef1) more",
+        ] {
+            assert!(report(bad).is_none());
+        }
+        assert!(parse(REPORT).unwrap().installed.is_none());
     }
 
     fn probe(fake: &TwoProbes) -> Result<Capabilities, SshError> {

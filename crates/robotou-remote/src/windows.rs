@@ -34,6 +34,7 @@ pub fn probe_command() -> String {
             "(if errorlevel 3 (if not errorlevel 4 echo server={server}) \
              else (if not errorlevel 1 echo server={server}))"
         ),
+        format!("(if exist \"{server}\" call \"{server}\" --version <nul 2>nul)"),
         "echo robotou-probe-end".to_string(),
     ]
     .join("& ")

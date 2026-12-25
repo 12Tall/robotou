@@ -13350,6 +13350,147 @@ fn ending_a_connecting_host_session_cancels_its_sub_tab() {
 
 #[cfg(unix)]
 #[test]
+fn create_host_session_in_picker_resumes_only_that_instance_and_does_not_save_a_tab() {
+    let (_link, client, run, _server) = host_with_server("create-host-picker");
+    let mut app =
+        remote_workspace_app(&scratch("create-host-local"), &scratch("create-host-cache"));
+    let root = run.canonicalize().unwrap().to_string_lossy().into_owned();
+    app.remote.workspace.as_mut().unwrap().root = root.clone();
+    let saved = app.remote.workspace.as_ref().unwrap().terminals.clone();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.execute("sessions.open", vec![]).unwrap();
+    app.execute("sessions.host", vec![]).unwrap();
+    wait_until(
+        &mut app,
+        "missing create entry",
+        |a| matches!(&a.mode,Mode::HostSessions(p) if p.rows().iter().any(|s|s.contains("New session on host"))),
+    );
+    app.handle_key(enter);
+    app.handle_paste("test build");
+    assert!(screen_text_sized(&mut app, 34, 10).contains("test build"));
+    app.handle_key(KeyCode::Esc.into());
+    assert!(matches!(&app.mode,Mode::HostSessions(p) if !p.creating()));
+    assert!(client.list().unwrap().is_empty());
+    app.handle_key(enter);
+    app.handle_paste("test build");
+    app.handle_key(enter);
+    app.handle_key(enter);
+    wait_until(&mut app, "host session not shown", |a| {
+        a.panes[&a.docks.terminal].host_terminal_shown("test build (host)")
+    });
+    assert_eq!(app.remote.workspace.as_ref().unwrap().terminals, saved);
+    let list = client.workspaces().unwrap();
+    assert_eq!(list.workspaces.len(), 1);
+    assert_eq!(list.workspaces[0].root, root);
+    assert_eq!(list.workspaces[0].sessions.len(), 1);
+    let live = &list.workspaces[0].sessions[0];
+    assert_eq!(live.session.display_name, "test build");
+    assert!(live.instance.is_some());
+    let name = live.session.name.clone();
+    assert!(app.modal.is_none());
+    app.run_on_terminal("term.close_named", &["test build (host)".into()]);
+    wait_until(&mut app, "host shell not detached", |_| {
+        client
+            .list()
+            .unwrap()
+            .iter()
+            .any(|s| s.name == name && s.clients == 0)
+    });
+    assert_eq!(app.remote.workspace.as_ref().unwrap().terminals, saved);
+    app.execute("sessions.open", vec![]).unwrap();
+    wait_until(&mut app, "detached session missing", |a| {
+        screen_text_sized(a, 160, 32).contains("test build")
+    });
+    assert_eq!(app.remote.workspace.as_ref().unwrap().terminals, saved);
+    app.execute("sessions.show", vec!["host".into(), name.clone()])
+        .unwrap();
+    wait_until(&mut app, "host shell did not resume", |a| {
+        a.panes[&a.docks.terminal].host_terminal_shown("test build (host)")
+    });
+    assert_eq!(
+        client.workspaces().unwrap().workspaces[0].sessions[0].instance,
+        live.instance
+    );
+    assert_eq!(app.remote.workspace.as_ref().unwrap().terminals, saved);
+    client.kill(&name).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn create_host_session_validates_the_name_and_workspace_before_submitting() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let (_link, client, run, _server) = host_with_server("create-host-checks");
+    let mut app = remote_workspace_app(
+        &scratch("create-checks-local"),
+        &scratch("create-checks-cache"),
+    );
+    app.remote.workspace.as_mut().unwrap().root =
+        run.canonicalize().unwrap().to_string_lossy().into_owned();
+    app.execute("sessions.host_new", vec![]).unwrap();
+    app.handle_paste(&"x".repeat(65));
+    app.handle_key(KeyCode::Enter.into());
+    assert!(screen_text_sized(&mut app, 100, 25).contains("64 UTF-16"));
+    app.workspace_generation += 1;
+    app.handle_key(KeyCode::Enter.into());
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(client.list().unwrap().is_empty());
+    app.execute("sessions.host_new", vec![]).unwrap();
+    app.handle_paste("from mouse");
+    let _ = screen_text_sized(&mut app, 100, 25);
+    let area = crate::ui::popup_area(app.screen);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: area.x + 2,
+        row: area.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    wait_until(&mut app, "mouse create did not attach", |a| {
+        a.panes[&a.docks.terminal].host_terminal_shown("from mouse (host)")
+    });
+    assert_eq!(client.list().unwrap().len(), 1);
+    app.run_on_terminal("term.close", &[]);
+    wait_until(
+        &mut app,
+        "mouse-created shell should survive closing the tab",
+        |_| client.list().unwrap()[0].clients == 0,
+    );
+    client.kill(&client.list().unwrap()[0].name).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn create_host_session_honours_remaps_and_keeps_equal_labels_separate() {
+    let (_link, client, run, _server) = host_with_server("create-host-duplicate");
+    let mut app = remote_workspace_app(
+        &scratch("create-duplicate-local"),
+        &scratch("create-duplicate-cache"),
+    );
+    app.remote.workspace.as_mut().unwrap().root =
+        run.canonicalize().unwrap().to_string_lossy().into_owned();
+    app.keymap
+        .merge_toml("[[bind]]\nkey='ctrl+n'\ncommand='term.new'\n")
+        .unwrap();
+    for tab in ["构建 (host)", "构建 (host) 2"] {
+        app.execute("sessions.host", vec![]).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(matches!(&app.mode,Mode::HostSessions(p) if p.creating()));
+        app.handle_paste("构建");
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        wait_until(&mut app, "new host session", |a| {
+            a.panes[&a.docks.terminal].host_terminal_shown(tab)
+        });
+    }
+    let sessions = client.list().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_ne!(sessions[0].name, sessions[1].name);
+    for session in sessions {
+        assert_eq!(session.display_name, "构建");
+        client.kill(&session.name).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn add_from_host_discovers_unassigned_shells_only_for_the_current_workspace_generation() {
     let (_link, client, run, _server) = host_with_server("import-picker");
     let mut app = remote_workspace_app(&scratch("import-local"), &scratch("import-cache"));
@@ -15641,6 +15782,66 @@ fn app_with_an_older_server(tag: &str, busy: bool) -> App {
 
 /// Upgrades made by the asking test (apart from the other tests' count).
 static ASKED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[test]
+fn an_old_running_server_with_the_current_binary_on_disk_never_installs_or_prompts() {
+    let mut app = app_with_an_older_server("already-installed", false);
+    app.remote.transport = Arc::new(FakeSsh {
+        answer: probe_report("server=/home/deb/.robotou/bin/robotou\nrobotou 0.10.5 (f3eec31)\n"),
+        destinations: Mutex::new(Vec::new()),
+    });
+    app.remote.deploy.latest = |_| Ok(("f3eec31abced".into(), "f3eec31".into()));
+    app.remote.deploy.host_terminals = |_| Some(0);
+    app.remote.deploy.install = |_, _, _, _| panic!("installed twice");
+    app.execute("remote.open", vec!["dev".into()]).unwrap();
+    wait_until(
+        &mut app,
+        "workspace should open without installing",
+        |app| app.remote.workspace.is_some(),
+    );
+    assert!(!matches!(app.mode, crate::modes::Mode::Confirm(_)));
+    let robotou_remote::ConnectionState::Connected(caps) =
+        app.remote.connection.as_ref().unwrap().state()
+    else {
+        panic!()
+    };
+    assert_eq!(caps.installed.as_ref().unwrap().version, "0.10.5");
+}
+
+#[cfg(unix)]
+#[test]
+fn safe_restart_requires_confirmation_and_the_same_workspace() {
+    let (_link, client, _run, _server) = host_with_server("safe-restart");
+    let ssh = Arc::new(FakeSsh {
+        answer: probe_report("server=/home/deb/.robotou/bin/robotou\nrobotou 0.10.5 (f3eec31)\n"),
+        destinations: Mutex::new(Vec::new()),
+    });
+    let mut app =
+        remote_workspace_app_with(&scratch("restart-local"), &scratch("restart-cache"), ssh);
+    app.execute("sessions.open", vec![]).unwrap();
+    wait_until(&mut app, "missing server row", |app| {
+        screen_text_sized(app, 220, 50).contains("Safe restart")
+    });
+    let screen = screen_text_sized(&mut app, 220, 50);
+    assert!(
+        screen.contains("Installed 0.10.5") && screen.contains("connections"),
+        "{screen}"
+    );
+    press(&mut app, KeyCode::Char('u'));
+    assert!(crate::confirm::asked(&app).contains("including detached"));
+    app.answer_confirm(false);
+    assert!(!client.lifecycle(false).unwrap().restarting);
+    press(&mut app, KeyCode::Char('u'));
+    app.workspace_generation += 1;
+    app.answer_confirm(true);
+    assert!(!client.lifecycle(false).unwrap().restarting);
+    app.workspace_generation -= 1;
+    press(&mut app, KeyCode::Char('u'));
+    app.answer_confirm(true);
+    wait_until(&mut app, "restart not scheduled", |_| {
+        client.lifecycle(false).unwrap().restarting
+    });
+}
 
 #[test]
 fn server_upgrade_keeps_the_existing_link_and_sends_no_stop_or_reprobe() {

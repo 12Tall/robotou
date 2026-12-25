@@ -180,6 +180,15 @@ pub(crate) fn common_lines() -> Vec<String> {
             ][..],
         ),
         (
+            tr("Session manager"),
+            &[
+                ("h", tr("Add from host")),
+                ("sessions new-host", tr("New session on host…")),
+                ("u", tr("Safe restart")),
+                ("F5", tr("refresh")),
+            ][..],
+        ),
+        (
             tr("Telnet / Serial"),
             &[
                 ("n", tr("Open connections from Sessions")),

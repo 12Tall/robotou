@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--workspace <root>] [--shell <program>] | stdio | list | workspaces | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--workspace <root>] [--shell <program>] | stdio | list | workspaces | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | restart | stop [--discard-drafts] | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -59,6 +59,8 @@ fn place_and_rest(args: &[String]) -> Result<(Place, Vec<String>), String> {
 pub fn validate_args(args: &[String]) -> Result<(), String> {
     let (_, rest) = dir_and_rest(args)?;
     let valid = match rest.first().map(String::as_str) {
+        Some("terminal-keeper") => rest.len() == 1 && args.iter().any(|a| a == "--dir"),
+        Some("restart") => rest.len() == 1,
         Some("stop") => rest.len() == 1 || rest == ["stop", "--discard-drafts"],
         Some(
             "run" | "stdio" | "list" | "workspaces" | "labels" | "jobs" | "status" | "uninstall",
@@ -143,10 +145,38 @@ fn run(args: &[String]) -> Result<i32, String> {
     let (place, rest) = place_and_rest(args)?;
     // Terminal commands must find the same daemon as a new SSH workspace.
     // Explicit lifecycle operations below still cover all running siblings.
-    let place = if matches!(
-        rest.first().map(String::as_str),
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let command = rest.first().map(String::as_str);
+    if matches!(
+        command,
         Some(
-            "attach"
+            "list"
+                | "workspaces"
+                | "labels"
+                | "label"
+                | "watch-label"
+                | "kill"
+                | "interrupt"
+                | "status"
+                | "stop"
+                | "uninstall"
+        )
+    ) {
+        for address in [&place, &place.protocol_sibling()] {
+            if !crate::daemon::holds(address) && crate::daemon::keepers::has_live(address) {
+                crate::client::start_and_connect(address, || crate::client::start(address, &exe))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    let place = if command == Some("attach") {
+        crate::stdio::managed_server(&place)
+            .map_err(|e| e.to_string())?
+            .0
+    } else if matches!(
+        command,
+        Some(
+            "restart"
                 | "list"
                 | "workspaces"
                 | "labels"
@@ -160,9 +190,21 @@ fn run(args: &[String]) -> Result<i32, String> {
     } else {
         place
     };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    match rest.first().map(String::as_str) {
-        Some("run") => match serve_with_keepers(&place, &exe) {
+    match command {
+        Some("restart") => {
+            let client = connect(&place)?;
+            if !client.can(crate::proto::CAN_TERMINAL_MANAGER) {
+                return Err(t!("This server cannot restart while preserving terminals."));
+            }
+            client.lifecycle(true).map_err(|e| e.to_string())?;
+            println!("{}", t!("Restart queued"));
+            Ok(0)
+        }
+        Some(cmd @ ("run" | "terminal-keeper")) => match if cmd == "run" {
+            serve_with_keepers(&place, &exe)
+        } else {
+            crate::daemon::keepers::serve_keeper(&place)
+        } {
             Ok(()) => Ok(0),
             // Another one won the race to start: it serves.
             Err(crate::daemon::ServeError::AlreadyRunning) => Ok(0),
@@ -405,7 +447,7 @@ fn serve_with_keepers(
     exe: &std::path::Path,
 ) -> Result<(), crate::daemon::ServeError> {
     crate::jobs::use_keeper(exe.to_path_buf());
-    crate::daemon::serve(place, IDLE, || {})
+    crate::daemon::keepers::serve_manager(place, exe)
 }
 
 /// How an install names the robotou it replaced on a Windows host, where a running `.exe` can
@@ -426,10 +468,18 @@ fn uninstall(place: &Place, exe: &std::path::Path) -> Result<i32, String> {
     }
     // A server lets go of its folder as it ends.
     let since = std::time::Instant::now();
-    while running.iter().any(crate::daemon::holds)
+    while running
+        .iter()
+        .any(|p| crate::daemon::holds(p) || crate::daemon::keepers::has_live(p))
         && since.elapsed() < std::time::Duration::from_secs(10)
     {
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for address in running.iter().chain([place, &place.protocol_sibling()]) {
+        if crate::daemon::holds(address) {
+            return Err(t!("Server is still running."));
+        }
+        crate::daemon::keepers::ensure_stopped(address).map_err(|e| e.to_string())?;
     }
     match std::fs::remove_dir_all(place.dir()) {
         Ok(()) => println!("{}", t!("removed {path}", path = place.dir().display())),

@@ -157,6 +157,7 @@ pub enum Then {
     Quit,
     ExitDesk(crate::desk::ExitPlan),
     AttachHost(Box<crate::term_sessions::import::Attach>),
+    RestartServer(crate::term_sessions::Restart),
     ShareSession(u64, robotou_core::sessions::SessionPlace, String),
     SaveRemoteLayout {
         generation: u64,
@@ -614,6 +615,7 @@ impl App {
                 self.enable_auto_approval(id, scope, all_tools)
             }
             Then::AttachHost(target) => self.accept_host_attachment(*target),
+            Then::RestartServer(target) => self.schedule_server_restart(target),
             Then::ShareSession(generation, place, name) => {
                 if generation == self.workspace_generation {
                     self.run_command("sessions.show", vec![place.word().into(), name]);

@@ -7,6 +7,8 @@
 
 pub(crate) mod import;
 pub(crate) mod labels;
+mod lifecycle;
+pub(crate) use lifecycle::Restart;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -30,6 +32,7 @@ const EVERY: Duration = Duration::from_secs(3);
 /// What one listing found: the kept shells here (or why not), and the host's sessions with
 /// the host's clock (`None`: no remote workspace).
 struct Listing {
+    server: Option<lifecycle::Snapshot>,
     generation: u64,
     local_client: Option<robotou_server::Client>,
     local: Result<Vec<KeptSession>, String>,
@@ -40,6 +43,7 @@ struct Listing {
 }
 
 struct HostListing {
+    imports: HashMap<String, (String, String)>,
     now: u64,
     client: robotou_server::Client,
     sessions: Vec<KeptSession>,
@@ -56,6 +60,9 @@ const NOTICE_EVERY: Duration = Duration::from_secs(10);
 /// The active listing and the separate read-only preview of a parked workspace.
 #[derive(Default)]
 pub struct SessionsState {
+    /// Instance and label from the open manager only. Never written into a layout.
+    imports: HashMap<String, (String, String)>,
+    server: Option<lifecycle::Snapshot>,
     labels: labels::Watches,
     preview: Option<(u64, Receiver<Listing>)>,
     pending: Option<Receiver<Listing>>,
@@ -97,10 +104,28 @@ fn host_sessions(link: &robotou_remote::HostLink, end: &[String]) -> std::io::Re
             0 => now_here(),
             now => now,
         };
+        let list = c.workspaces()?;
+        let mut imports = HashMap::new();
+        let sessions = list
+            .workspaces
+            .into_iter()
+            .flat_map(|w| w.sessions)
+            .chain(list.unassigned)
+            .map(|row| {
+                let s = row.session;
+                if import::created_id(&s.name).is_some() {
+                    if let Some(id) = row.instance {
+                        imports.insert(s.name.clone(), (id, s.display_name.clone()));
+                    }
+                }
+                kept::listed_session(s)
+            })
+            .collect();
         Ok(HostListing {
             now,
             client: c.clone(),
-            sessions: kept::list_on(c)?,
+            sessions,
+            imports,
         })
     };
     if end.is_empty() {
@@ -139,7 +164,9 @@ impl App {
             Ok((place, name.clone()))
         };
         match id {
-            "sessions.host" => self.add_from_host()?,
+            "sessions.host" | "sessions.host_new" => {
+                self.add_from_host(id == "sessions.host_new")?
+            }
             "sessions.open" => self.toggle_modal(Launcher::Sessions),
             "sessions.device_show" | "sessions.device_close" => {
                 let name = args.first().context(t!("which session?"))?;
@@ -163,6 +190,7 @@ impl App {
                 self.list_again_soon();
             }
             "sessions.refresh" => self.refresh_sessions(),
+            "sessions.server_restart" => self.ask_server_restart(),
             "sessions.label_prompt" => self.edit_session_label()?,
             "sessions.share" => {
                 let (place, name) = target()?;
@@ -231,7 +259,8 @@ impl App {
         let Some(ws) = self.remote.workspace.as_ref() else {
             return HashMap::new();
         };
-        ws.terminals
+        let mut shown: HashMap<_, _> = ws
+            .terminals
             .iter()
             .filter(|tab| {
                 self.panes
@@ -244,7 +273,13 @@ impl App {
                 let name = crate::remote::host_session_name(&ws.key, &ws.root, extra);
                 Some((name, tab.clone()))
             })
-            .collect()
+            .collect();
+        if let Some(pane) = self.panes.get(&self.docks.terminal).and_then(|p| {
+            (p.as_ref() as &dyn std::any::Any).downcast_ref::<robotou_term::TerminalPane>()
+        }) {
+            shown.extend(pane.shown_host_imports());
+        }
+        shown
     }
 
     /// The kept shells shown here: name → sub-tab.
@@ -351,7 +386,12 @@ impl App {
         let jobs_of = self.jobs_link();
         let others = self.sessions.others;
         let generation = self.workspace_generation;
-        let previous = self.sessions.labels.local_client();
+        let previous = self
+            .sessions
+            .labels
+            .local_client()
+            .or_else(|| self.sessions.server.as_ref()?.local_client());
+        let remote = host.is_some();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let local_client = previous.filter(|c| !c.is_closed()).or_else(kept::client);
@@ -372,11 +412,21 @@ impl App {
                 let link = link.ok_or_else(|| t!("no connection to the host's robotou server"))?;
                 host_sessions(&link, &end).map_err(|e| e.to_string())
             });
+            let server = if remote {
+                host.as_ref()
+                    .and_then(|h| h.as_ref().ok())
+                    .map(|h| lifecycle::Snapshot::read(&h.client, generation, true, &h.sessions))
+            } else {
+                local_client
+                    .as_ref()
+                    .map(|c| lifecycle::Snapshot::read(c, generation, false, &[]))
+            };
             let jobs = jobs_of.map(|(link, root)| {
                 let workspace = (!others).then_some(root.as_str());
                 link.with(|c| c.jobs(workspace)).map_err(|e| e.to_string())
             });
             let _ = tx.send(Listing {
+                server,
                 generation,
                 local_client,
                 local,
@@ -399,6 +449,8 @@ impl App {
         let id = self.sessions_id();
         if id.is_none() {
             self.sessions.labels = Default::default();
+            self.sessions.server = None;
+            self.sessions.imports.clear();
             // A refresh explicitly requested after opening job output still updates
             // job state. Do not keep polling the closed manager.
             if self.sessions.pending.is_none() {
@@ -408,7 +460,7 @@ impl App {
         if self.sessions.labels.changed() {
             self.refresh_sessions();
         }
-        let listing = match self.sessions.pending.as_ref().map(Receiver::try_recv) {
+        let mut listing = match self.sessions.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(listing)) => listing,
             Some(Err(TryRecvError::Empty)) => return told,
             Some(Err(TryRecvError::Disconnected)) => {
@@ -447,7 +499,15 @@ impl App {
             .as_ref()
             .and_then(|h| h.as_ref().ok())
             .map(|h| h.client.clone());
+        self.sessions.imports = listing
+            .host
+            .as_mut()
+            .and_then(|v| v.as_mut().ok())
+            .map(|host| std::mem::take(&mut host.imports))
+            .unwrap_or_default();
+        self.sessions.server = listing.server.take();
         let mut view = self.sessions_view(listing);
+        view.server = self.sessions.server.as_ref().map(|s| s.description(self));
         self.sessions.labels.update(&view, local, host);
         self.fill_usage(&mut view);
         self.deliver(id, &PaneEvent::Sessions(Arc::new(view)));
@@ -1036,6 +1096,18 @@ impl App {
                 let (key, root) = (ws.key.clone(), ws.root.clone());
                 if let Some(tab) = self.host_sessions_shown().remove(name) {
                     self.run_on_terminal("term.show_named", &[tab]);
+                } else if import::created_id(name).is_some() {
+                    let (instance, display) = self
+                        .sessions
+                        .imports
+                        .get(name)
+                        .cloned()
+                        .context(t!("Refresh the host session list and try again."))?;
+                    self.sync_terminal_size();
+                    let pane = self
+                        .terminal_pane_mut()
+                        .context(t!("Terminal unavailable"))?;
+                    import::resume(pane, name, &instance, &display).map_err(anyhow::Error::msg)?;
                 } else if let Some(extra) = crate::remote::host_session_extra(&key, &root, name) {
                     let extra = (!extra.is_empty()).then_some(extra);
                     self.open_remote_terminal_named(extra, true)

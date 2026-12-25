@@ -1,4 +1,4 @@
-//! A read-only inventory for the active SSH connection. Closing the popup drops
+//! Live inventory and new terminals on the active SSH connection. Closing the popup drops
 //! both the inventory and its reply channel. No local session file is involved.
 use crate::{app::App, modes::Mode};
 use anyhow::Context;
@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc, Weak};
 
 #[derive(Debug)]
 struct Entry {
+    display_name: String,
     name: String,
     instance: String,
     line: String,
@@ -39,6 +40,7 @@ fn entries(list: WorkspaceList) -> Vec<Entry> {
         rows.push(Entry {
             root: workspace.map(str::to_owned),
             clients: s.clients,
+            display_name: s.display_name,
             name: s.name,
             instance,
             line,
@@ -56,10 +58,28 @@ fn entries(list: WorkspaceList) -> Vec<Entry> {
 }
 
 #[derive(Debug)]
+struct NewSession {
+    label: String,
+    direct: bool,
+    error: Option<String>,
+    pending: Option<mpsc::Receiver<Result<Created, String>>>,
+}
+
+#[derive(Debug)]
+struct Created {
+    name: String,
+    instance: String,
+    label_failed: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct Picker {
     link: Weak<HostLink>,
     generation: u64,
     host: String,
+    root: String,
+    shortcut: Option<String>,
+    new: Option<NewSession>,
     query: String,
     all: Vec<Entry>,
     visible: Vec<usize>,
@@ -118,10 +138,79 @@ impl Picker {
             .filter(|(_, row)| row.line.to_lowercase().contains(&query))
             .map(|(i, _)| i)
             .collect();
+        // Keep Enter on the first live result, including after a refresh.
+        self.selected = usize::from(self.show_new_row() && !self.visible.is_empty());
+    }
+
+    fn show_new_row(&self) -> bool {
+        self.pending.is_none() && self.error.is_none() && self.query.is_empty()
+    }
+
+    pub(crate) fn creating(&self) -> bool {
+        self.new.is_some()
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.new.as_ref().is_some_and(|f| f.pending.is_some())
+    }
+
+    pub(crate) fn title(&self) -> &'static str {
+        if self.creating() {
+            "New session on host…"
+        } else {
+            "Add from host"
+        }
+    }
+
+    pub(crate) fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        if self.busy() {
+            return vec![("…", "Creating host session…")];
+        }
+        if self.creating() {
+            return vec![
+                (
+                    "Enter",
+                    if self.selected == 1 {
+                        "Cancel"
+                    } else {
+                        "Create"
+                    },
+                ),
+                ("Ctrl+S", "Create"),
+                ("Ctrl+U", "clear"),
+                ("Esc", "cancel"),
+            ];
+        }
+        let enter = if self.selected == 0 && self.show_new_row() {
+            "New session on host…"
+        } else {
+            "Open"
+        };
+        vec![("Enter", enter), ("F5", "refresh"), ("Ctrl+U", "clear")]
+    }
+
+    fn begin_new(&mut self, direct: bool) {
         self.selected = 0;
+        self.new = Some(NewSession {
+            direct,
+            label: String::new(),
+            error: None,
+            pending: None,
+        });
     }
 
     pub(crate) fn insert(&mut self, text: &str) {
+        if let Some(form) = &mut self.new {
+            if form.pending.is_none() {
+                form.error = None;
+                form.label.extend(
+                    text.chars()
+                        .filter(|c| !c.is_control())
+                        .take(256usize.saturating_sub(form.label.chars().count())),
+                );
+            }
+            return;
+        }
         self.query.extend(
             text.chars()
                 .filter(|c| !c.is_control())
@@ -131,43 +220,67 @@ impl Picker {
     }
 
     pub(crate) fn choose(&mut self, index: usize) {
-        self.selected = index.min(self.visible.len().saturating_sub(1));
+        if self.creating() {
+            return;
+        }
+        let count = self.visible.len() + usize::from(self.show_new_row());
+        self.selected = index.min(count.saturating_sub(1));
     }
 
     pub(crate) fn header(&self) -> String {
+        if let Some(form) = &self.new {
+            return t!("Display name (optional) · {name}", name = form.label);
+        }
         format!("{}  /  {}", self.host, self.query)
     }
 
     pub(crate) fn rows(&self) -> Vec<String> {
+        if let Some(form) = &self.new {
+            if form.pending.is_some() {
+                return vec![t!("Creating host session…")];
+            }
+            let mut rows = vec![t!("Create"), t!("Cancel")];
+            if let Some(error) = &form.error {
+                rows.push(error.clone());
+            }
+            rows.push(format!("{} · {}", self.host, self.root));
+            return rows;
+        }
         if self.pending.is_some() {
             return vec![t!("Listing host sessions…")];
         }
         if let Some(error) = &self.error {
             return vec![error.clone()];
         }
-        if self.all.is_empty() {
-            return vec![t!(
-                "No live sessions. Start a terminal on the host, then press F5."
-            )];
+        let mut rows = Vec::new();
+        if self.show_new_row() {
+            let key = self
+                .shortcut
+                .as_ref()
+                .map(|key| format!("  [{key}]"))
+                .unwrap_or_default();
+            rows.push(format!("＋ {}{key}", t!("New session on host…")));
         }
-        if self.visible.is_empty() {
-            return vec![t!("No matches. Ctrl+U clears the filter.")];
+        if self.visible.is_empty() && !self.query.is_empty() {
+            rows.push(t!("No matches. Ctrl+U clears the filter."));
         }
-        self.visible
-            .iter()
-            .map(|&i| self.all[i].line.clone())
-            .collect()
+        rows.extend(self.visible.iter().map(|&i| self.all[i].line.clone()));
+        rows
     }
 
     fn current(&self, app: &App) -> Option<Arc<HostLink>> {
-        let link = app.remote.workspace.as_ref()?.host_link()?;
-        (self.generation == app.workspace_generation && self.link.ptr_eq(&Arc::downgrade(&link)))
-            .then_some(link)
+        let ws = app.remote.workspace.as_ref()?;
+        let link = ws.host_link()?;
+        (self.generation == app.workspace_generation
+            && ws.root == self.root
+            && ws.key == self.host
+            && self.link.ptr_eq(&Arc::downgrade(&link)))
+        .then_some(link)
     }
 }
 
 impl App {
-    pub(super) fn add_from_host(&mut self) -> anyhow::Result<()> {
+    pub(super) fn add_from_host(&mut self, create: bool) -> anyhow::Result<()> {
         let ws = self
             .remote
             .workspace
@@ -180,6 +293,9 @@ impl App {
             generation: self.workspace_generation,
             link: Arc::downgrade(&link),
             host: ws.key.clone(),
+            root: ws.root.clone(),
+            shortcut: self.keymap.chord_for("term.new"),
+            new: None,
             query: String::new(),
             all: Vec::new(),
             visible: Vec::new(),
@@ -187,9 +303,61 @@ impl App {
             pending: None,
             error: None,
         };
-        picker.refresh(link);
+        if create {
+            picker.begin_new(true);
+        } else {
+            picker.refresh(link);
+        }
         self.mode = Mode::HostSessions(Box::new(picker));
         Ok(())
+    }
+
+    fn start_host_session(&mut self, picker: &mut Picker, link: &HostLink) {
+        let Some(form) = &mut picker.new else { return };
+        if form.pending.is_some() {
+            return;
+        }
+        let label = form.label.trim().to_owned();
+        if !robotou_server::proto::valid_session_label(&form.label) {
+            form.error = Some(t!("Use one line, up to 64 UTF-16 units."));
+            return;
+        }
+        let Some(client) = link.connected() else {
+            form.error = Some(t!("no connection to the host's robotou server"));
+            return;
+        };
+        if !client.can(CAN_SESSION_WORKSPACES) {
+            form.error = Some(t!("Update the host server to create resumable sessions."));
+            return;
+        }
+        let root = if self.remote.workspace.as_ref().is_some_and(|ws| ws.windows) {
+            robotou_remote::windows::native_path(&picker.root)
+        } else {
+            picker.root.clone()
+        };
+        self.sync_terminal_size();
+        let Some(terminal) = self.terminal_pane_mut() else {
+            form.error = Some(t!("Terminal unavailable"));
+            return;
+        };
+        let size = terminal.terminal_size();
+        // The display name never doubles as the attach key. Even two simultaneous
+        // submissions from different clients get separate shells.
+        let mut id = [0; 16];
+        if let Err(e) = rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut id) {
+            form.error = Some(e.to_string());
+            return;
+        }
+        let suffix = format!("host-{:032x}", u128::from_be_bytes(id));
+        let name = crate::remote::host_session_name(&picker.host, &picker.root, Some(&suffix));
+        let (tx, rx) = mpsc::channel();
+        picker.selected = 0;
+        form.pending = Some(rx);
+        // Never run a second create after a lost response, or switch to a new link.
+        std::thread::spawn(move || {
+            let result = create(&client, name, &root, size, &label);
+            let _ = tx.send(result);
+        });
     }
 
     pub(crate) fn poll_host_sessions(&mut self) -> bool {
@@ -203,6 +371,39 @@ impl App {
         let Mode::HostSessions(p) = &mut self.mode else {
             return false;
         };
+        if let Some(form) = &mut p.new {
+            let Some(rx) = &form.pending else {
+                return false;
+            };
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(t!("Check the host session list before trying again."))
+                }
+            };
+            form.pending = None;
+            match result {
+                Ok(created) => {
+                    let target = Attach {
+                        source: p.link.clone(),
+                        generation: p.generation,
+                        host: p.host.clone(),
+                        root: Some(p.root.clone()),
+                        display_name: form.label.trim().to_owned(),
+                        name: created.name,
+                        instance: created.instance,
+                    };
+                    self.mode = Mode::Normal;
+                    self.accept_host_attachment(target);
+                    if created.label_failed {
+                        self.notify(t!("Session created. Use F2 to set the display name."));
+                    }
+                }
+                Err(why) => form.error = Some(why),
+            }
+            return true;
+        }
         if !p.poll() {
             return false;
         }
@@ -215,50 +416,173 @@ impl App {
             unreachable!()
         };
         let Some(link) = p.current(self) else { return };
-        match key.code {
-            K::Esc => return,
-            K::F(5) if key.kind == KeyEventKind::Press => p.refresh(link),
-            K::Up => p.choose(p.selected.saturating_sub(1)),
-            K::Down => p.choose(p.selected + 1),
-            K::Home => p.choose(0),
-            K::End => p.choose(usize::MAX),
-            K::Backspace => {
-                p.query.pop();
-                p.filter();
-            }
-            K::Char('u') if key.modifiers == M::CONTROL => {
-                p.query.clear();
-                p.filter();
-            }
-            K::Char(c) if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
-                p.insert(&c.to_string())
-            }
-            K::Enter if key.kind == KeyEventKind::Press => {
-                if let Some(&i) = p.visible.get(p.selected) {
-                    let row = &p.all[i];
-                    let target = Attach {
-                        source: Arc::downgrade(&link),
-                        generation: p.generation,
-                        host: p.host.clone(),
-                        root: row.root.clone(),
-                        name: row.name.clone(),
-                        instance: row.instance.clone(),
-                    };
-                    if row.clients > 0 && !self.host_sessions_shown().contains_key(&row.name) {
-                        self.ask_then(
-                            share_question(&row.line),
-                            crate::confirm::Then::AttachHost(Box::new(target)),
-                        );
-                    } else {
-                        self.accept_host_attachment(target);
+        let press = key.kind == KeyEventKind::Press;
+        if p.busy() || key.kind == KeyEventKind::Release {
+            self.mode = Mode::HostSessions(p);
+            return;
+        }
+        if let Some(form) = &mut p.new {
+            let save = robotou_core::keymap::control(&key, 's');
+            match key.code {
+                K::Esc | K::Enter if press && (key.code == K::Esc || p.selected == 1) => {
+                    if form.direct {
+                        return;
                     }
-                    return;
+                    p.new = None;
+                    p.filter();
                 }
+                _ if press && (save || key.code == K::Enter) => {
+                    self.start_host_session(&mut p, &link)
+                }
+                K::Tab | K::BackTab | K::Up | K::Down => p.selected = 1 - p.selected,
+                K::Backspace => {
+                    form.label.pop();
+                    form.error = None;
+                }
+                K::Char('u') if key.modifiers == M::CONTROL => {
+                    form.label.clear();
+                    form.error = None;
+                }
+                K::Char(c) if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
+                    p.insert(&c.to_string())
+                }
+                _ => (),
             }
-            _ => {}
+        } else if press
+            && self
+                .keymap
+                .lookup(&key, None)
+                .is_some_and(|b| b.command.as_str() == "term.new")
+        {
+            p.begin_new(false);
+        } else {
+            match key.code {
+                K::Esc => return,
+                K::F(5) if key.kind == KeyEventKind::Press => p.refresh(link),
+                K::Up => p.choose(p.selected.saturating_sub(1)),
+                K::Down => p.choose(p.selected + 1),
+                K::Home => p.choose(0),
+                K::End => p.choose(usize::MAX),
+                K::Backspace => {
+                    p.query.pop();
+                    p.filter();
+                }
+                K::Char('u') if key.modifiers == M::CONTROL => {
+                    p.query.clear();
+                    p.filter();
+                }
+                K::Char(c) if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
+                    p.insert(&c.to_string())
+                }
+                K::Enter if key.kind == KeyEventKind::Press => {
+                    let offset = usize::from(p.show_new_row());
+                    if p.selected < offset {
+                        p.begin_new(false);
+                    } else if let Some(&i) = p.visible.get(p.selected - offset) {
+                        let row = &p.all[i];
+                        let target = Attach {
+                            source: Arc::downgrade(&link),
+                            generation: p.generation,
+                            host: p.host.clone(),
+                            root: row.root.clone(),
+                            display_name: row.display_name.clone(),
+                            name: row.name.clone(),
+                            instance: row.instance.clone(),
+                        };
+                        if row.clients > 0 && !self.host_sessions_shown().contains_key(&row.name) {
+                            self.ask_then(
+                                share_question(&row.line),
+                                crate::confirm::Then::AttachHost(Box::new(target)),
+                            );
+                        } else {
+                            self.accept_host_attachment(target);
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
         self.overlay_scrollbar_content.changed();
         self.mode = Mode::HostSessions(p);
+    }
+}
+
+/// Use the existing host protocol. Keep the initial attachment until we have
+/// the live instance for Resume; after this point the host alone owns the PTY.
+fn create(
+    client: &robotou_server::Client,
+    name: String,
+    root: &str,
+    size: (u16, u16),
+    label: &str,
+) -> Result<Created, String> {
+    let initial = client
+        .attach_with_options(
+            &name,
+            root,
+            "",
+            size.0,
+            size.1,
+            robotou_server::AttachOptions {
+                workspace_root: Some(root.into()),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| {
+            t!(
+                "Could not confirm creation: {error}. Check the host list.",
+                error = e
+            )
+        })?;
+    if !initial.created() {
+        initial.detach();
+        return Err(t!("Check the host session list before trying again."));
+    }
+    let label_failed = !label.is_empty() && client.set_session_label(&name, label).is_err();
+    let instance = client
+        .workspaces()
+        .ok()
+        .and_then(|list| {
+            list.workspaces
+                .into_iter()
+                .flat_map(|w| w.sessions)
+                .find(|row| row.session.name == name)?
+                .instance
+        })
+        .filter(|id| !id.is_empty());
+    initial.detach();
+    let instance =
+        instance.ok_or_else(|| t!("Session created. Refresh the host list to reconnect."))?;
+    Ok(Created {
+        name,
+        instance,
+        label_failed,
+    })
+}
+
+/// Reserved suffix for independently hosted shells. Ordinary workspace tabs retain
+/// their original relaunch and ownership rules.
+pub(super) fn created_id(name: &str) -> Option<&str> {
+    let (_, id) = name.rsplit_once("-host-")?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+pub(super) fn resume(
+    pane: &mut robotou_term::TerminalPane,
+    name: &str,
+    instance: &str,
+    display: &str,
+) -> Result<(), String> {
+    if let Some(id) = created_id(name) {
+        let label = if display.is_empty() || !robotou_server::proto::valid_session_label(display) {
+            format!("shell-{}", &id[..8])
+        } else {
+            display.to_owned()
+        };
+        pane.resume_host_session_as(name, instance, &label)
+    } else {
+        pane.resume_host_session(name, instance)
     }
 }
 
@@ -266,6 +590,7 @@ impl App {
 /// an unassigned shell's current directory as a workspace identity.
 #[derive(Debug)]
 pub(crate) struct Attach {
+    display_name: String,
     source: Weak<HostLink>,
     generation: u64,
     host: String,
@@ -338,7 +663,7 @@ impl App {
         let result = self
             .terminal_pane_mut()
             .ok_or_else(|| t!("Terminal unavailable"))
-            .and_then(|pane| pane.resume_host_session(&target.name, &target.instance));
+            .and_then(|pane| resume(pane, &target.name, &target.instance, &target.display_name));
         match result {
             Ok(()) => self.focus_terminal_panel(),
             Err(err) => self.notify(err),
@@ -381,6 +706,9 @@ mod tests {
             link: Weak::new(),
             generation: 0,
             host: "host".into(),
+            root: "/work/app".into(),
+            shortcut: None,
+            new: None,
             query: String::new(),
             all: vec![],
             visible: vec![],

@@ -7,9 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use crate::client::{no_server, start_and_connect, Client, START_TIMEOUT};
+use crate::client::{start_and_connect, Client, START_TIMEOUT};
 use crate::place::Place;
-use crate::proto::{Environment, CAN};
+use crate::proto::{Environment, CAN_ENVIRONMENT, CAN_REMOVE};
 
 /// A connection to the local server.
 pub struct Local {
@@ -43,14 +43,16 @@ pub(crate) fn connect_with(
         place.create_dir()?;
         start_and_connect(place, || start(place))
     };
-    let apart = match at(place) {
-        Found::Good(client) => Ok(client),
-        Found::Nothing => start_at(place),
-        Found::Other(_) => match at(&place.beside()) {
-            Found::Good(client) => Ok(client),
-            Found::Nothing => start_at(&place.beside()),
-            Found::Other(why) => Err(why),
+    // Optional additions (metrics, layouts, etc.) must not fork another daemon.
+    let usable = |client: &Client| client.can(CAN_ENVIRONMENT) && client.can(CAN_REMOVE);
+    let apart = match crate::stdio::managed_server(place) {
+        Ok((_, Some(client))) if usable(&client) => Ok(client),
+        Ok((_, Some(_))) => match crate::stdio::existing_sibling(place, usable) {
+            Some((_, client)) => Ok(client),
+            None => start_at(&place.beside()),
         },
+        Ok((selected, None)) => start_at(&selected),
+        Err(e) => Err(e),
     };
     finish(apart, environment)
 }
@@ -68,24 +70,6 @@ fn finish(apart: io::Result<Client>, environment: Environment) -> io::Result<Loc
         client: client.with_environment(environment)?,
         on_a_thread,
     })
-}
-
-/// What runs at a place.
-enum Found {
-    /// A server that can do all this robotou's can.
-    Good(Client),
-    /// One that cannot, or does not answer as it should: why not.
-    Other(io::Error),
-    Nothing,
-}
-
-fn at(place: &Place) -> Found {
-    match Client::connect(place) {
-        Ok(client) if CAN.iter().all(|what| client.can(what)) => Found::Good(client),
-        Err(e) if no_server(&e) => Found::Nothing,
-        Ok(_) => Found::Other(io::Error::other("the robotou server here is an older one")),
-        Err(e) => Found::Other(e),
-    }
 }
 
 /// Why this process first had to run the server on a thread.

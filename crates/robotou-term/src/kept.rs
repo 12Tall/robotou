@@ -35,7 +35,9 @@ fn server() -> Option<&'static Server> {
 
 /// The server's client, when it runs. Asking does not start it.
 pub fn client() -> Option<Client> {
-    Client::connect(&server()?.place).ok()
+    robotou_server::stdio::workspace_server(&server()?.place)
+        .ok()?
+        .1
 }
 
 /// A separate connection used by the terminal's kept-session probe transport.
@@ -182,18 +184,18 @@ pub fn list() -> Vec<KeptSession> {
 
 /// Keep the listing and any subsequent display-name updates on the same connection.
 pub fn list_on(client: &Client) -> std::io::Result<Vec<KeptSession>> {
-    Ok(client
-        .list()?
-        .into_iter()
-        .map(|s| KeptSession {
-            name: s.name,
-            display_name: s.display_name,
-            clients: s.clients,
-            activity: s.activity,
-            command: s.command,
-            dir: s.dir,
-        })
-        .collect())
+    Ok(client.list()?.into_iter().map(listed_session).collect())
+}
+
+pub fn listed_session(s: robotou_server::proto::SessionInfo) -> KeptSession {
+    KeptSession {
+        name: s.name,
+        display_name: s.display_name,
+        clients: s.clients,
+        activity: s.activity,
+        command: s.command,
+        dir: s.dir,
+    }
 }
 
 fn session(name: &str) -> Option<KeptSession> {

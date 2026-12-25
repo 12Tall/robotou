@@ -898,7 +898,7 @@ impl CompletionContext {
     }
 }
 
-const SERVER_COMMANDS: [(&str, &str); 15] = [
+const SERVER_COMMANDS: [(&str, &str); 16] = [
     ("run", "run the server"),
     ("attach", "attach to a terminal"),
     ("stdio", "relay standard input and output"),
@@ -911,7 +911,8 @@ const SERVER_COMMANDS: [(&str, &str); 15] = [
     ("interrupt", "interrupt a terminal"),
     ("jobs", "list jobs"),
     ("logs", "show job output"),
-    ("stop", "stop the server"),
+    ("restart", "queue a manager restart and preserve terminals"),
+    ("stop", "stop the server and end terminals"),
     ("status", "show server status"),
     ("uninstall", "remove the server"),
 ];
@@ -2104,6 +2105,7 @@ mod tests {
             "stdio",
             "list",
             "jobs",
+            "restart",
             "stop",
             "status",
             "uninstall",

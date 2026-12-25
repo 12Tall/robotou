@@ -131,7 +131,7 @@ const USAGE: &str = "usage: robotou [<folder>] [--session <name>] [--fresh] [--w
        robotou session delete <name>
        robotou session prune [--json] [--yes]
        robotou completions bash|zsh|fish|powershell|install [shell]
-       robotou server run|attach|list|workspaces|kill|stop|status
+       robotou server run|attach|list|workspaces|kill|restart|stop|status
 
   <folder>          open this folder, with its own session (default: the last workspace)
   --session <name>  session to load and save

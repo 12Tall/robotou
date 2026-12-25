@@ -337,6 +337,11 @@ impl TerminalPane {
         self.sessions.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// Current PTY geometry for creating a detached shell on the SSH host.
+    pub fn terminal_size(&self) -> Size {
+        self.size
+    }
+
     /// Index of the active session.
     pub fn active_index(&self) -> usize {
         self.active
@@ -710,8 +715,29 @@ impl TerminalPane {
             .collect()
     }
 
+    /// Active imports have no entry in the saved workspace layout.
+    pub fn shown_host_imports(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.sessions.iter().filter_map(|s| {
+            s.imported_instance()?;
+            if !s.host_is_shown() {
+                return None;
+            }
+            Some((s.host_session_name()?.to_owned(), s.name.clone()))
+        })
+    }
+
     /// Show a live shell without claiming it as a terminal owned by this workspace.
     pub fn resume_host_session(&mut self, name: &str, instance: &str) -> Result<(), String> {
+        self.resume_host_session_as(name, instance, name)
+    }
+
+    /// A human-readable tab label is never used as the remote attach key.
+    pub fn resume_host_session_as(
+        &mut self,
+        name: &str,
+        instance: &str,
+        label: &str,
+    ) -> Result<(), String> {
         let dialer = self
             .host_dialer
             .clone()
@@ -734,7 +760,7 @@ impl TerminalPane {
             self.hide = false;
             return Ok(());
         }
-        let base = format!("{name} (host)");
+        let base = format!("{label} (host)");
         let mut tab = base.clone();
         let mut suffix = 2;
         while self.sessions.iter().any(|s| s.name == tab) {
@@ -850,6 +876,12 @@ impl TerminalPane {
     /// starts no new one.
     pub fn close_named(&mut self, name: &str) {
         if let Some(index) = self.sessions.iter().position(|s| s.name == name) {
+            // Close the final host import exactly like its tab button. Otherwise an
+            // empty visible panel would ask for an unrelated default host shell.
+            if self.sessions[index].imported_instance().is_some() {
+                self.close_tab(index);
+                return;
+            }
             let mut gone = self.sessions.remove(index);
             gone.kill();
             if let Some(name) = &gone.kept {

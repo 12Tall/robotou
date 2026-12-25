@@ -1015,10 +1015,22 @@ impl App {
             return;
         }
         match std::mem::take(&mut self.mode) {
+            Mode::HostSessions(state) if state.busy() => self.mode = Mode::HostSessions(state),
             Mode::HostSessions(mut state) if contains(area, ev.column, ev.row) => {
                 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
                 let index =
                     ui::popup_row_at(area, state.selected, state.rows().len(), ev.column, ev.row);
+                if state.creating() {
+                    self.mode = Mode::HostSessions(state);
+                    if let Some(i) = index.filter(|&i| i < 2 && self.clicks == 1) {
+                        let code = if i == 0 { KeyCode::Enter } else { KeyCode::Esc };
+                        if let Mode::HostSessions(form) = &mut self.mode {
+                            form.selected = i;
+                        }
+                        self.host_session_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                    return;
+                }
                 if let Some(i) = index {
                     state.choose(i);
                 }

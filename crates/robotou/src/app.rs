@@ -5488,6 +5488,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("remote.usb.list", "List local USB devices").slash("remote usb list"),
         CommandSpec::new("sessions.open", "Session manager").slash("sessions"),
         CommandSpec::new("sessions.host", "Add from host").slash("sessions host"),
+        CommandSpec::new("sessions.host_new", "New session on host…").slash("sessions new-host"),
         CommandSpec::new("sessions.devices", "Telnet / Serial").slash("sessions devices"),
         CommandSpec::new("sessions.telnet", "New Telnet session")
             .slash("telnet")

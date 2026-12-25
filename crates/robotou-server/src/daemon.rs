@@ -1,10 +1,12 @@
 //! The server: it owns the sessions (a PTY, its program and a `vt100` screen each) and serves
 //! clients over a local socket. Sessions outlive the clients that show them.
 
+pub(crate) mod keepers;
+mod route;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1174,8 +1176,16 @@ fn read_output(session: Arc<Session>, mut reader: Box<dyn Read + Send>) {
     session.drained.store(true, Ordering::Relaxed);
 }
 
+/// Admission, the idle deadline and the final exit decision share one lock.
+struct Activity {
+    connections: usize,
+    idle_since: Instant,
+    restart_when_idle: bool,
+}
+
 /// The running server.
 pub struct Server {
+    role: keepers::Role,
     place: Place,
     token: String,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -1184,7 +1194,7 @@ pub struct Server {
     metrics: Mutex<crate::metrics::MetricsSampler>,
     drafts: Arc<crate::collab::Hub>,
     kept_process_idle: Duration,
-    clients: AtomicUsize,
+    activity: Mutex<Activity>,
     /// The connections of the clients, to hang up on when the server stops.
     conns: Mutex<HashMap<u64, Arc<Conn>>>,
     next_id: AtomicU64,
@@ -1260,6 +1270,22 @@ pub(crate) fn serve_with_kept_idle(
     kept_process_idle: Duration,
     ready: impl FnOnce(),
 ) -> Result<(), ServeError> {
+    serve_role(
+        place,
+        idle,
+        kept_process_idle,
+        keepers::Role::Embedded,
+        ready,
+    )
+}
+
+fn serve_role(
+    place: &Place,
+    idle: Duration,
+    kept_process_idle: Duration,
+    role: keepers::Role,
+    ready: impl FnOnce(),
+) -> Result<(), ServeError> {
     place.create_dir()?;
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -1278,6 +1304,7 @@ pub(crate) fn serve_with_kept_idle(
         .try_overwrite(true)
         .create_sync()?;
     let server = Arc::new(Server {
+        role,
         place: place.clone(),
         token,
         sessions: Mutex::new(HashMap::new()),
@@ -1286,7 +1313,11 @@ pub(crate) fn serve_with_kept_idle(
         metrics: Mutex::new(crate::metrics::MetricsSampler::new()),
         drafts: Arc::new(crate::collab::Hub::persistent(place.dir())?),
         kept_process_idle,
-        clients: AtomicUsize::new(0),
+        activity: Mutex::new(Activity {
+            connections: 0,
+            idle_since: Instant::now(),
+            restart_when_idle: false,
+        }),
         conns: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         stop: AtomicBool::new(false),
@@ -1297,15 +1328,23 @@ pub(crate) fn serve_with_kept_idle(
     }
     ready();
     for stream in listener.incoming() {
-        if server.stop.load(Ordering::Relaxed) {
-            break;
+        {
+            let mut activity = lock(&server.activity);
+            if server.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if stream.is_ok() {
+                activity.connections += 1;
+            }
         }
         let Ok(stream) = stream else { continue };
         let server = Arc::clone(&server);
-        server.clients.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             serve_client(&server, stream);
-            server.clients.fetch_sub(1, Ordering::Relaxed);
+            let mut activity = lock(&server.activity);
+            activity.connections -= 1;
+            // Even a short connection between two watchdog ticks resets the idle timer.
+            activity.idle_since = Instant::now();
         });
     }
     for session in lock(&server.sessions).drain().map(|(_, s)| s) {
@@ -1321,7 +1360,7 @@ pub(crate) fn serve_with_kept_idle(
     }
     drop(listener);
     let since = Instant::now();
-    while server.clients.load(Ordering::Relaxed) > 0 && since.elapsed() < Duration::from_secs(2) {
+    while lock(&server.activity).connections > 0 && since.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
     #[cfg(unix)]
@@ -1333,7 +1372,6 @@ pub(crate) fn serve_with_kept_idle(
 
 /// Stops the server once it has been idle for `idle`.
 fn watch_idle(server: &Arc<Server>, idle: Duration) {
-    let mut since = Instant::now();
     while !server.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
         let expired: Vec<String> = lock(&server.kept_processes)
@@ -1350,19 +1388,40 @@ fn watch_idle(server: &Arc<Server>, idle: Duration) {
                 process.terminate(crate::proto::Signal::Kill);
             }
         }
-        let busy = server.clients.load(Ordering::Relaxed) > 0
+        let mut activity = lock(&server.activity);
+        let busy = activity.connections > 0
             || !lock(&server.sessions).is_empty()
             || !lock(&server.kept_processes).is_empty()
-            || server.drafts.has_dirty();
+            || server.drafts.has_dirty()
+            || (!activity.restart_when_idle
+                && server.role.manager().is_some_and(keepers::Host::occupied));
         if busy {
-            since = Instant::now();
-        } else if since.elapsed() >= idle && server.drafts.close_if_clean() {
-            server.shut_down();
+            activity.idle_since = Instant::now();
+        } else if (activity.idle_since.elapsed() >= idle || activity.restart_when_idle)
+            && server.drafts.close_if_clean()
+            && !server.stop.swap(true, Ordering::Relaxed)
+        {
+            // Wake accept only after releasing the lock needed by incoming streams.
+            drop(activity);
+            let _ = server.place.connect();
         }
     }
 }
 
 impl Server {
+    fn label_place(&self) -> &Place {
+        match &self.role {
+            keepers::Role::Keeper(owner) => owner,
+            _ => &self.place,
+        }
+    }
+    fn live(&self) -> io::Result<crate::proto::WorkspaceList> {
+        match self.role.manager() {
+            Some(pool) => pool.inventory(),
+            None => Ok(self.workspaces()),
+        }
+    }
+
     /// Stops accepting: the accept loop is woken by a connection of its own.
     fn shut_down(&self) {
         if !self.stop.swap(true, Ordering::Relaxed) {
@@ -1430,7 +1489,7 @@ impl Server {
         session.workspace_root = workspace_root;
         let session = Arc::new(session);
         // Restore before publishing the session to list/attach/watch clients.
-        if let Some(label) = crate::labels::load(&self.place, session.label_root(), name) {
+        if let Some(label) = crate::labels::load(self.label_place(), session.label_root(), name) {
             lock(&session.label).text = label;
         }
         let reader = lock(&session.master)
@@ -1771,7 +1830,15 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
         return;
     }
     let _ = conn.stream.set_recv_timeout(None);
-    while let Ok(Some(frame)) = read_frame(&mut &conn.stream) {
+    let mut routes = route::Routes::default();
+    while let Ok(Some(mut frame)) = read_frame(&mut &conn.stream) {
+        if server.role.manager().is_some() {
+            match routes.channel(conn, &mut frame) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
         match frame.kind {
             Kind::Data => {
                 let Ok((channel, bytes)) = frame.channel() else {
@@ -1832,7 +1899,7 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                 }
             }
             Kind::Request => {
-                let request = match frame.parse::<Request>() {
+                let mut request = match frame.parse::<Request>() {
                     Ok(request) => request,
                     // A request this server does not know (from a newer robotou): answered,
                     // so the connection and what else it carries go on.
@@ -1858,6 +1925,26 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                         None => break,
                     },
                 };
+                if let Some(pool) = server.role.manager() {
+                    match routes.request(pool, conn, &mut request) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+                if matches!(server.role, keepers::Role::Keeper(_)) && !route::allowed(&request.op) {
+                    if conn
+                        .reply(&Reply::error(
+                            request.id,
+                            "unsupported",
+                            "invalid terminal keeper operation",
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 match request.op {
                     Op::Bye => break,
                     Op::Stop if !server.drafts.close_if_clean() => {
@@ -1868,6 +1955,12 @@ fn serve_conn(server: &Arc<Server>, conn: &Arc<Conn>) {
                         if matches!(request.op, Op::StopDiscardDrafts) {
                             if let Err(err) = server.drafts.discard_and_close() {
                                 let _ = conn.reply(&io_error(request.id, &err));
+                                continue;
+                            }
+                        }
+                        if let Some(pool) = server.role.manager() {
+                            if let Err(e) = pool.stop_all() {
+                                let _ = conn.reply(&io_error(request.id, &e));
                                 continue;
                             }
                         }
@@ -1920,6 +2013,16 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
             can: crate::proto::CAN
                 .iter()
                 .filter(|capability| {
+                    if matches!(server.role, keepers::Role::Keeper(_)) {
+                        return matches!(
+                            **capability,
+                            crate::proto::CAN_ENVIRONMENT
+                                | crate::proto::CAN_PARTS
+                                | crate::proto::CAN_SESSION_LABELS
+                                | crate::proto::CAN_SESSION_WORKSPACES
+                                | crate::proto::CAN_SESSION_HISTORY
+                        );
+                    }
                     !matches!(
                         **capability,
                         crate::proto::CAN_SCOPED_FILES
@@ -1932,11 +2035,15 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
                     ) || crate::scoped_files::supported()
                 })
                 .copied()
+                .chain(server.role.capability())
                 .chain([
                     crate::proto::CAN_SHELL_INTEGRATION,
                     crate::proto::CAN_PROBE_ADMISSION,
                 ])
-                .chain(cfg!(target_os = "linux").then_some(crate::proto::CAN_USB_PROBE))
+                .chain(
+                    (cfg!(target_os = "linux") && !matches!(server.role, keepers::Role::Keeper(_)))
+                        .then_some(crate::proto::CAN_USB_PROBE),
+                )
                 .map(str::to_string)
                 .collect(),
         },
@@ -1947,6 +2054,53 @@ fn welcome(server: &Server, conn: &Conn) -> bool {
 fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Result<()> {
     let rid = request.id;
     match request.op {
+        Op::TerminalEndpoint { name, create } => {
+            let Some(host) = server.role.manager() else {
+                return conn.reply(&Reply::error(
+                    rid,
+                    "unsupported",
+                    "terminal host unavailable",
+                ));
+            };
+            match host.endpoint(&name, create) {
+                Ok((_, legacy)) => conn.reply(&Reply::ok(rid, !legacy)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => conn.reply(&Reply::error(
+                    rid,
+                    "missing",
+                    "terminal instance no longer exists",
+                )),
+                Err(e) => conn.reply(&io_error(rid, &e)),
+            }
+        }
+        Op::Lifecycle { restart_when_idle } => {
+            let terminals = match server.live() {
+                Ok(list) => {
+                    list.unassigned.len()
+                        + list
+                            .workspaces
+                            .iter()
+                            .map(|w| w.sessions.len())
+                            .sum::<usize>()
+                }
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
+            let (connections, restarting) = {
+                let mut activity = lock(&server.activity);
+                activity.restart_when_idle |= restart_when_idle;
+                (activity.connections, activity.restart_when_idle)
+            };
+            let processes = lock(&server.kept_processes).len();
+            conn.reply(&Reply::ok(
+                rid,
+                crate::proto::Lifecycle {
+                    connections,
+                    terminals,
+                    processes,
+                    dirty: server.drafts.has_dirty(),
+                    restarting,
+                },
+            ))
+        }
         Op::Info => conn.reply(&Reply::ok(rid, crate::host::info())),
         Op::WorkspaceLayoutHistory { root } => {
             let place = server.place.clone();
@@ -2025,7 +2179,9 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             let label = label.trim();
             // Serialize persistence with updates and explicit removal. A failed
             // write must never replace the last acknowledged name or notify peers.
-            if let Err(e) = crate::labels::save(&server.place, session.label_root(), &name, label) {
+            if let Err(e) =
+                crate::labels::save(server.label_place(), session.label_root(), &name, label)
+            {
                 drop(current);
                 return conn.reply(&Reply::error(rid, "io", e.to_string()));
             }
@@ -2061,7 +2217,10 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             std::thread::spawn(move || send_labels(&conn, channel, &window, session, id, rx));
             Ok(())
         }
-        Op::Workspaces => conn.reply(&Reply::ok(rid, server.workspaces())),
+        Op::Workspaces => match server.live() {
+            Ok(list) => conn.reply(&Reply::ok(rid, list)),
+            Err(e) => conn.reply(&io_error(rid, &e)),
+        },
         Op::Resume {
             name,
             instance,
@@ -2089,8 +2248,20 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             )
         }
         Op::List => {
-            let mut list: Vec<SessionInfo> =
-                lock(&server.sessions).values().map(|s| s.info()).collect();
+            let mut list: Vec<SessionInfo> = if let Some(pool) = server.role.manager() {
+                match pool.inventory() {
+                    Ok(list) => list
+                        .workspaces
+                        .into_iter()
+                        .flat_map(|w| w.sessions)
+                        .chain(list.unassigned)
+                        .map(|s| s.session)
+                        .collect(),
+                    Err(e) => return conn.reply(&io_error(rid, &e)),
+                }
+            } else {
+                lock(&server.sessions).values().map(|s| s.info()).collect()
+            };
             list.sort_by(|a, b| a.name.cmp(&b.name));
             conn.reply(&Reply::ok(rid, list))
         }
@@ -2674,9 +2845,12 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
                     // daemon restart preserves its workspace name.
                     let mut label = lock(&session.label);
                     if !label.closed && !label.text.is_empty() {
-                        if let Err(e) =
-                            crate::labels::save(&server.place, session.label_root(), &name, "")
-                        {
+                        if let Err(e) = crate::labels::save(
+                            server.label_place(),
+                            session.label_root(),
+                            &name,
+                            "",
+                        ) {
                             drop(label);
                             return conn.reply(&Reply::error(rid, "io", e.to_string()));
                         }

@@ -63,7 +63,7 @@ impl Mode {
             Mode::Ports(_) => "PORTS",
             Mode::Lsp(_) => "LSP",
             Mode::SessionLabel(_) => "Display name",
-            Mode::HostSessions(_) => "Add from host",
+            Mode::HostSessions(state) => state.title(),
             Mode::Devices(_) => "Telnet / Serial",
             Mode::Quark(_) => "Quark Drive",
             Mode::Usb(_) => "USB",
@@ -252,7 +252,7 @@ impl Mode {
                 ]
             }
             Mode::Ports(_) => vec![("Enter", "forward / stop"), ("type", "8080:3000")],
-            Mode::HostSessions(_) => vec![("Enter", "Add from host"), ("F5", "refresh")],
+            Mode::HostSessions(state) => state.keys(),
             Mode::Devices(state) => return state.keys(),
             Mode::Quark(state) => return state.keys(),
             Mode::Usb(state) if state.sharing_active() => {
