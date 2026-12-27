@@ -1572,6 +1572,8 @@ fn kept_shells_outlive_their_pane_and_are_not_shared() {
         assert_eq!(names(&second), [other.clone(), name.clone()]);
     }
     wait_until("it is shown in both", || shows(&mut second));
+    // Its own shell starts in the background: closing the pane first would leave none to keep.
+    wait_until("the second shell started", || alive(&other));
 
     // Both go, as with `detach`: the shells stay, and the next start shows the first one again.
     drop(first);
