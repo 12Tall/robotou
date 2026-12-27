@@ -288,6 +288,23 @@ fn cli_finds_the_host_after_restart_while_the_terminal_keeps_writing() {
     until(|| host.active().is_empty() && !robotou_server::daemon::holds(&host.place));
 }
 
+/// A host still winding down looks like one whose manager was lost: the next `status` would start
+/// a new manager, and the server just stopped would be back.
+#[test]
+fn a_stopped_server_is_not_started_again_by_the_next_command() {
+    let mut host = Host::new();
+    let manager = host.start();
+    let shell = host.open(&manager, "stopped");
+    check(&shell, "echo $((8*111))", "set /a 8*111", "888");
+    manager.stop().unwrap();
+    assert!(host.active().is_empty(), "the host outlived the stop");
+    drop((shell, manager));
+    until(|| host.manager.as_mut().unwrap().try_wait().unwrap().is_some());
+    let status = host.cmd().arg("status").output().unwrap();
+    assert_eq!(status.status.code(), Some(3));
+    assert!(!robotou_server::daemon::holds(&host.place));
+}
+
 /// Supply a separately built 0.10.4 server to exercise the original wire format.
 #[test]
 #[ignore = "requires ROBOTOU_TEST_SERVER_104"]

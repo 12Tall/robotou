@@ -6,6 +6,9 @@ use crate::client::{self, Client};
 use crate::proto::{WorkspaceList, CAN_TERMINAL_KEEPER, CAN_TERMINAL_MANAGER};
 
 const HOST: &str = "pty-v1";
+/// How long a stop waits for the host to let go of its place: more than the two seconds the host
+/// gives its own clients.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn endpoint(owner: &Place) -> Place {
     Place::at(owner.dir().join(HOST))
@@ -227,6 +230,13 @@ impl Host {
         let mut stopping = lock(&self.stopping);
         if let Some(c) = Self::connect(&self.place)? {
             c.stop()?;
+            drop(c);
+            // It answers before it winds down. Left alone, it would look like a host whose manager
+            // was lost, and the next command would start a manager for it again.
+            let since = Instant::now();
+            while holds(&self.place) && since.elapsed() < STOP_WAIT {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         *stopping = true;
         Ok(())
