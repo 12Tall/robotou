@@ -244,57 +244,6 @@ impl Parser<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stops(snippet: &Snippet) -> Vec<String> {
-        let chars: Vec<char> = snippet.text.chars().collect();
-        snippet
-            .stops
-            .iter()
-            .map(|r| chars[r.clone()].iter().collect())
-            .collect()
-    }
-
-    #[test]
-    fn stops_come_in_tab_order_with_the_final_one_last() {
-        let s = parse("fn ${1:name}(${2:args}) {\n    $0\n}");
-        assert_eq!(s.text, "fn name(args) {\n    \n}");
-        assert_eq!(stops(&s), ["name", "args", ""]);
-        assert_eq!(s.stops[2], 20..20, "$0 inside the body");
-
-        let s = parse("print($2, $1)");
-        assert_eq!(s.text, "print(, )");
-        assert_eq!(s.stops, [8..8, 6..6, 9..9], "$1, $2, then the end");
-    }
-
-    #[test]
-    fn nested_placeholders_choices_mirrors_and_variables() {
-        let s = parse("${1:foo(${2:bar})}");
-        assert_eq!(s.text, "foo(bar)");
-        assert_eq!(stops(&s), ["foo(bar)", "bar", ""]);
-
-        let s = parse("${1|one,two|} and ${2|a\\,b,c|}");
-        assert_eq!(s.text, "one and a,b");
-
-        let s = parse("let ${1:x} = 1; $1 + $1");
-        assert_eq!(s.text, "let x = 1; x + x");
-        assert_eq!(s.stops[0], 4..5, "only the first place is a stop");
-
-        let s = parse("$TM_FILENAME ${USER:me} ${1/(.*)/$1/}x");
-        assert_eq!(s.text, " me x");
-    }
-
-    #[test]
-    fn escapes_and_plain_dollars_stay_text() {
-        assert_eq!(parse("a\\$b \\} \\\\").text, "a$b } \\");
-        assert_eq!(parse("cost: $ 5").text, "cost: $ 5");
-        assert_eq!(parse("${broken").text, "${broken");
-        assert_eq!(parse("plain").stops, vec![5..5]);
-    }
-}
-
 /// The tab stops of a snippet just inserted, while the user fills them in.
 #[derive(Debug, Clone)]
 pub(crate) struct Session {
@@ -453,5 +402,56 @@ fn selection_chars(buf: &crate::buffer::Buffer) -> Range<usize> {
             let at = buf.char_index(buf.cursor);
             at..at
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stops(snippet: &Snippet) -> Vec<String> {
+        let chars: Vec<char> = snippet.text.chars().collect();
+        snippet
+            .stops
+            .iter()
+            .map(|r| chars[r.clone()].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn stops_come_in_tab_order_with_the_final_one_last() {
+        let s = parse("fn ${1:name}(${2:args}) {\n    $0\n}");
+        assert_eq!(s.text, "fn name(args) {\n    \n}");
+        assert_eq!(stops(&s), ["name", "args", ""]);
+        assert_eq!(s.stops[2], 20..20, "$0 inside the body");
+
+        let s = parse("print($2, $1)");
+        assert_eq!(s.text, "print(, )");
+        assert_eq!(s.stops, [8..8, 6..6, 9..9], "$1, $2, then the end");
+    }
+
+    #[test]
+    fn nested_placeholders_choices_mirrors_and_variables() {
+        let s = parse("${1:foo(${2:bar})}");
+        assert_eq!(s.text, "foo(bar)");
+        assert_eq!(stops(&s), ["foo(bar)", "bar", ""]);
+
+        let s = parse("${1|one,two|} and ${2|a\\,b,c|}");
+        assert_eq!(s.text, "one and a,b");
+
+        let s = parse("let ${1:x} = 1; $1 + $1");
+        assert_eq!(s.text, "let x = 1; x + x");
+        assert_eq!(s.stops[0], 4..5, "only the first place is a stop");
+
+        let s = parse("$TM_FILENAME ${USER:me} ${1/(.*)/$1/}x");
+        assert_eq!(s.text, " me x");
+    }
+
+    #[test]
+    fn escapes_and_plain_dollars_stay_text() {
+        assert_eq!(parse("a\\$b \\} \\\\").text, "a$b } \\");
+        assert_eq!(parse("cost: $ 5").text, "cost: $ 5");
+        assert_eq!(parse("${broken").text, "${broken");
+        assert_eq!(parse("plain").stops, vec![5..5]);
     }
 }

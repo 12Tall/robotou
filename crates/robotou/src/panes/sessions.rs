@@ -144,6 +144,7 @@ pub struct SessionsPane {
     sort: JobSort,
     marks: Marking<String>,
     content: robotou_core::scrollbar::ScrollContent,
+    empty_action_hits: Vec<(u16, std::ops::Range<u16>, &'static str)>,
 }
 
 impl Default for SessionsPane {
@@ -169,6 +170,7 @@ impl SessionsPane {
             sort: JobSort::default(),
             marks: Marking::default(),
             content: robotou_core::scrollbar::ScrollContent::new(),
+            empty_action_hits: Vec::new(),
         }
     }
 
@@ -312,6 +314,29 @@ impl SessionsPane {
     }
 
     fn tree_lines(&self, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+        self.tree_lines_with_actions(width, true)
+    }
+
+    fn empty_actions(&self) -> Vec<(String, &'static str)> {
+        if !self.items().is_empty() || !self.filter.is_empty() {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        if self.browser.main_window() {
+            actions.push((
+                format!("[l {}]", tr("Open local folder")),
+                "workspace.open_local_prompt",
+            ));
+        }
+        actions.push((format!("[n {}]", tr("New terminal")), "term.new"));
+        actions
+    }
+
+    fn tree_lines_with_actions(
+        &self,
+        width: usize,
+        include_empty_actions: bool,
+    ) -> (Vec<Line<'static>>, Vec<usize>) {
         let dim = Style::default().fg(Color::DarkGray);
         let mut lines = Vec::new();
         let mut at = Vec::new();
@@ -326,6 +351,7 @@ impl SessionsPane {
             }
             lines.push(Line::from(spans));
         }
+        let empty = self.items().is_empty();
         let groups = [
             (
                 SessionPlace::Local,
@@ -414,6 +440,18 @@ impl SessionsPane {
             for (idx, row) in attached.into_iter().enumerate() {
                 at.push(lines.len());
                 lines.push(tree_attached_line(row, idx == last, width));
+            }
+        }
+        if empty {
+            if !self.filter.is_empty() {
+                lines.push(Line::raw(t!("No matches. Esc clears the filter.")));
+            } else if include_empty_actions {
+                let action = Style::default().fg(Color::Cyan);
+                lines.extend(
+                    self.empty_actions()
+                        .into_iter()
+                        .map(|(label, _)| Line::styled(label, action)),
+                );
             }
         }
         (lines, at)
@@ -846,12 +884,29 @@ impl Pane for SessionsPane {
         focused: bool,
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
+        self.empty_action_hits.clear();
         let mut area = area;
         if self.render_browser(&mut area, screen) {
             return;
         }
         let (mut lines, at) = self.tree_lines(usize::from(area.width));
         if at.is_empty() {
+            let actions = self.empty_actions();
+            let first = lines.len().saturating_sub(actions.len());
+            self.empty_action_hits = actions
+                .into_iter()
+                .enumerate()
+                .filter_map(|(offset, (label, command))| {
+                    let row = first + offset;
+                    (row < usize::from(area.height)).then(|| {
+                        (
+                            row as u16,
+                            0..cells::width(&label).min(usize::from(area.width)) as u16,
+                            command,
+                        )
+                    })
+                })
+                .collect();
             Paragraph::new(lines).render(area, screen);
             return;
         }
@@ -907,6 +962,22 @@ impl Pane for SessionsPane {
         }
         if self.preview_id().is_some() {
             return Handled::No;
+        }
+        if key.modifiers.is_empty() {
+            let command = match key.code {
+                KeyCode::Char('l') if self.browser.main_window() => {
+                    Some("workspace.open_local_prompt")
+                }
+                KeyCode::Char('n') => Some("term.new"),
+                KeyCode::Char('t') => Some("sessions.devices"),
+                KeyCode::Char('h') if self.view.host_heading.is_some() => Some("sessions.host"),
+                KeyCode::Char('o') => Some("sessions.others"),
+                _ => None,
+            };
+            if let Some(command) = command {
+                ctx.run(command, Vec::new());
+                return Handled::Yes;
+            }
         }
         let items = self.items();
         let count = items.len();
@@ -1028,9 +1099,6 @@ impl Pane for SessionsPane {
             KeyCode::Char(c @ ('i' | 'a' | 'f')) => return self.on_job(c, ctx),
             KeyCode::Char('F') => ctx.run("sessions.job_forget", vec!["--finished".into()]),
             KeyCode::Char('u') if self.view.server.is_some() => ctx.run("sessions.server_restart", Vec::new()),
-            KeyCode::Char('h') if self.view.host_heading.is_some() => ctx.run("sessions.host", Vec::new()),
-            KeyCode::Char('n') => ctx.run("sessions.devices", Vec::new()),
-            KeyCode::Char('o') => ctx.run("sessions.others", Vec::new()),
             KeyCode::F(5) => ctx.run("sessions.refresh", Vec::new()),
             _ => return Handled::No,
         }
@@ -1042,7 +1110,7 @@ impl Pane for SessionsPane {
             return Vec::new();
         }
         let mut menu = vec![
-            menu_item("o", "show", OPEN),
+            menu_item("Enter", "show", OPEN),
             menu_item("x", "end…", "list.end"),
         ];
         match self.selected() {
@@ -1077,13 +1145,21 @@ impl Pane for SessionsPane {
             "list.key_F",
         ));
         menu.push(menu_item("o", "other workspaces' jobs", "list.key_o"));
+        if self.browser.main_window() {
+            menu.push(menu_item(
+                "l",
+                "Open local folder",
+                "workspace.open_local_prompt",
+            ));
+        }
+        menu.push(menu_item("n", "New terminal", "term.new"));
         if self.view.host_heading.is_some() {
             menu.push(menu_item("h", "Add from host", "sessions.host"));
         }
         if self.view.server.is_some() {
             menu.push(menu_item("u", "Safe restart", "sessions.server_restart"));
         }
-        menu.push(menu_item("n", "Telnet / Serial", "sessions.devices"));
+        menu.push(menu_item("t", "Telnet / Serial", "sessions.devices"));
         menu.push(menu_item("F5", "refresh", "sessions.refresh"));
         menu
     }
@@ -1133,6 +1209,19 @@ impl Pane for SessionsPane {
         let mut ev = ev;
         if self.browse_mouse(&mut ev, ctx) {
             return Handled::Yes;
+        }
+        if self.items().is_empty()
+            && self.filter.is_empty()
+            && ev.kind == MouseEventKind::Down(MouseButton::Left)
+        {
+            if let Some((_, _, command)) = self
+                .empty_action_hits
+                .iter()
+                .find(|(row, columns, _)| ev.row == *row && columns.contains(&ev.column))
+            {
+                ctx.run(*command, Vec::new());
+                return Handled::Yes;
+            }
         }
         let rows = self.lines().1;
         let old = self.selected().and_then(|item| item.mark_key());
@@ -1276,7 +1365,6 @@ impl Pane for SessionsPane {
                 ("F2", "rename"),
                 ("s", "sort"),
                 ("Ctrl+F", "filter"),
-                ("o", "all workspaces"),
             ],
             (None, Some(Item::Job(_))) => &[
                 ("Space", "mark"),
@@ -1298,6 +1386,17 @@ impl Pane for SessionsPane {
         keys.iter()
             .copied()
             .chain(
+                (self.confirm.is_none() && self.browser.main_window())
+                    .then_some(("l", "Open local folder")),
+            )
+            .chain(self.confirm.is_none().then_some(("n", "New terminal")))
+            .chain(self.confirm.is_none().then_some(("t", "Telnet / Serial")))
+            .chain(
+                self.confirm
+                    .is_none()
+                    .then_some(("o", "other workspaces' jobs")),
+            )
+            .chain(
                 (self.confirm.is_none() && self.view.host_heading.is_some())
                     .then_some(("h", "Add from host")),
             )
@@ -1309,7 +1408,6 @@ impl Pane for SessionsPane {
                 (self.confirm.is_none() && self.view.server.is_some())
                     .then_some(("u", "Safe restart")),
             )
-            .chain(self.confirm.is_none().then_some(("n", "Telnet / Serial")))
             .map(|(key, label)| (key.to_string(), label.to_string()))
             .collect()
     }
@@ -1510,7 +1608,7 @@ mod tests {
         let mut ctx = Ctx::new();
         pane.handle_event(&PaneEvent::Sessions(Arc::new(view)), &mut ctx);
         for code in [
-            KeyCode::Char('n'),
+            KeyCode::Char('t'),
             KeyCode::Enter,
             KeyCode::Char('R'),
             KeyCode::Char('x'),
@@ -1959,5 +2057,137 @@ mod tests {
         assert!(!p.hints().iter().any(|(key, _)| key == "h"));
         p.handle_key(key(KeyCode::Char('h')), &mut ctx);
         assert!(runs(&mut ctx).is_empty());
+    }
+
+    #[test]
+    fn manager_actions_have_distinct_keys_and_are_hidden_where_required() {
+        let mut p = pane();
+        p.set_workspaces(1, &[], true);
+        let mut ctx = Ctx::new();
+        for code in ['l', 'n', 't', 'h', 'o'] {
+            p.handle_key(key(KeyCode::Char(code)), &mut ctx);
+        }
+        assert_eq!(
+            runs(&mut ctx),
+            [
+                ("workspace.open_local_prompt".into(), vec![]),
+                ("term.new".into(), vec![]),
+                ("sessions.devices".into(), vec![]),
+                ("sessions.host".into(), vec![]),
+                ("sessions.others".into(), vec![]),
+            ]
+        );
+
+        let menu = p.context_menu();
+        let keys: Vec<_> = menu.iter().map(|item| item.key.as_str()).collect();
+        let unique: std::collections::HashSet<_> = keys.iter().copied().collect();
+        assert_eq!(keys.len(), unique.len(), "duplicate menu keys: {keys:?}");
+        assert_eq!(menu[0].key, "Enter");
+        assert_eq!(menu[0].command.as_str(), OPEN);
+
+        p.set_workspaces(1, &[], false);
+        assert!(!p.hints().iter().any(|(key, _)| key == "l"));
+        assert!(!p.context_menu().iter().any(|item| item.key == "l"));
+        p.handle_key(key(KeyCode::Char('l')), &mut ctx);
+        assert!(runs(&mut ctx).is_empty());
+    }
+
+    #[test]
+    fn empty_and_filtered_empty_states_have_the_promised_actions() {
+        let mut p = SessionsPane::with_clipboard(Clipboard::internal_only());
+        p.set_workspaces(1, &[], true);
+        p.view = Arc::new(SessionsView {
+            local_heading: "This machine".into(),
+            local_note: Some("local server unavailable".into()),
+            host_heading: Some("On the host".into()),
+            host_note: Some("host connection failed".into()),
+            jobs: Some(Vec::new()),
+            jobs_note: Some("jobs are loading".into()),
+            ..SessionsView::default()
+        });
+        let text = texts(&p);
+        assert!(text.iter().any(|line| line.starts_with("▾ This machine")));
+        assert!(text.iter().any(|line| line == "  local server unavailable"));
+        assert!(text.iter().any(|line| line.starts_with("▾ On the host")));
+        assert!(text.iter().any(|line| line == "  host connection failed"));
+        assert!(text
+            .iter()
+            .any(|line| line.starts_with("▾ Jobs on the host")));
+        assert!(text.iter().any(|line| line == "  jobs are loading"));
+        assert_eq!(
+            &text[text.len() - 2..],
+            ["[l Open local folder]", "[n New terminal]"]
+        );
+        assert_eq!(
+            text.iter()
+                .filter(|line| line.as_str() == "[l Open local folder]")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.iter()
+                .filter(|line| line.as_str() == "[n New terminal]")
+                .count(),
+            1
+        );
+
+        for (width, expected) in [(40, "[l Open local folder]"), (10, "[l Open]")] {
+            let area = Rect::new(0, 0, width, 8);
+            let mut screen = Buffer::empty(area);
+            p.render(area, &mut screen, true, &mut Vec::new());
+            let top: String = (0..width).map(|x| screen[(x, 0)].symbol()).collect();
+            assert!(top.contains(expected), "{width}: {top:?}");
+            let mut ctx = Ctx::new();
+            p.handle_mouse(crate::panes::list::click_at(0), &mut ctx);
+            assert_eq!(
+                runs(&mut ctx),
+                [("workspace.open_local_prompt".into(), vec![])]
+            );
+            p.handle_mouse(crate::panes::list::click_at(1), &mut ctx);
+            p.handle_mouse(crate::panes::list::click_at(2), &mut ctx);
+            assert!(
+                runs(&mut ctx).is_empty(),
+                "clipped actions are not clickable"
+            );
+        }
+
+        let area = Rect::new(0, 0, 12, 14);
+        p.render(area, &mut Buffer::empty(area), true, &mut Vec::new());
+        let text = texts(&p);
+        let open = text
+            .iter()
+            .position(|line| line == "[l Open local folder]")
+            .unwrap() as u16
+            + p.browser.height();
+        let terminal = text
+            .iter()
+            .position(|line| line == "[n New terminal]")
+            .unwrap() as u16
+            + p.browser.height();
+        let mut ctx = Ctx::new();
+        p.handle_mouse(crate::panes::list::click_at(open), &mut ctx);
+        p.handle_mouse(crate::panes::list::click_at(terminal), &mut ctx);
+        assert_eq!(
+            runs(&mut ctx),
+            [
+                ("workspace.open_local_prompt".into(), vec![]),
+                ("term.new".into(), vec![]),
+            ]
+        );
+
+        p.filter = "missing".into();
+        let filtered = texts(&p);
+        assert!(filtered
+            .iter()
+            .any(|line| line == "  local server unavailable"));
+        assert!(filtered
+            .iter()
+            .any(|line| line == "  host connection failed"));
+        assert!(filtered.iter().any(|line| line == "  jobs are loading"));
+        assert_eq!(
+            filtered.last().unwrap(),
+            "No matches. Esc clears the filter."
+        );
+        assert!(!filtered.iter().any(|line| line == "[n New terminal]"));
     }
 }

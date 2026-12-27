@@ -43,6 +43,11 @@ def compare(root=ROOT):
             expected.discard("workspace.parent")
             if "workspace.parent" in current[kind]:
                 raise AssertionError("obsolete parent action registered")
+        if kind == "menu actions":
+            # These commands remain registered and bindable, but terminal actions now live in
+            # Session manager and Running sessions is merged into Recent and running.
+            expected -= {"session.running", "sessions.host", "sessions.host_new",
+                         "sessions.devices"}
         missing = expected - current[kind]
         if not expected or missing:
             raise AssertionError((kind, sorted(missing)))

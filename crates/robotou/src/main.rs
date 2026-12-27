@@ -893,19 +893,7 @@ fn start(
             bail!(t!("give a folder or --session, not both"))
         }
         (Some(WorkspaceOperand::Local(folder)), None) => {
-            let folder = std::fs::canonicalize(workspaces::expand(folder))
-                .map_err(|e| anyhow::anyhow!(t!("cannot open {folder}: {e}", folder, e)))?;
-            if !folder.is_dir() {
-                bail!(t!("{folder} is not a folder", folder = folder.display()));
-            }
-            workspaces::Switch {
-                session: workspaces::session_for_folder(&folder),
-                lock: None,
-                folder: Some(folder),
-                fresh: opts.fresh,
-                follow_named: false,
-                recent_remote: None,
-            }
+            local_folder_switch(&workspaces::expand(folder), opts.fresh)?
         }
         (Some(WorkspaceOperand::Remote { .. }), None) => {
             let folder = std::env::current_dir()
@@ -916,7 +904,6 @@ fn start(
                 lock: None,
                 folder: Some(folder),
                 fresh: opts.fresh,
-                follow_named: false,
                 recent_remote: None,
             }
         }
@@ -927,7 +914,6 @@ fn start(
                 lock: None,
                 folder: None,
                 fresh: opts.fresh,
-                follow_named: false,
                 recent_remote: None,
             }
         }
@@ -936,7 +922,6 @@ fn start(
             lock: None,
             folder: None,
             fresh: opts.fresh,
-            follow_named: false,
             recent_remote: None,
         },
     };
@@ -961,6 +946,15 @@ fn start(
         None
     };
     let request = start_request(workspace.as_ref(), opts.session.as_deref());
+    // The routed request above needs the command line's absolute spelling. Once this process owns
+    // startup, enter and open the physical folder as before.
+    if matches!(workspace, Some(WorkspaceOperand::Local(_))) {
+        next.folder = next
+            .folder
+            .as_deref()
+            .map(std::fs::canonicalize)
+            .transpose()?;
+    }
     // Canonical, as for `robotou .`, so a folder reached through a link has one session.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     // Only a bare, non-destructive named launch may join a live workspace. A
@@ -1047,6 +1041,14 @@ fn start(
             persist::start_without_reopen(&next.session, next.fresh, local_link, next.lock);
         app.remote_open_at(&target, Some(root));
         app
+    } else if matches!(workspace, Some(WorkspaceOperand::Local(_))) {
+        persist::start_folder(
+            &next.session,
+            next.fresh,
+            local_link,
+            next.lock,
+            next.folder.expect("a local operand has a folder"),
+        )
     } else {
         persist::start(&next.session, next.fresh, local_link, next.lock)
     };
@@ -1125,6 +1127,34 @@ fn start(
     result
 }
 
+fn local_folder_switch(folder: &std::path::Path, fresh: bool) -> Result<workspaces::Switch> {
+    let requested = std::path::absolute(folder).map_err(|e| {
+        anyhow::anyhow!(t!(
+            "cannot open {folder}: {e}",
+            folder = folder.display(),
+            e
+        ))
+    })?;
+    let physical = std::fs::canonicalize(&requested).map_err(|e| {
+        anyhow::anyhow!(t!(
+            "cannot open {folder}: {e}",
+            folder = folder.display(),
+            e
+        ))
+    })?;
+    if !physical.is_dir() {
+        bail!(t!("{folder} is not a folder", folder = physical.display()));
+    }
+    let session = workspaces::opening_folder_session(&requested, &physical)?.into_name();
+    Ok(workspaces::Switch {
+        session,
+        lock: None,
+        folder: Some(requested),
+        fresh,
+        recent_remote: None,
+    })
+}
+
 #[cfg(test)]
 mod main_tests {
     use super::*;
@@ -1142,6 +1172,155 @@ mod main_tests {
         assert_eq!(start_request(None, Some("work")), Named);
         assert_eq!(start_request(Some(&remote), None), RemoteOperand);
         assert_eq!(start_request(Some(&remote), Some("work")), Named);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initial_local_folder_keeps_the_requested_alias_for_session_resolution() {
+        let data = tempfile::tempdir().unwrap();
+        let _data = workspaces::test_data_dir(data.path());
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let alias_session = workspaces::session_for_folder(&link);
+        let mut saved = app::App::new_with_root(&link);
+        let (_, lock) = workspaces::SessionLock::acquire_resolved(&alias_session).unwrap();
+        saved.persist = true;
+        saved.session_name = alias_session.clone();
+        saved.session_lock = Some(lock);
+        saved.save_now().unwrap();
+        drop(saved);
+
+        let next = local_folder_switch(&link, false).unwrap();
+        assert_eq!(next.session, alias_session);
+        assert_eq!(next.folder.as_deref(), Some(link.as_path()));
+    }
+
+    #[test]
+    fn initial_local_folder_spelling_still_finds_its_saved_session() {
+        let data = tempfile::tempdir().unwrap();
+        let _data = workspaces::test_data_dir(data.path());
+        let root = tempfile::tempdir().unwrap();
+        let root = workspaces::strip_verbatim(std::fs::canonicalize(root.path()).unwrap());
+        let folder = root.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(root.join("child")).unwrap();
+        let name = workspaces::session_for_folder(&folder);
+        let mut saved = app::App::new_with_root(&folder);
+        let (_, lock) = workspaces::SessionLock::acquire_resolved(&name).unwrap();
+        saved.persist = true;
+        saved.session_name = name.clone();
+        saved.session_lock = Some(lock);
+        saved.save_now().unwrap();
+        drop(saved);
+
+        let with_parent = root.join("child").join("..").join("folder");
+        let mut with_separator = folder.clone();
+        with_separator.push("");
+        assert!(with_separator
+            .to_string_lossy()
+            .ends_with(std::path::MAIN_SEPARATOR));
+        for spelling in [with_parent, with_separator] {
+            let next = local_folder_switch(&spelling, false).unwrap();
+            assert_eq!(next.session, name, "{}", spelling.display());
+        }
+    }
+
+    #[test]
+    fn initial_local_folder_protects_unopenable_saved_files() {
+        let data = tempfile::tempdir().unwrap();
+        let _data = workspaces::test_data_dir(data.path());
+        let root = tempfile::tempdir().unwrap();
+        let root = workspaces::strip_verbatim(std::fs::canonicalize(root.path()).unwrap());
+
+        for case in ["damaged", "rootless", "wrong-folder"] {
+            let requested = root.join(case);
+            let unrelated = root.join(format!("{case}-other"));
+            std::fs::create_dir(&requested).unwrap();
+            std::fs::create_dir(&unrelated).unwrap();
+            let name = workspaces::session_for_folder(&requested);
+            let path = robotou_core::session::session_path(&name).unwrap();
+            let mut saved = app::App::new_with_root(if case == "wrong-folder" {
+                &unrelated
+            } else {
+                &requested
+            });
+            let (_, lock) = workspaces::SessionLock::acquire_resolved(&name).unwrap();
+            saved.persist = true;
+            saved.session_name = name.clone();
+            saved.session_lock = Some(lock);
+            saved.save_now().unwrap();
+            drop(saved);
+
+            if case == "damaged" {
+                std::fs::write(&path, b"not a session").unwrap();
+            } else {
+                let mut file: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                file.as_object_mut().unwrap().remove("session_id");
+                if case == "rootless" {
+                    let files = file["panes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|pane| {
+                            pane.get("kind")
+                                == Some(&serde_json::json!(robotou_core::PaneKind::Files))
+                        })
+                        .unwrap();
+                    files["state"].as_object_mut().unwrap().remove("root");
+                }
+                std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let (_, lock) = workspaces::SessionLock::acquire_resolved(&name).unwrap();
+
+            let app = persist::start_folder(&name, false, None, Some(lock), requested.clone());
+            assert_eq!(app.files_root(), requested, "{case}");
+            assert!(!app.persist, "{case}");
+            assert!(
+                app.status
+                    .as_ref()
+                    .is_some_and(|(notice, _)| notice.contains(if case == "damaged" {
+                        "saved session was invalid; started fresh"
+                    } else {
+                        "not saved over it"
+                    })),
+                "{case}: {:?}",
+                app.status
+            );
+            drop(app);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{case}");
+            if case != "damaged" {
+                let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(file.get("session_id").is_none(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn initial_local_folder_restores_a_healthy_saved_layout() {
+        let data = tempfile::tempdir().unwrap();
+        let _data = workspaces::test_data_dir(data.path());
+        let root = tempfile::tempdir().unwrap();
+        let root = workspaces::strip_verbatim(std::fs::canonicalize(root.path()).unwrap());
+        let name = workspaces::session_for_folder(&root);
+        let mut saved = app::App::new_with_root(&root);
+        saved.ws.docks.left_width = 47;
+        let (_, lock) = workspaces::SessionLock::acquire_resolved(&name).unwrap();
+        saved.persist = true;
+        saved.session_name = name.clone();
+        saved.session_lock = Some(lock);
+        saved.save_now().unwrap();
+        drop(saved);
+        let (_, lock) = workspaces::SessionLock::acquire_resolved(&name).unwrap();
+
+        let app = persist::start_folder(&name, false, None, Some(lock), root.clone());
+        assert_eq!(app.files_root(), root);
+        assert_eq!(app.ws.docks.left_width, 47);
+        assert!(app.persist);
     }
 
     #[test]

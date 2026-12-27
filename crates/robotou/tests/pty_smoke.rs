@@ -31,24 +31,35 @@ fn named_launch_restores_the_folder_and_terminal_after_a_workspace_change() {
     app.send(b"workspace open child\r");
     app.wait_for("inner.txt");
     app.send(b"\x1ba");
+    app.send(b"session prev\r");
+    app.wait_for("outer.txt");
+    app.send(b"\x1ba");
     app.send(b"session rename Before After\r");
     app.wait_for("◆ After");
-    app.quit();
+    app.send(b"\x1bq");
+    app.wait_for("Close session After?");
+    app.send(b"y");
+    app.wait_for("inner.txt");
+    app.send(b"\x1bq");
+    app.wait_for("Quit robotou?");
+    app.send(b"y");
     assert!(app.wait_exit());
 
     let mut restored = start(&["--session", "after"]);
-    restored.wait_for("inner.txt");
+    restored.wait_for("outer.txt");
     restored.send(b"\x1ba");
     restored.send(b"term run pwd > actual.txt\r");
     let deadline = Instant::now() + TIMEOUT;
-    while !fs::read_to_string(child.join("actual.txt")).is_ok_and(|value| value.ends_with('\n'))
+    while !fs::read_to_string(project.join("actual.txt")).is_ok_and(|value| value.ends_with('\n'))
         && Instant::now() < deadline
     {
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(
-        fs::read_to_string(child.join("actual.txt")).unwrap().trim(),
-        child.to_str().unwrap()
+        fs::read_to_string(project.join("actual.txt"))
+            .unwrap()
+            .trim(),
+        project.to_str().unwrap()
     );
     restored.quit();
     assert!(restored.wait_exit());
@@ -1356,7 +1367,7 @@ fn a_new_session_is_completed_while_it_runs() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "uses two real PTYs for a project display and its owner"]
+#[ignore = "uses two real PTYs for a workspace display and its owner"]
 fn project_window_moves_only_the_display_and_keeps_the_draft() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -1391,8 +1402,8 @@ fn project_window_moves_only_the_display_and_keeps_the_draft() {
     owner.send(b"before-");
     owner.wait_for("before-original-content");
     owner.send(b"\x1bi");
-    owner.wait_for("Show project in a separate window");
-    owner.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\r");
+    owner.wait_for("Show workspace in a separate window");
+    owner.send(b"s");
     let until = Instant::now() + TIMEOUT;
     let args = loop {
         if let Ok(text) = fs::read_to_string(home.join("args")) {

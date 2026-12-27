@@ -361,6 +361,7 @@ mod tests {
         let window = app.desk.window.take();
         for command in [
             "workspace.open_prompt",
+            "workspace.open_local_prompt",
             "remote.open",
             "session.new_prompt",
             "session.activity",
@@ -373,6 +374,13 @@ mod tests {
         assert!(
             matches!(&app.mode, Mode::Context(m) if m.items.iter().all(|item| !crate::desk::main_window_only(item.command.as_str())))
         );
+        app.open_menu(6);
+        let Mode::Context(sessions) = &app.mode else {
+            panic!("no Sessions menu")
+        };
+        assert_eq!(sessions.items.len(), 2);
+        assert_eq!(sessions.items[0].command.as_str(), "session.popout");
+        assert_eq!(sessions.items[1].command.as_str(), "sessions.open");
         app.mode = Mode::Normal;
         app.desk.window = window;
         run::advance(&mut app, &mut desk, Some(Event::Paste("stale".into())));

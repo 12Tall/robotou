@@ -83,7 +83,7 @@ fn marks_by_line(marks: &[LineMark]) -> HashMap<usize, MarkKind> {
 
 /// The welcome page's clickable rows: (row, label, command).
 pub const WELCOME_ACTIONS: [(u16, &str, &str); 3] = [
-    (3, "Open folder…", "workspace.open_prompt"),
+    (3, "Open local folder…", "workspace.open_local_prompt"),
     (4, "Connect to host…", "remote.open"),
     (5, "Recent workspaces…", "workspace.pick"),
 ];

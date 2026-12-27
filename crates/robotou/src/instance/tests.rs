@@ -8,7 +8,6 @@ fn launch(session: &str, folder: Option<PathBuf>) -> Switch {
         lock: None,
         folder,
         fresh: false,
-        follow_named: false,
         recent_remote: None,
     }
 }
@@ -26,6 +25,68 @@ fn route(desk: &mut Desk, app: &mut App, next: Switch) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     }
     client.join().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn routed_folder_uses_the_saved_alias_identity_without_a_socket() {
+    let data = tempfile::tempdir().unwrap();
+    let _data = workspaces::test_data_dir(data.path());
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    let link = root.path().join("link");
+    let unrelated = root.path().join("unrelated");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let alias_session = workspaces::session_for_folder(&link);
+
+    let mut saved = App::new_with_root(&link);
+    let (_, lock) = SessionLock::acquire_resolved(&alias_session).unwrap();
+    saved.persist = true;
+    saved.session_name = alias_session.clone();
+    saved.session_lock = Some(lock);
+    saved.save_now().unwrap();
+    drop(saved);
+
+    let mut app = App::new_with_root(&unrelated);
+    Desk::default().sync(&mut app);
+    let (_reply, request) = mpsc::channel();
+    let pending = Pending {
+        request,
+        slot: app.desk.id,
+        generation: app.workspace_generation,
+        accepted: Availability::Ready,
+    };
+    Intent::Folder(link).apply(&mut app, pending).unwrap();
+    assert_eq!(app.switch_to.as_ref().unwrap().session, alias_session);
+}
+
+#[test]
+fn routed_folder_returns_the_original_lock_error_instead_of_success() {
+    let data = tempfile::tempdir().unwrap();
+    let _data = workspaces::test_data_dir(data.path());
+    let root = tempfile::tempdir().unwrap();
+    let root = workspaces::strip_verbatim(std::fs::canonicalize(root.path()).unwrap());
+    let name = workspaces::session_for_folder(&root);
+    let _busy = SessionLock::acquire(&name).unwrap();
+    let mut app = App::new_with_root(&root);
+    app.session_name = "named".into();
+    Desk::default().sync(&mut app);
+    let (_reply, request) = mpsc::channel();
+    let pending = Pending {
+        request,
+        slot: app.desk.id,
+        generation: app.workspace_generation,
+        accepted: Availability::Ready,
+    };
+
+    let error = Intent::Folder(root).apply(&mut app, pending).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("session {name} is open in a running robotou")
+    );
+    assert!(app.switch_to.is_none());
 }
 
 #[test]

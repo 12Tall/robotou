@@ -317,7 +317,7 @@ impl App {
                         .downcast_mut::<crate::panes::sessions::SessionsPane>()
                 })
             {
-                pane.set_workspaces(self.desk.id, &self.desk.tabs);
+                pane.set_workspaces(self.desk.id, &self.desk.tabs, !self.desk.secondary);
             }
         }
     }

@@ -2,7 +2,7 @@
 //! its word with every entry's key, as the current preset and `keymap.toml` bind it; entries that
 //! do nothing in the focused pane are dimmed. ←/→ go to the next menu.
 
-use robotou_core::{CommandId, MenuItem, PaneKind};
+use robotou_core::{t, CommandId, MenuItem, PaneKind};
 
 use crate::app::App;
 use crate::context_menu::ContextMenu;
@@ -41,10 +41,16 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
     match index {
         0 => {
             let mut list = vec![
-                ("Open folder…", "workspace.open_prompt", Always),
+                ("Open local folder…", "workspace.open_local_prompt", Always),
                 ("Open file…", "file.open_prompt", Always),
                 ("Connect to host…", "remote.open", Always),
             ];
+            if app.remote.workspace.is_some() {
+                list.insert(
+                    1,
+                    ("Open folder on {host}…", "workspace.open_prompt", Always),
+                );
+            }
             list.push(("Save", "editor.save", Text));
             #[cfg(any(target_os = "linux", windows))]
             if app.has_pending_drafts() {
@@ -221,35 +227,44 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
         6 if app.desk.secondary => vec![
             ("Return to main window", "session.popout", Always),
             ("Session manager", "sessions.open", Always),
-            ("Add from host", "sessions.host", Always),
-            ("New session on host…", "sessions.host_new", Always),
-            ("Telnet / Serial", "sessions.devices", Always),
         ],
-        6 => vec![
-            ("Recent workspaces and sessions…", "workspace.pick", Always),
-            ("Running sessions", "session.running", Always),
-            ("Previous workspace", "session.prev", Always),
-            ("Next workspace", "session.next", Always),
+        6 => {
+            let mut list = vec![
+                ("Open", "", Always),
+                ("Open local folder…", "workspace.open_local_prompt", Always),
+            ];
+            if app.remote.workspace.is_some() {
+                list.push(("Open folder on {host}…", "workspace.open_prompt", Always));
+            }
+            list.extend([
+                ("Connect to host…", "remote.open", Always),
+                ("Recent and running…", "workspace.pick", Always),
+                ("Switch", "", Always),
+                ("Previous workspace", "session.prev", Always),
+                ("Next workspace", "session.next", Always),
+            ]);
             #[cfg(any(target_os = "linux", windows))]
-            (
+            list.push((
                 if app.desk.window.is_some() {
                     "Cancel opening window"
                 } else {
-                    "Show project in a separate window"
+                    "Show workspace in a separate window"
                 },
                 "session.popout",
                 Always,
-            ),
-            ("Workspace activity", "session.activity", Always),
+            ));
+            list.extend([
+                ("Saved sessions", "", Always),
+                ("New named session…", "session.new_prompt", Always),
+                ("Manage saved sessions…", "session.manage", Always),
+                ("Activity", "", Always),
+                ("Session manager", "sessions.open", Always),
+                ("Jobs and alerts", "session.activity", Always),
+            ]);
             #[cfg(target_os = "linux")]
-            ("Connection center", "session.connections", Always),
-            ("New session…", "session.new_prompt", Always),
-            ("Manage sessions…", "session.manage", Always),
-            ("Session manager", "sessions.open", Always),
-            ("Add from host", "sessions.host", Always),
-            ("New session on host…", "sessions.host_new", Always),
-            ("Telnet / Serial", "sessions.devices", Always),
-        ],
+            list.push(("Connection center", "session.connections", Always));
+            list
+        }
         _ => vec![
             ("All keys", "keys.show", Always),
             ("What to type in the palette", "palette.open ?", Always),
@@ -364,35 +379,90 @@ impl App {
     /// Opens menu `index` under its word.
     pub(crate) fn open_menu(&mut self, index: usize) {
         let index = index.min(MENUS.len() - 1);
+        let entries = entries(self, index);
+        // These commands were present in v0.10.5-linux.8. Keep their English mnemonics stable
+        // when optional rows appear; new rows must use one of the remaining letters.
+        let stable_letter = |command: &str| match (index, command) {
+            (0, "workspace.open_local_prompt") => Some('o'),
+            (0, "file.open_prompt") => Some('p'),
+            (0, "remote.open") => Some('c'),
+            (0, "editor.save") => Some('s'),
+            (0, "app.settings") => Some('e'),
+            (0, "app.detach") => Some('d'),
+            (0, "app.quit") => Some('q'),
+            (6, "workspace.pick") => Some('r'),
+            (6, "session.prev") => Some('p'),
+            (6, "session.next") => Some('n'),
+            (6, "session.popout") => Some('s'),
+            (6, "session.activity") => Some('w'),
+            (6, "session.connections") => Some('c'),
+            (6, "session.new_prompt") => Some('e'),
+            (6, "session.manage") => Some('m'),
+            (6, "sessions.open") => Some('i'),
+            _ => None,
+        };
+        let reserved: String = entries
+            .iter()
+            .filter_map(|(_, command, _)| stable_letter(command))
+            .collect();
         let mut used = String::new();
         let mut items = Vec::new();
         let mut keys = Vec::new();
         let mut dimmed = Vec::new();
-        for (label, command, applies) in entries(self, index) {
+        for (label, command, applies) in entries {
+            let label = if label == "Open folder on {host}…" {
+                t!(
+                    "Open folder on {host}…",
+                    host = self
+                        .remote
+                        .workspace
+                        .as_ref()
+                        .map_or("", |workspace| workspace.key.as_str())
+                )
+            } else {
+                label.to_string()
+            };
             // The entry's letter: the first of its label not taken yet.
-            let shown = robotou_core::i18n::tr(label);
-            let letter = shown
-                .chars()
-                .map(|c| c.to_lowercase().next().unwrap_or(c))
-                // Keep File → Quit on Q when other entries such as Quark are added.
-                .filter(|c| index != 0 || *c != 'q' || command == "app.quit")
-                .find(|c| c.is_alphanumeric() && c.is_ascii() && !used.contains(*c))
-                .map(|c| c.to_string())
+            let shown = robotou_core::i18n::tr(&label);
+            let letter = stable_letter(command)
+                .map(|letter| letter.to_string())
+                .or_else(|| {
+                    shown
+                        .chars()
+                        .map(|c| c.to_lowercase().next().unwrap_or(c))
+                        .find(|c| {
+                            !command.is_empty()
+                                && c.is_alphanumeric()
+                                && c.is_ascii()
+                                && !used.contains(*c)
+                                && !reserved.contains(*c)
+                        })
+                        .map(|c| c.to_string())
+                })
                 .unwrap_or_default();
             used.push_str(&letter);
             items.push(MenuItem {
                 key: letter,
-                label: label.into(),
+                label,
                 command: CommandId::from(command),
             });
             keys.push(self.chord_of(command));
-            dimmed.push(!self.applies(applies));
+            dimmed.push(
+                command.is_empty()
+                    || !self.applies(applies)
+                    || (matches!(command, "session.prev" | "session.next")
+                        && self.desk.tabs.len() < 2),
+            );
         }
         let x = self.menu_words.get(index).copied().unwrap_or(0);
+        let selected = items
+            .iter()
+            .position(|item| !item.command.as_str().is_empty())
+            .unwrap_or(0);
         self.mode = Mode::Context(ContextMenu {
             items,
             at: (x, 1),
-            selected: 0,
+            selected,
             bar: Some(index),
             keys,
             dimmed,

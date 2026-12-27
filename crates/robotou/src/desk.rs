@@ -33,6 +33,7 @@ pub(crate) struct Tab {
     pub place: String,
     pub(crate) title: String,
     pub(crate) dirty: bool,
+    pub(crate) root: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::connections::Summary>,
     location: Location,
@@ -388,6 +389,9 @@ impl App {
         } else {
             name.clone()
         };
+        let local_workspace = !self.remote.opening_outstanding()
+            && self.remote.workspace.is_none()
+            && self.session_reopen.is_none();
         let (location, state) = if self.desk.secondary {
             (Location::Window, "↗")
         } else if self.remote.opening_outstanding() {
@@ -418,6 +422,8 @@ impl App {
         if !alerts.is_empty() {
             label.push_str(&format!(" !{}", alerts.len()));
         }
+        let root =
+            (local_workspace && workspaces::is_folder_session(&name)).then(|| self.files_root());
         Tab {
             id: self.desk.id,
             name,
@@ -425,6 +431,7 @@ impl App {
             title: short,
             location,
             dirty,
+            root,
             place: place.label(),
             #[cfg(target_os = "linux")]
             network: crate::connections::Summary::from_app(self),
@@ -734,7 +741,7 @@ impl Desk {
             Some((target, root)) => Reopen::Recent { target, root },
             None => to.folder.map_or(Reopen::Saved, Reopen::Folder),
         };
-        let mut next = crate::persist::start_with_setup(
+        let next = crate::persist::start_with_setup(
             &to.session,
             to.fresh,
             app.local_link.clone(),
@@ -746,11 +753,7 @@ impl Desk {
         if next.session_reopen.is_none() {
             workspaces::remember(workspaces::Place::Local(next.files_root()));
         }
-        if to.follow_named {
-            next.desk.id = app.desk.id;
-            next.workspace_generation = app.workspace_generation;
-        }
-        self.activate(app, next, to.follow_named);
+        self.activate(app, next, false);
     }
 
     /// Closing a workspace runs its ordinary confirmation/shutdown path. The last one exits.
@@ -996,6 +999,18 @@ mod tests {
         assert!(tab.line(42, false).to_string().contains("Alerts 1 ▶1"));
     }
 
+    #[test]
+    fn separate_window_tab_keeps_its_local_folder_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(root.path());
+        app.session_name = workspaces::session_for_folder(root.path());
+        app.desk.secondary = true;
+
+        let tab = app.tab_summary();
+        assert_eq!(tab.location, Location::Window);
+        assert_eq!(tab.root.as_deref(), Some(root.path()));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn connection_center_selects_by_id_and_esc_never_switches() {
@@ -1210,5 +1225,45 @@ mod tests {
         assert!(desk.poll(&mut app));
         assert_eq!(app.desk.id, 10);
         assert_eq!(app.focused_id(), prev_focus);
+    }
+
+    #[test]
+    fn session_manager_local_folder_prompt_cancels_back_to_the_same_session() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 42;
+        app.session_name = "kept".into();
+        let mut other = App::new_default();
+        other.desk.id = 84;
+        other.session_name = "previewed".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+
+        app.execute("sessions.open", vec![]).unwrap();
+        app.handle_key(KeyCode::Right.into());
+        app.handle_key(KeyCode::Char('l').into());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(app.desk.id, 42, "preview actions are ignored");
+
+        app.handle_key(KeyCode::Left.into());
+        app.handle_key(KeyCode::Char('l').into());
+        assert!(matches!(app.mode, Mode::Palette(_)));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(
+            app.desk.id, 42,
+            "the action belongs to the active workspace"
+        );
+
+        app.handle_key(KeyCode::Esc.into());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(app.desk.id, 42);
+        assert_eq!(app.session_name, "kept");
     }
 }
