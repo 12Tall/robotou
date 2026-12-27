@@ -3991,8 +3991,12 @@ fn open_local_folder_in_a_remote_workspace_starts_beside_the_local_root() {
     let mut app = remote_workspace_app(&local, &scratch("cache-olf"));
     app.execute("workspace.open_local_prompt", Vec::new())
         .unwrap();
-    let parent = local.parent().unwrap().to_string_lossy();
-    assert_eq!(cmdline_text(&app), format!("workspace open {parent}/"));
+    let root = crate::workspaces::strip_verbatim(local.canonicalize().unwrap());
+    let mut parent = crate::workspaces::tilde(root.parent().unwrap());
+    if !parent.ends_with('/') {
+        parent.push('/');
+    }
+    assert_eq!(cmdline_text(&app), format!("workspace open {parent}"));
 
     app.open_menu(0);
     let Mode::Context(file) = &app.mode else {
@@ -4089,9 +4093,20 @@ fn ssh_workspace_keeps_v0105_file_and_sessions_menu_letters_stable() {
 #[test]
 fn open_local_folder_falls_back_to_home_when_the_local_root_is_missing() {
     new_host("open-local-home");
-    let local = scratch("local-home-missing");
+    let target = scratch("local-home-missing-target");
+    let local = target.with_file_name("local-home-missing-link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &local).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&target, &local).unwrap();
     let mut app = remote_workspace_app(&local, &scratch("cache-home-missing"));
-    std::fs::remove_dir_all(&local).unwrap();
+    // Remove only the alias after its pane is parked. The open target folder remains intact,
+    // which is also valid on Windows where an open directory cannot be removed.
+    #[cfg(unix)]
+    std::fs::remove_file(&local).unwrap();
+    #[cfg(windows)]
+    std::fs::remove_dir(&local).unwrap();
+    assert_eq!(app.local_root(), local);
     app.execute("workspace.open_local_prompt", Vec::new())
         .unwrap();
     assert_eq!(cmdline_text(&app), "workspace open ~/");
@@ -4254,6 +4269,86 @@ fn opening_the_local_folder_uses_its_lock_held_behind_the_host() {
         app.remote.workspace.is_some(),
         "the SSH workspace stayed live"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_symlink_root_by_its_real_path_uses_the_held_session() {
+    const CHILD: &str = "ROBOTOU_OPEN_SYMLINK_ROOT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::opening_a_symlink_root_by_its_real_path_uses_the_held_session")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    for action in ["disconnect", "remote-close", "closed-tab"] {
+        new_host(&format!("open-symlink-root-{action}"));
+        let real = scratch(&format!("open-symlink-root-real-{action}"));
+        let link = real.with_file_name(format!("open-symlink-root-link-{action}"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut app = App::new_with_root(&link);
+        let (configured, transport) = app_with(probe_ok());
+        app.remote.transport = transport;
+        app.remote.hosts = configured.remote.hosts;
+        app.remote.open_files = open_host_files;
+        app.remote.cache_base = Some(scratch(&format!("open-symlink-root-cache-{action}")));
+        let local_session = crate::workspaces::session_for_folder(&link);
+        let real_session = crate::workspaces::session_for_folder(&real);
+        assert_ne!(local_session, real_session);
+        let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&local_session).unwrap();
+        let lock_id = lock.id.clone();
+        app.persist = true;
+        app.session_name = local_session.clone();
+        app.session_lock = Some(lock);
+        app.save_now().unwrap();
+
+        app.execute("remote.open", vec!["dev".into()]).unwrap();
+        settle(&mut app);
+        let remote_session = app.session_name.clone();
+        let mut desk = crate::desk::Desk::default();
+        desk.sync(&mut app);
+        app.execute("workspace.open", vec![real.to_string_lossy().into_owned()])
+            .unwrap();
+        assert!(desk.poll(&mut app));
+        assert_eq!(app.session_name, local_session, "{action}");
+        assert_eq!(app.session_lock.as_ref().unwrap().id, lock_id, "{action}");
+        assert_eq!(app.desk.tabs.len(), 2, "the folder has only one session");
+        assert!(app.session_before_host.is_none());
+        assert!(
+            crate::workspaces::SessionLock::acquire(&real_session).is_ok(),
+            "no second lock is taken for the real-path spelling"
+        );
+
+        if action == "closed-tab" {
+            assert!(desk.resume(&mut app), "close X and resume SSH");
+        } else {
+            app.execute("session.prev", Vec::new()).unwrap();
+            assert!(desk.poll(&mut app));
+        }
+        assert_eq!(app.session_name, remote_session, "{action}");
+        match action {
+            "disconnect" => app.ssh_disconnect(),
+            "remote-close" | "closed-tab" => app.execute("remote.close", Vec::new()).unwrap(),
+            _ => unreachable!(),
+        }
+        if action != "closed-tab" {
+            assert!(desk.poll(&mut app), "{action} focuses live X");
+        }
+        assert_eq!(app.session_name, local_session, "{action}");
+        assert_eq!(app.session_lock.as_ref().unwrap().id, lock_id, "{action}");
+        assert!(app.remote.workspace.is_none(), "{action}");
+        assert!(crate::workspaces::SessionLock::acquire(&local_session).is_err());
+    }
 }
 
 #[test]

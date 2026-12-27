@@ -1876,7 +1876,7 @@ impl App {
         let requested = self
             .session_before_host
             .clone()
-            .unwrap_or_else(|| crate::workspaces::session_for_folder(&self.local_root()));
+            .unwrap_or_else(|| self.local_folder_session(&self.local_root()));
         let (name, lock) = if !self.persist || parked {
             (requested, None)
         } else {
@@ -1923,11 +1923,10 @@ impl App {
         {
             return None;
         }
-        let local = self.session_before_host.clone().unwrap_or_else(|| {
-            crate::workspaces::session_for_folder(&crate::workspaces::strip_verbatim(
-                self.local_root(),
-            ))
-        });
+        let local = self
+            .session_before_host
+            .clone()
+            .unwrap_or_else(|| self.local_folder_session(&self.local_root()));
         self.desk
             .tabs
             .iter()

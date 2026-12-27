@@ -321,6 +321,62 @@ pub fn session_for_folder(folder: &Path) -> String {
     folder_key(folder)
 }
 
+/// Finds the one automatic session that already owns a physical folder. `folder` is the path
+/// being opened and `alternate` is another spelling known to name that same folder (for example
+/// the app's symlink root or a Windows short name). A held, parked or live name wins, followed by
+/// a saved session under either spelling. Session files are only selected, never renamed.
+fn session_owning_folder<'a>(
+    folder: &Path,
+    alternate: Option<&Path>,
+    preferred: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let canonical = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map(strip_verbatim)
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let physical = canonical(folder);
+    let alternate = alternate.filter(|path| same_folder(path, folder));
+    let mut candidates = Vec::new();
+    for path in std::iter::once(folder)
+        .chain(alternate)
+        .chain(std::iter::once(physical.as_path()))
+    {
+        let name = session_for_folder(path);
+        if !candidates
+            .iter()
+            .any(|known: &String| known.eq_ignore_ascii_case(&name))
+        {
+            candidates.push(name);
+        }
+    }
+
+    for name in preferred {
+        if candidates
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
+        {
+            return name.to_string();
+        }
+    }
+    for candidate in &candidates {
+        let Some(name) = resolve_session_name(candidate).ok().flatten() else {
+            continue;
+        };
+        let Some(path) = session_path(&name) else {
+            continue;
+        };
+        if load_session(&path)
+            .ok()
+            .and_then(|file| root_from_file(&file))
+            .is_some_and(|root| same_folder(&root, &physical))
+        {
+            return name;
+        }
+    }
+    session_for_folder(&physical)
+}
+
 #[cfg(any(windows, test))]
 fn existing_folder_key(data: &Path, normalized: String, legacy: String) -> String {
     let exists = |name: &str| data.join("sessions").join(format!("{name}.json")).is_file();
@@ -2012,25 +2068,20 @@ impl App {
             }
         };
         let folder = strip_verbatim(folder);
+        let requested = self.local_folder_session(&folder);
         // The current session can be keyed by the original path (e.g. a
         // Windows short name). Only reuse it for the same physical folder.
         let root = self.files_root();
         if self.remote.workspace.is_none()
             && self.session_reopen.is_none()
             && same_folder(&root, &folder)
+            && self.session_name.eq_ignore_ascii_case(&requested)
         {
-            let owns_folder = |path: &Path| {
-                self.session_name
-                    .eq_ignore_ascii_case(&session_for_folder(path))
-            };
-            if owns_folder(&root) || owns_folder(&folder) {
-                if self.remote.opening_outstanding() {
-                    self.remote.cancel_opening();
-                }
-                return self.notify(t!("{folder} is open", folder = tilde(&folder)));
+            if self.remote.opening_outstanding() {
+                self.remote.cancel_opening();
             }
+            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
         }
-        let requested = session_for_folder(&folder);
         if self.desk.focus_named(&requested) {
             return;
         }
@@ -2064,6 +2115,16 @@ impl App {
             fresh: false,
             recent_remote: None,
         });
+    }
+
+    /// The automatic session for a local folder, preserving an identity already owned by this
+    /// process even when the app root and the requested path spell the folder differently.
+    pub(crate) fn local_folder_session(&self, folder: &Path) -> String {
+        let local_root = self.local_root();
+        let preferred = std::iter::once(self.session_name.as_str())
+            .chain(self.session_before_host.as_deref())
+            .chain(self.desk.tabs.iter().map(|tab| tab.name.as_str()));
+        session_owning_folder(folder, Some(&local_root), preferred)
     }
 
     /// Parks the host workspace and transfers its saved local lock only after leaving is known to
@@ -2447,6 +2508,29 @@ mod tests {
         assert_ne!(one, session_for_folder(Path::new("/srv/my project")));
         assert_eq!(one, session_for_folder(Path::new("/home/me/my project")));
         assert!(is_folder_session(&one));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn physical_folder_session_prefers_its_owned_spelling_only_for_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let owned = session_for_folder(&link);
+
+        assert_eq!(
+            session_owning_folder(&real, Some(&link), [owned.as_str()]),
+            owned
+        );
+        assert_ne!(
+            session_owning_folder(&other, Some(&link), [owned.as_str()]),
+            owned,
+            "an alternate spelling must be physically the same folder"
+        );
     }
 
     #[test]
