@@ -12,6 +12,7 @@ import time
 from PIL import ImageGrab
 
 import desktop_tray as x11
+from desktop_connections import command
 
 
 OLD = '    let limit = 10;'
@@ -152,8 +153,8 @@ def verify(binary, home, server, output):
 
     def draft_button():
         # The remove button only appears after a quote is attached.
-        area = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(990, 695, 1348, 745))
-        points = [(990 + i % area.width, 695 + i // area.width)
+        area = ImageGrab.grab(xdisplay=env["DISPLAY"], bbox=(990, 660, 1348, 745))
+        points = [(990 + i % area.width, 660 + i // area.width)
                   for i, (r, g, b) in enumerate(area.getdata())
                   if r > 145 and r > g + 45 and r > b + 25]
         return points[len(points) // 2] if points else None
@@ -171,6 +172,15 @@ def verify(binary, home, server, output):
         time.sleep(.35)
         x11.key("Right", "Alt_L")
         x11.key("0", "Alt_L")
+        # A global chat edits files only after a workspace session is chosen.
+        command("agent workspace")
+        time.sleep(.4)
+        # The first two choices stay on this machine; the open session follows them.
+        x11.key("Down")
+        x11.key("Down")
+        snapshot("workspace-choice")
+        x11.key("Return")
+        time.sleep(.6)
         ask(1)
         assert path.read_text() == SOURCE and not git("diff")
         win.configure(width=900, height=594)
@@ -268,7 +278,6 @@ def verify(binary, home, server, output):
         snapshot("batch-applied")
         print("Batch selection, undo, confirmation and independent results passed", flush=True)
 
-        from desktop_connections import command
         budget = project / "budget.txt"
         budget.write_text("Preview: 32\n")
         original = path.read_text()

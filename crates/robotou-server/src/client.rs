@@ -2557,6 +2557,7 @@ pub(crate) fn start_apart(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        keep_standard_handles();
         // Out of robotou's job too where that is allowed, so closing robotou spares it.
         command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
         match command.spawn() {
@@ -2566,6 +2567,22 @@ pub(crate) fn start_apart(
                 command.spawn().map(drop)
             }
         }
+    }
+}
+
+/// Windows hands every inheritable handle to a child, even one started with null streams. A
+/// process that outlives this one would keep the pipe of our caller open, and a caller reading to
+/// its end would wait for that process. Children given our streams on purpose get duplicates.
+#[cfg(windows)]
+fn keep_standard_handles() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: clears one flag of a handle this process owns. A missing or invalid handle only
+        // makes the call fail, and then there is nothing to inherit.
+        unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
     }
 }
 

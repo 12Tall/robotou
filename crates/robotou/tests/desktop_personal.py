@@ -116,12 +116,12 @@ def verify(exe, home, output):
         command("calendar")
         wide = snapshot("calendar")
         # The second line of each item (its title) shares the same click target.
-        assert wide.getpixel((1250, 150)) == selected
-        click(1000, 207)
-        x11.wait_for(lambda: frame().getpixel((1250, 185)) == selected,
+        assert wide.getpixel((1250, 168)) == selected
+        click(1000, 225)
+        x11.wait_for(lambda: frame().getpixel((1250, 203)) == selected,
                      "second agenda title did not select its task")
         x11.key("Up")
-        x11.wait_for(lambda: frame().getpixel((1250, 150)) == selected, "first agenda entry")
+        x11.wait_for(lambda: frame().getpixel((1250, 168)) == selected, "first agenda entry")
         resize(810, 540)
         month = snapshot("calendar-compact")
         # The selection is visible both on a date and on its first agenda entry.
@@ -136,11 +136,11 @@ def verify(exe, home, output):
         offset, days = calendar.monthrange(today.year, today.month)
         cell = offset + target - 1
         weeks = (days + offset + 6) // 7
-        row_height = (agenda[1] - 144) // weeks
-        click(65 + cell % 7 * 99, 135 + cell // 7 * row_height)
+        row_height = (agenda[1] - 162) // weeks
+        click(65 + cell % 7 * 99, 153 + cell // 7 * row_height)
         assert bar(frame(), selected, 70) != day
         snapshot("other-date")
-        click(244, 100)
+        click(244, 117)
         snapshot("date-menu")
         x11.key("Home")
         for _ in range(4):
@@ -153,7 +153,7 @@ def verify(exe, home, output):
         # Calendar launcher brings the original form back.
         command("todo")
         assert bar(frame(), selected, 500), "Todo command did not open the list"
-        click(305, 9)
+        click(765, 9)
         returned = snapshot("event-return")
         assert draft.crop((45, 54, 740, 350)).tobytes() == returned.crop(
             (45, 54, 740, 350)).tobytes(), "switching discarded the form"
@@ -181,11 +181,11 @@ def verify(exe, home, output):
         x11.key("1")
         # Both view tabs and the calendar checkbox should update the same store.
         time.sleep(.2)
-        click(625, 81)
+        click(625, 99)
         x11.wait_for(lambda: bar(frame(), selected, 70) == day, "calendar tab did not restore today")
         click(agenda[0] + 31, agenda[1] + 8)
         x11.wait_for(lambda: completed() == [("整理设计评审记录",)], "wrong linked task completed")
-        click(320, 81)
+        click(320, 99)
         x11.key("4")
         dx, dy = x11.wait_for(lambda: bar(frame(), selected, 500), "missing linked task")
         click(dx + 13, dy + 8)
@@ -240,6 +240,10 @@ def verify(exe, home, output):
         x11.wait_for(lambda: bar(frame(), field, 280), "Enter did not open account")
         x11.key("Escape")
         print("Mail setup, month agenda, task selection and persistence passed")
+    except Exception:
+        if app.poll() is None:
+            snapshot("failure")
+        raise
     finally:
         app.terminate()
         app.wait(timeout=6)

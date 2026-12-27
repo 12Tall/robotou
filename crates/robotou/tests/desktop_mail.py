@@ -92,7 +92,7 @@ def verify(exe, home, output, fallback):
         for char in "localtest":
             x11.key(char)
         x11.key("Return")
-        x11.wait_for(lambda: frame().getpixel((87, 109)) == (219, 230, 243),
+        x11.wait_for(lambda: frame().getpixel((87, 127)) == (219, 230, 243),
                      "mail vault did not open")
         time.sleep(.4)
         x11.key("Down")
@@ -100,31 +100,31 @@ def verify(exe, home, output, fallback):
         x11.wait_for(lambda: visible((34, 74, 91)), "message list not loaded")
         if not fallback:
             snapshot("list")
-            click(590, 153, 3)
-            first_row = (600, 162, 748, 180)
+            click(590, 171, 3)
+            first_row = (600, 180, 748, 198)
             single = snapshot("list-menu")
-            click(696, 296)  # More actions
+            click(696, 314)  # More actions
             more = snapshot("list-more")
             assert more.crop(first_row).tobytes() != single.crop(first_row).tobytes()
-            click(707, 351)  # Back to menu
-            x11.wait_for(lambda: pixels(frame().crop((600, 290, 730, 304)), (219, 230, 243)) > 300,
+            click(707, 369)  # Back to menu
+            x11.wait_for(lambda: pixels(frame().crop((600, 308, 730, 322)), (219, 230, 243)) > 300,
                          "return did not restore the previous selection")
             x11.key("Escape")
             x11.key("a", "Control_L")
-            click(590, 153, 3)
+            click(590, 171, 3)
             batch = snapshot("batch-menu")
             assert batch.crop(first_row).tobytes() != single.crop(first_row).tobytes()
             x11.key("Escape")
             x11.key("Escape")
             x11.key("Home")
-        click(590, 171)
+        click(590, 189)
         if fallback:
             # The broken helper must leave the text part readable.
             time.sleep(1)
             failed = snapshot("fallback")
             assert not pixels(failed, banner)
-            assert pixels(failed.crop((660, 180, 1268, 198)), (114, 204, 220)) > 100
-            assert len(failed.crop((790, 250, 1250, 400)).getcolors(65536)) > 20
+            assert pixels(failed.crop((660, 198, 1268, 216)), (114, 204, 220)) > 100
+            assert len(failed.crop((790, 268, 1250, 418)).getcolors(65536)) > 20
             print("Mail text fallback passed")
             return
         x11.wait_for(lambda: visible(banner), "HTML banner not painted")
@@ -145,7 +145,7 @@ def verify(exe, home, output, fallback):
         assert pixels(intermediate, banner) > 4000, "HTML disappeared during resize"
         time.sleep(.5)
         assert visible(badge), "return to known size lost the embedded image"
-        click(875, 693)
+        click(875, 711)
         x11.wait_for(lambda: not visible(footer) and visible(badge), "Agent did not expand")
         snapshot("agent")
         x11.key("x")
@@ -156,36 +156,36 @@ def verify(exe, home, output, fallback):
         x11.key("u", "Control_L")
         x11.key("Escape")
         x11.wait_for(lambda: visible(footer), "cleared Agent did not fold")
-        click(900, 223, 3)
+        click(900, 241, 3)
         menu = snapshot("menu")
-        assert menu.crop((810, 195, 1230, 440)).tobytes() != image.crop(
-            (810, 195, 1230, 440)).tobytes(), "message obscured its context menu"
+        assert menu.crop((810, 213, 1230, 458)).tobytes() != image.crop(
+            (810, 213, 1230, 458)).tobytes(), "message obscured its context menu"
         x11.key("Right")
         more = snapshot("reader-more")
-        assert more.crop((900, 220, 1080, 320)).tobytes() != menu.crop(
-            (900, 220, 1080, 320)).tobytes()
+        assert more.crop((900, 238, 1080, 338)).tobytes() != menu.crop(
+            (900, 238, 1080, 338)).tobytes()
         x11.key("Left")
         x11.key("Escape")
         x11.wait_for(lambda: visible(banner), "reader hidden after closing menu")
         x11.key("h")
         text = snapshot("text")
         assert not pixels(text, badge) and not pixels(text, banner)
-        click(718, 189)
+        click(718, 207)
         x11.wait_for(lambda: visible(banner), "mouse did not restore HTML")
         resize(810, 540)
         x11.wait_for(lambda: visible(badge), "narrow reader missing inline image")
         snapshot("compact")
-        click(300, 99)
+        click(300, 117)
         x11.wait_for(lambda: not visible(badge), "HTML leaked onto the message list")
         tabs = snapshot("compact-list")
-        assert tabs.getpixel((212, 93)) == (114, 204, 220)
-        click(630, 99)
+        assert tabs.getpixel((212, 111)) == (114, 204, 220)
+        click(630, 117)
         agent = snapshot("compact-agent")
-        assert agent.getpixel((549, 93)) == (114, 204, 220) and not pixels(agent, badge)
+        assert agent.getpixel((549, 111)) == (114, 204, 220) and not pixels(agent, badge)
         x11.key("F6")
-        x11.wait_for(lambda: frame().getpixel((212, 93)) == (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((212, 111)) == (114, 204, 220),
                      "F6 did not return to the list")
-        click(451, 99)
+        click(451, 117)
         x11.wait_for(lambda: visible(badge), "reader tab did not restore HTML")
         x11.key("F10", "Shift_L")
         x11.key("Right")
@@ -193,25 +193,25 @@ def verify(exe, home, output, fallback):
         x11.key("Escape")
         x11.key("Escape")
         x11.wait_for(lambda: visible(badge), "menu cancellation changed the open message")
-        click(480, 301, 5)
+        click(480, 319, 5)
         x11.wait_for(lambda: not visible(badge), "wheel did not move body")
         x11.key("End")
         end = snapshot("end")
         assert pixels(end, footer) > 4000 and not pixels(end, banner)
-        click(300, 99)
+        click(300, 117)
         x11.wait_for(lambda: not visible(footer), "footer leaked into list")
         x11.key("F6")
         x11.wait_for(lambda: visible(footer), "switching regions lost scroll position")
         x11.key("g", "Control_L")
         # Sample the right padding, clear of the centered reader glyphs.
-        x11.wait_for(lambda: frame().getpixel((685, 93)) == (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((685, 111)) == (114, 204, 220),
                      "reader tab did not fill the hidden Agent's space")
-        click(300, 99)
+        click(300, 117)
         x11.wait_for(lambda: not visible(footer), "two-tab layout did not switch")
         x11.key("Escape")
         x11.wait_for(lambda: visible(footer), "Esc did not return to the open message")
         x11.key("g", "Control_L")
-        x11.wait_for(lambda: frame().getpixel((685, 93)) != (114, 204, 220),
+        x11.wait_for(lambda: frame().getpixel((685, 111)) != (114, 204, 220),
                      "Ctrl+G did not restore the Agent tab")
         x11.key("Home")
         x11.wait_for(lambda: visible(badge), "Home did not restore image")
@@ -223,7 +223,7 @@ def verify(exe, home, output, fallback):
         x11.key("Return")
         plain = snapshot("plain")
         assert not pixels(plain, banner)
-        assert len(plain.crop((270, 180, 750, 350)).getcolors(65536)) > 20
+        assert len(plain.crop((270, 198, 750, 368)).getcolors(65536)) > 20
         x11.key("Escape")
         x11.key("Up")
         x11.key("Return")
@@ -235,6 +235,10 @@ def verify(exe, home, output, fallback):
         assert pixels(tab, badge) > 150
         check_link(tab, 480)
         print("Mail HTML, CID, Agent folding, compact tabs, scroll restoration and local preview passed")
+    except Exception:
+        if app.poll() is None:
+            snapshot("failure")
+        raise
     finally:
         app.terminate()
         app.wait(timeout=6)
