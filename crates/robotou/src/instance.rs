@@ -276,7 +276,6 @@ impl Intent {
             lock: Some(lock),
             folder,
             fresh: false,
-            follow_named: false,
             recent_remote,
         });
         if app.switch_to.is_none() {

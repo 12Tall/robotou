@@ -3314,7 +3314,7 @@ impl App {
             return Ok(());
         }
         if self.desk.secondary && !self.desk.away() && crate::desk::main_window_only(id) {
-            bail!(t!("Switch projects in the main window"));
+            bail!(t!("Switch workspaces in the main window"));
         }
         if matches!(
             id,
@@ -3359,6 +3359,7 @@ impl App {
                     | "workspace.pick"
                     | "changes.show"
                     | "workspace.open_prompt"
+                    | "workspace.open_local_prompt"
                     | "file.open_prompt"
                     | "menu.main"
                     | "panel.hide_terminal"
@@ -3783,11 +3784,12 @@ impl App {
             "workspace.pick" => self.open_workspace_picker(),
             "changes.show" => self.show_changes(),
             "workspace.open_prompt" => self.prompt_open_folder(),
+            "workspace.open_local_prompt" => self.prompt_open_local_folder(),
             "file.open_prompt" => self.open_palette(">open ./"),
             "workspace.open" => {
                 let text = args.join(" ");
                 if text.trim().is_empty() {
-                    self.prompt_open_folder();
+                    self.prompt_open_local_folder();
                 } else {
                     self.workspace_open(&crate::workspaces::expand(&text));
                 }
@@ -5352,13 +5354,11 @@ fn build_registry() -> CommandRegistry {
         .args("[--overwrite] [local path]"),
         CommandSpec::new("palette.open", "Actions"),
         CommandSpec::new("context.open", "Right-click menu of the focused pane"),
-        CommandSpec::new(
-            "remote.open",
-            "Remote: open a host's project as the workspace",
-        )
-        .slash("remote open")
-        .args("[profile id or alias] [root]"),
-        CommandSpec::new("remote.close", "Remote: back to the local project").slash("remote close"),
+        CommandSpec::new("remote.open", "Remote: open a host folder as the workspace")
+            .slash("remote open")
+            .args("[profile id or alias] [root]"),
+        CommandSpec::new("remote.close", "Remote: back to the local workspace")
+            .slash("remote close"),
         CommandSpec::new(
             "workspace.pick",
             "Workspaces: open a folder, a host, a recent workspace or a session",
@@ -5372,6 +5372,7 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("workspace.open", "Workspaces: open a local folder")
             .slash("workspace open")
             .args("<folder>"),
+        CommandSpec::new("workspace.open_local_prompt", "Open local folder…"),
         CommandSpec::new(
             "remote.terminal",
             "Remote: a terminal on the host (kept by its server)",
@@ -5449,7 +5450,7 @@ fn build_registry() -> CommandRegistry {
             .slash("session save")
             .args("[session]"),
         #[cfg(any(target_os = "linux", windows))]
-        CommandSpec::new("session.popout", "Show project in a separate window")
+        CommandSpec::new("session.popout", "Show workspace in a separate window")
             .slash("session popout"),
         CommandSpec::new("session.manage", "Manage sessions…").slash("session manage"),
         #[cfg(target_os = "linux")]

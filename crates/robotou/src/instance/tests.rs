@@ -8,7 +8,6 @@ fn launch(session: &str, folder: Option<PathBuf>) -> Switch {
         lock: None,
         folder,
         fresh: false,
-        follow_named: false,
         recent_remote: None,
     }
 }

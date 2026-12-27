@@ -317,8 +317,8 @@ Alt+4 for the terminal. Panes are separated by a line; the focused pane's title 
 | Hide every panel (editor only); again brings them back | Ctrl+Shift+F12 (`panels`) |
 | Recent files | Alt+N |
 | Open a folder, a host, a recent workspace or a session | Alt+O (`workspaces`), or the Sessions menu |
-| Switch or manage live projects | Alt+I (Sessions), Alt+Shift+PageUp/PageDown to cycle |
-| Move the active project to another terminal and back (Linux and Windows) | Sessions → Show project in a separate window / Return to main window (`session popout`) |
+| Switch or manage live workspaces | Alt+I (Sessions), Alt+Shift+PageUp/PageDown to cycle |
+| Move the active workspace to another terminal and back (Linux and Windows) | Sessions → Show workspace in a separate window / Return to main window (`session popout`) |
 | Open a folder | `workspace open <folder>` (folders are offered as you type) |
 | What you changed: this file (unsaved edits, then since the last commit), or everything | Alt+D (`changes`); again on the diff for every file |
 | Quote a read-only diff in the Agent draft | **a** uses the selection, or the entire diff if nothing is selected |
@@ -570,7 +570,7 @@ language server once, when you type it; without a server it says so.
 ### File and folder pickers
 
 Choose **File → [Open file…](architecture/desktop-picker-files.png)** to browse the workspace,
-or **File → [Open folder…](architecture/desktop-picker-folders.png)** to switch workspaces.
+or **File → [Open local folder…](architecture/desktop-picker-folders.png)** to switch workspaces.
 The title shows Local or SSH. The list uses the existing directory listing. Highlighting a file
 shows its path and type without reading its contents. In a [narrow window](architecture/desktop-picker-compact.png)
 the selected path moves to the bottom edge. Long paths are shortened only for display.
@@ -599,7 +599,7 @@ keeps the count above the list.
 With marks, clicking another filename toggles it. **Enter** or **Open selected** opens only the marked files,
 including hidden ones. A highlighted file becomes active if it was marked.
 **Esc** clears all marks and keeps the input. Press it again to close.
-**Open folder…** continues to select one workspace at a time.
+**Open local folder…** continues to select one workspace at a time.
 
 Press **F6** or click **Review** to [check every selected path](architecture/desktop-picker-review.png),
 including files outside the current directory or filter. Use the arrows, **PgUp/PgDn**, **Home/End**
@@ -796,24 +796,36 @@ A workspace is a local folder or a folder on a host, as in a desktop editor. Ope
 File menu at the left of the top row, the welcome page (shown when no file is open; its `Start`
 lines are clickable), or Alt+O, which lists:
 
-- other running projects first, searchable by name, directory or host,
-- **Open folder…**: the palette with `workspace open <folder>`, the folders completed as
-  you type (`~` is your home folder);
+- other running workspaces first, searchable by name, directory or host,
+- **Open local folder…**: the palette with `workspace open <folder>`, starting beside the
+  local workspace even while an SSH workspace is active; folders are completed as you type
+  (`~` is your home folder);
+- in an SSH workspace, **Open folder on HOST…**: the existing host-folder palette, starting
+  beside the current folder on that host;
 - **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
   palette then asks for the folder there (the profile's root, else `~/`), which opens as
   the workspace; Tab completes the host and then the folders there (listed by robotou's server
   there as you type). `~/…` and relative folders are in the home folder; a folder that is not there
-  is reported, not opened. In a remote workspace **Open folder…** offers a folder on the same
-  host;
+  is reported, not opened;
 - **Save session as…** and **New session…** quick actions;
 - the recent workspaces, local and remote, newest first; Del takes one off the list;
 - the sessions saved under a name (`session save <name>`); the active one is marked `(open)`,
   remote-backed sessions show `⇄ target:root`, F2 starts a rename, and Del opens the same permanent
   deletion confirmation as `session delete`.
 
-**Sessions (Alt+I)** groups project switching, workspace activity and terminal sessions.
-Choose **Manage sessions…** for Save As, Rename, Delete and pruning missing workspaces.
-Reordering launchers preserves their shortcuts.
+**Sessions (Alt+I)** has four groups. **Open** contains Open local folder, the current host's
+folder action when connected, Connect to host and Recent and running. **Switch** contains previous,
+next and separate-window actions. **Saved sessions** contains New named session and Manage saved
+sessions. **Activity** contains Session manager, Jobs and alerts, and Connection center on Linux.
+Headings are not selectable. Previous and Next are dimmed with fewer than two workspaces. A
+secondary window shows only Return to main window and Session manager. The commands removed from
+this menu (`session running`, `sessions host`, `sessions new-host`, `sessions devices`) remain
+valid in Actions, slash commands and user bindings.
+
+Choose **Manage saved sessions…** for Save As, Rename, Delete and pruning missing workspaces.
+Opening a local folder from a named session parks that named session unchanged and opens the
+folder in its automatic `folder-*` session. This also preserves a disconnected or connecting SSH
+reopen target.
 
 **Running sessions.** Choose a running row with Alt+O, click its tab, or press
 Alt+Shift+PageUp/PageDown (`session prev` / `session next`). On screens at least 12 rows tall, the
@@ -823,8 +835,8 @@ Shorter windows use a separate compact strip when space permits.
 A star means unsaved edits. ▶ marks running jobs and ! marks alerts. Local, remote,
 connecting, disconnected and separate windows have distinct icons. Narrow tabs omit the text.
 Right-click a tab to see jobs or messages, or choose **Close session**. Check the
-session name and any unsaved files before confirming. Esc cancels. Sessions → Running sessions (`session running`)
-shows the full list. Sessions → Workspace activity (`session activity`) opens a job or
+session name and any unsaved files before confirming. Esc cancels. `session running`
+shows the full list. Sessions → Jobs and alerts (`session activity`) opens a job or
 notice in its originating session. Switching parks the old workspace in this process:
 its buffers, connection, running tasks and exclusive lock stay live. Alt+Q closes the
 current session after confirmation, returning to the most recently used main-window workspace when available. This is not
@@ -937,27 +949,27 @@ remain managed by remote sync. Unnamed tabs in remote workspaces are not include
 **Single instance (Linux, Windows and macOS, enabled by default).** Set `single_instance = false`
 in `[workspace]` in config.toml to opt out. The environment variable `ROBOTOU_SINGLE_INSTANCE`
 overrides this setting (`0` disables routing, `1` enables it). Subsequent launches under the same user and profile route a folder,
-host or `--session NAME` to the running workspace. A bare launch keeps the current project and restores the desktop window.
+host or `--session NAME` to the running workspace. A bare launch keeps the current workspace and restores the desktop window.
 If the first instance uses the TUI, switch back to its terminal to interact. A reset
 (`--fresh`), a named host override or a busy modal interaction is refused, not replayed.
 If used with `--resident`, routed opens are refused while detached; use `--resume`
 first. The owner exits with its last workspace. With routing disabled, launches retain
 the usual independent-window behavior and Linux named-session peer support.
 
-**Separate windows.** Choose **Sessions → Show project in a separate window** on Linux
+**Separate windows.** Choose **Sessions → Show workspace in a separate window** on Linux
 or Windows. Linux needs a graphical desktop and a terminal emulator. Windows opens a
 new console. The original process keeps ownership of the workspace and its unsaved
 edits, terminals and plugins. Wait for the new display to connect. During startup
-the menu lets you cancel. If startup fails the project remains in place.
+the menu lets you cancel. If startup fails the workspace remains in place.
 
-The main window switches to the previous available project. A ↗ marks a project
-shown elsewhere. Click its tab to bring it back. If all projects are in separate
-windows, click the main view or press Enter to return its project. Alt+Q or
+The main window switches to the previous available workspace. A ↗ marks a workspace
+shown elsewhere. Click its tab to bring it back. If all workspaces are in separate
+windows, click the main view or press Enter to return its workspace. Alt+Q or
 **Sessions → Return to main window** in the separate window returns that view.
 If the main window is busy, the separate window stays open. Finish the pending
 action in the main window and try again. Closing the external terminal leaves
-its project running in the background.
-Switch projects in the main window. Keep the main process running and save work
+its workspace running in the background.
+Switch workspaces in the main window. Keep the main process running and save work
 before closing it. Disconnecting a resident display also closes its auxiliary displays.
 
 Recent and named-session rows include compact save age and open pane/file counts when a saved
@@ -1783,8 +1795,8 @@ With the shells kept:
 
 ### Telnet and serial sessions
 
-Open **Sessions → Telnet / Serial**, run `sessions devices`, or press **n** on the
-session manager (**Alt+2**). Choose **New Telnet session** or **New serial session**.
+Run `sessions devices`, or press **t** in the session manager (**Alt+2**). Choose
+**New Telnet session** or **New serial session**.
 Each connection runs in a terminal sub-tab on the client, including in an SSH
 workspace. No external shell, Telnet executable or serial console program is needed.
 
@@ -1817,8 +1829,8 @@ are never reopened automatically on workspace restore.
 
 ### Terminal sessions
 
-**Create on the host.** In an SSH workspace, choose **Sessions → New session on host…**
-or run `sessions new-host`. The same action is at the top of **Add from host** when the filter is empty.
+**Create on the host.** In an SSH workspace, run `sessions new-host`. The same action is at the
+top of **Add from host** in Session manager when the filter is empty.
 Use the configured **New terminal** shortcut (default **Alt+Shift+T**) in that picker to open the form.
 Enter an optional display name, then press **Enter** or **Ctrl+S**. **Esc** cancels.
 The host starts its default shell in the current project directory and the client connects to that instance.
@@ -1826,8 +1838,8 @@ Closing the tab detaches it. Other clients can use **Add from host** to reconnec
 Sessions with the same display name are independent. If a connection breaks during creation,
 check the host list before trying again. The host must support instance-checked resume.
 
-In an SSH workspace, choose **Sessions → Add from host** or run `sessions host`.
-You can also press **h** in the session manager. The host lists running shells from all its
+In an SSH workspace, press **h** in Session manager or run `sessions host`.
+The host lists running shells from all its
 workspaces and any unassigned shells. Type to filter, press **Ctrl+U** to clear or **F5** to refresh.
 Press **Enter** or double-click to open a shell. **Esc** closes the picker.
 
@@ -1848,6 +1860,14 @@ Click **Session manager**, press **Alt+2** or run `sessions` to open the dialog.
 The numbered strip shows open workspaces. Click a name or use ←/→ or 1–9 to preview a different workspace.
 Press Enter or click the switch button to activate it. Esc closes the preview without switching.
 The preview is read-only. F5 refreshes it. The active workspace retains its own filters and marks.
+The **Open local folder** button stays at the top (shortened to **Open** when narrow); click it or press
+**l** in the main window. Press **n** for a new terminal, **t** for Telnet / Serial, **h** to add a
+session from the current host, or **o** to include jobs from all workspaces, including the current
+one. These actions are suppressed while another workspace is being previewed. Enter shows the
+selected row when the active workspace is listed. An empty manager offers clickable **Open local
+folder** and **New terminal** actions. A filter with no results says **No matches. Esc clears the filter.**
+The local-folder action is hidden in a secondary window. Cancelling its prompt returns to the same
+Session manager without switching or closing the current session.
 
 **Safe restart.** The active workspace row shows the running daemon and its connections.
 SSH also shows the installed build from login. Older daemons report terminal attachments only.

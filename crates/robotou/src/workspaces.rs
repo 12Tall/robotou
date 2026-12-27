@@ -1547,7 +1547,10 @@ pub enum Choice {
     },
     SaveSessionAs,
     NewSession,
-    OpenFolder,
+    OpenLocalFolder,
+    OpenHostFolder {
+        host: String,
+    },
     ConnectHost,
     /// A recent workspace; `current` when it is the one open.
     Recent {
@@ -1569,7 +1572,10 @@ impl Choice {
             Choice::Running { label, .. } => format!("● {label}"),
             Choice::SaveSessionAs => format!("◆ {}", tr("Save session as…")),
             Choice::NewSession => format!("＋ {}", tr("New session…")),
-            Choice::OpenFolder => format!("🗀 {}", tr("Open folder…")),
+            Choice::OpenLocalFolder => format!("🗀 {}", tr("Open local folder…")),
+            Choice::OpenHostFolder { host } => {
+                format!("⇄ {}", t!("Open folder on {host}…", host))
+            }
             Choice::ConnectHost => format!("⇄ {}", tr("Connect to host…")),
             Choice::Recent {
                 place,
@@ -1647,8 +1653,6 @@ pub struct Switch {
     pub folder: Option<PathBuf>,
     /// Start a new workspace even if a session file exists.
     pub fresh: bool,
-    /// Keep the current named identity and transfer its lock after the save succeeds.
-    pub(crate) follow_named: bool,
     /// A picker destination, including recent hosts with no automatic session file yet.
     pub(crate) recent_remote: Option<(String, String)>,
 }
@@ -1667,7 +1671,6 @@ fn switch_for_session(name: &str, path: &Path) -> anyhow::Result<Switch> {
         lock: None,
         folder,
         fresh: false,
-        follow_named: false,
         recent_remote: None,
     })
 }
@@ -1715,7 +1718,6 @@ impl App {
             lock: Some(lock),
             folder,
             fresh: true,
-            follow_named: false,
             recent_remote: None,
         });
         Ok(())
@@ -1746,11 +1748,16 @@ impl App {
                     label: format!("{} · {}", tab.label, tab.place),
                 }),
         );
+        choices.push(Choice::OpenLocalFolder);
+        if let Some(workspace) = &self.remote.workspace {
+            choices.push(Choice::OpenHostFolder {
+                host: workspace.key.clone(),
+            });
+        }
         choices.extend([
+            Choice::ConnectHost,
             Choice::SaveSessionAs,
             Choice::NewSession,
-            Choice::OpenFolder,
-            Choice::ConnectHost,
         ]);
         // A named session and its root are different resources. Never
         // synthesize a non-removable recent entry for a named session.
@@ -1826,13 +1833,14 @@ impl App {
             Choice::NewSession => {
                 self.run_command("cmdline.prefill", vec!["session new ".into()]);
             }
-            Choice::OpenFolder => self.prompt_open_folder(),
+            Choice::OpenLocalFolder => self.prompt_open_local_folder(),
+            Choice::OpenHostFolder { .. } => self.prompt_open_folder(),
             Choice::ConnectHost => self.open_host_picker(true),
             Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent {
                 place: Place::Local(folder),
                 ..
-            } => self.open_local_folder(&folder, false),
+            } => self.open_local_folder(&folder),
             Choice::Recent {
                 place: Place::Remote { target, root },
                 ..
@@ -1856,7 +1864,6 @@ impl App {
                     lock: Some(lock),
                     folder: None,
                     fresh: false,
-                    follow_named: false,
                     recent_remote: Some((target, root)),
                 });
             }
@@ -1907,7 +1914,8 @@ impl App {
             Choice::Running { .. }
             | Choice::SaveSessionAs
             | Choice::NewSession
-            | Choice::OpenFolder
+            | Choice::OpenLocalFolder
+            | Choice::OpenHostFolder { .. }
             | Choice::ConnectHost => {}
         }
         state.selected = state.selected.min(state.matches().len().saturating_sub(1));
@@ -1972,14 +1980,26 @@ impl App {
         self.prefill_open_place(start);
     }
 
+    /// Open local folder…: always starts beside the local root, even while a host workspace is
+    /// displayed. A missing local root cannot leak a host path into this prompt.
+    pub(crate) fn prompt_open_local_folder(&mut self) {
+        let start = std::fs::canonicalize(self.local_root())
+            .map(strip_verbatim)
+            .ok()
+            .filter(|root| root.is_dir())
+            .and_then(|root| root.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| expand("~"));
+        self.prefill_open_place(Place::Local(start));
+    }
+
     /// `workspace open <folder>`: switches to the folder, with its own session (made fresh the
     /// first time).
     pub(crate) fn workspace_open(&mut self, folder: &Path) {
         let folder = self.local_root().join(folder);
-        self.open_local_folder(&folder, !is_folder_session(&self.session_name));
+        self.open_local_folder(&folder);
     }
 
-    fn open_local_folder(&mut self, folder: &Path, follow_named: bool) {
+    fn open_local_folder(&mut self, folder: &Path) {
         let folder = match std::fs::canonicalize(folder) {
             Ok(path) if path.is_dir() => path,
             Ok(path) => return self.notify(t!("{path} is not a folder", path = path.display())),
@@ -2003,46 +2023,85 @@ impl App {
                 self.session_name
                     .eq_ignore_ascii_case(&session_for_folder(path))
             };
-            if (follow_named && !self.remote.opening_outstanding())
-                || (!follow_named && (owns_folder(&root) || owns_folder(&folder)))
-            {
+            if owns_folder(&root) || owns_folder(&folder) {
                 if self.remote.opening_outstanding() {
                     self.remote.cancel_opening();
                 }
                 return self.notify(t!("{folder} is open", folder = tilde(&folder)));
             }
         }
-        let (session, lock) = if follow_named {
-            (self.session_name.clone(), None)
-        } else {
-            let requested = session_for_folder(&folder);
-            if self.desk.focus_named(&requested) {
-                return;
+        let requested = session_for_folder(&folder);
+        if self.desk.focus_named(&requested) {
+            return;
+        }
+        if self.session_before_host.as_deref() == Some(requested.as_str())
+            && self.session_before_host_lock.is_some()
+        {
+            let to = Switch {
+                session: requested,
+                lock: None,
+                folder: Some(folder),
+                fresh: false,
+                recent_remote: None,
+            };
+            if self.desk.attached() {
+                self.switch_to_local_session_held_behind_host(to);
+            } else {
+                // Without a desk there is nowhere to keep the host workspace live. Use the
+                // guarded close path, which returns this same lock to the local session.
+                self.remote_close();
             }
-            match SessionLock::acquire_resolved(&requested) {
-                Ok((session, lock)) => (session, Some(lock)),
-                Err(error) => return self.notify(error.to_string()),
-            }
+            return;
+        }
+        let (session, lock) = match SessionLock::acquire_resolved(&requested) {
+            Ok((session, lock)) => (session, Some(lock)),
+            Err(error) => return self.notify(error.to_string()),
         };
         self.switch_workspace(Switch {
             session,
             lock,
             folder: Some(folder),
-            fresh: follow_named,
-            follow_named,
+            fresh: false,
             recent_remote: None,
         });
     }
 
-    /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
-    /// the session is saved), after which the main loop starts `to`.
-    pub(crate) fn switch_workspace(&mut self, mut to: Switch) {
+    /// Parks the host workspace and transfers its saved local lock only after leaving is known to
+    /// be safe. Until that point no other process can acquire the destination session.
+    fn switch_to_local_session_held_behind_host(&mut self, mut to: Switch) {
         if self.desk.secondary && !self.desk.away() {
-            self.notify(t!("Switch projects in the main window"));
+            self.notify(t!("Switch workspaces in the main window"));
             return;
         }
         self.quit_armed = false;
-        if self.desk.attached() && !to.follow_named {
+        if !self.allow_leave_focused() {
+            return;
+        }
+        if let Err(err) = self.save_now() {
+            self.alert(t!(
+                "cannot switch workspaces because the current session could not be saved: {err}",
+                err
+            ));
+            return;
+        }
+        let Some(lock) = self.session_before_host_lock.take() else {
+            self.notify(t!("session {name} is open", name = to.session));
+            return;
+        };
+        to.lock = Some(lock);
+        self.session_before_host = None;
+        self.switch_to = Some(to);
+    }
+
+    /// Leaves this workspace for `to`: like quitting (unsaved files are asked about first, and
+    /// the session is saved), after which the main loop starts `to`.
+    pub(crate) fn switch_workspace(&mut self, to: Switch) {
+        if self.desk.secondary && !self.desk.away() {
+            self.notify(t!("Switch workspaces in the main window"));
+            return;
+        }
+        self.quit_armed = false;
+        if self.desk.attached() {
             // Parking is not quitting: unsaved buffers, jobs and connections stay owned.
             if !self.allow_leave_focused() {
                 return;
@@ -2089,29 +2148,13 @@ impl App {
             ));
             return;
         }
-        let leaving_pending_remote =
-            to.follow_named && self.remote.workspace.is_none() && self.session_reopen.is_some();
-        let reopen = leaving_pending_remote
-            .then(|| self.session_reopen.take())
-            .flatten();
-        let place = leaving_pending_remote
-            .then(|| self.session_place.take())
-            .flatten();
         if let Err(err) = self.save_now() {
-            if leaving_pending_remote {
-                self.session_reopen = reopen;
-                self.session_place = place;
-            }
             self.workspace_switch_armed = false;
             self.notify(t!(
                 "cannot switch workspaces because the current session could not be saved: {err}",
                 err
             ));
             return;
-        }
-        if to.follow_named {
-            to.session = self.session_name.clone();
-            to.lock = self.session_lock.take();
         }
         let deadline = Instant::now() + crate::remote::QUIT_WAIT;
         self.remote.cancel_opening();
@@ -2855,7 +2898,7 @@ mod tests {
     fn the_picker_filters_its_rows() {
         let state = PickerState {
             choices: vec![
-                Choice::OpenFolder,
+                Choice::OpenLocalFolder,
                 Choice::ConnectHost,
                 Choice::Recent {
                     place: Place::Remote {

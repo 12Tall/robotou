@@ -8,7 +8,7 @@ expression: value
 " ▾ 🗁 proje│ session load <session>  Load session                                         │          "
 " │ ▸ 🗀 src│ Enter runs what is typed                                                     │          "
 " │   ⚑ .gi└ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
-" │   🗎 README.md           │   Open folder…                                                         "
+" │   🗎 README.md           │   Open local folder…                                                   "
 "                           │   Connect to host…                                                     "
 "                           │   Recent workspaces…      Alt+O                                        "
 "                           │                                                                        "

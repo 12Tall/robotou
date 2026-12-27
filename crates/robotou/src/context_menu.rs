@@ -138,6 +138,41 @@ impl ContextMenu {
     pub(crate) fn count(&self) -> usize {
         self.items.len() + usize::from(self.bar.is_some())
     }
+
+    fn selectable(&self, index: usize) -> bool {
+        self.bar.is_none()
+            || self
+                .items
+                .get(index)
+                .is_none_or(|item| !item.command.as_str().is_empty())
+    }
+
+    fn move_selection(&mut self, forward: bool) {
+        let count = self.count();
+        for _ in 0..count {
+            self.selected = if forward {
+                (self.selected + 1) % count
+            } else {
+                (self.selected + count - 1) % count
+            };
+            if self.selectable(self.selected) {
+                break;
+            }
+        }
+    }
+
+    fn scroll_selection(&mut self, forward: bool) {
+        let next = if forward {
+            (self.selected + 1..self.count()).find(|index| self.selectable(*index))
+        } else {
+            (0..self.selected)
+                .rev()
+                .find(|index| self.selectable(*index))
+        };
+        if let Some(next) = next {
+            self.selected = next;
+        }
+    }
 }
 
 /// Draws the open menu.
@@ -450,6 +485,15 @@ impl App {
 
     /// Runs entry `index` (the last one is the palette) after closing the menu.
     fn run_context_entry(&mut self, menu: &ContextMenu, index: usize) {
+        if menu.bar.is_some()
+            && menu
+                .items
+                .get(index)
+                .is_some_and(|item| item.command.as_str().is_empty())
+        {
+            self.mode = Mode::Context(menu.clone());
+            return;
+        }
         self.mode = Mode::Normal;
         if menu.dimmed.get(index).copied().unwrap_or(false) {
             // The top row's editor entries, or a pane's action that does not apply now.
@@ -527,11 +571,11 @@ impl App {
                 self.open_menu(order[next]);
             }
             KeyCode::Up => {
-                menu.selected = (menu.selected + menu.count() - 1) % menu.count();
+                menu.move_selection(false);
                 self.mode = Mode::Context(menu);
             }
             KeyCode::Down | KeyCode::Tab => {
-                menu.selected = (menu.selected + 1) % menu.count();
+                menu.move_selection(true);
                 self.mode = Mode::Context(menu);
             }
             KeyCode::Enter => {
@@ -560,11 +604,11 @@ impl App {
         };
         match ev.kind {
             MouseEventKind::ScrollUp => {
-                menu.selected = menu.selected.saturating_sub(1);
+                menu.scroll_selection(false);
                 self.mode = Mode::Context(menu);
             }
             MouseEventKind::ScrollDown => {
-                menu.selected = (menu.selected + 1).min(menu.count().saturating_sub(1));
+                menu.scroll_selection(true);
                 self.mode = Mode::Context(menu);
             }
             MouseEventKind::Down(_) => {
@@ -662,6 +706,69 @@ mod tests {
         m.selected = 1;
         assert_eq!(m.first(screen), 1);
         assert_eq!(m.row_at(screen, 1, 1), Some(1));
+    }
+
+    #[test]
+    fn question_answers_with_empty_commands_remain_selectable_and_clickable() {
+        use ratatui::crossterm::event::KeyModifiers;
+
+        let mut app = App::new_default();
+        app.screen = Rect::new(0, 0, 80, 24);
+        let answer = MenuItem {
+            key: String::new(),
+            label: "Not now".into(),
+            command: CommandId::from(""),
+        };
+        let mut question = menu((4, 3));
+        question.items.push(answer);
+        question.selected = 1;
+        question.question = Some("Install?".into());
+        app.mode = Mode::Context(question);
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Context(menu) if menu.selected == 2));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(&app.mode, Mode::Context(menu) if menu.selected == 2));
+
+        let Mode::Context(menu) = &app.mode else {
+            panic!("question closed")
+        };
+        let area = menu.area(app.screen);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            column: area.x + 1,
+            row: area.y + 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn menu_wheel_never_selects_a_heading_at_either_boundary() {
+        let heading = MenuItem {
+            key: String::new(),
+            label: "Heading".into(),
+            command: CommandId::from(""),
+        };
+        let mut top = menu((0, 0));
+        top.items.insert(0, heading.clone());
+        top.bar = Some(0);
+        top.selected = 1;
+        top.scroll_selection(false);
+        assert_eq!(top.selected, 1);
+
+        let mut bottom = menu((0, 0));
+        bottom.items.push(heading);
+        bottom.bar = Some(0);
+        bottom.selected = 1;
+        bottom.scroll_selection(true);
+        assert_eq!(
+            bottom.selected, 3,
+            "the palette after the heading is selectable"
+        );
+        bottom.scroll_selection(true);
+        assert_eq!(bottom.selected, 3);
     }
 
     #[test]

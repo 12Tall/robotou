@@ -4227,10 +4227,10 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
         panic!("no picker: {:?}", app.mode.label());
     };
     let labels: Vec<String> = state.choices.iter().map(|c| c.label()).collect();
-    assert_eq!(labels[0], "◆ Save session as…");
-    assert_eq!(labels[1], "＋ New session…");
-    assert_eq!(labels[2], "🗀 Open folder…");
-    assert_eq!(labels[3], "⇄ Connect to host…");
+    assert_eq!(labels[0], "🗀 Open local folder…");
+    assert_eq!(labels[1], "⇄ Connect to host…");
+    assert_eq!(labels[2], "◆ Save session as…");
+    assert_eq!(labels[3], "＋ New session…");
     assert!(
         labels.iter().any(|l| l.contains(" (open)  ·")),
         "the open workspace is listed: {labels:?}"
@@ -4238,8 +4238,6 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
     let text = screen(&mut app);
     assert!(text.contains("Open a workspace"), "{text}");
     // Enter on Open folder: the command line, ready for a folder next to this one.
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let text = bar_text(&app);
     assert!(text.starts_with(">workspace open "), "{text}");
@@ -4312,6 +4310,42 @@ fn workspace_open_switches_to_the_folders_own_session() {
         folder
     );
     assert!(app.quit, "the main loop starts the folder");
+}
+
+#[test]
+fn workspace_open_parks_a_named_session_instead_of_retargeting_it() {
+    if rerun_with_isolated_home(
+        "tests::workspace_open_parks_a_named_session_instead_of_retargeting_it",
+    ) {
+        return;
+    }
+    let data = robotou_core::config::data_dir().unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let here = TempFile::new("a.txt", "");
+    let there = TempFile::new("b.txt", "");
+    let mut app = App::new_with_root(&here.dir);
+    app.execute("session.save", vec!["kept-name".into()])
+        .unwrap();
+    let mut desk = crate::desk::Desk::default();
+    desk.sync(&mut app);
+
+    app.execute(
+        "workspace.open",
+        vec![there.dir.to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert!(desk.poll(&mut app));
+    assert_eq!(
+        app.session_name,
+        crate::workspaces::session_for_folder(&real_path(&there.dir))
+    );
+    assert_eq!(real_path(&app.files_root()), real_path(&there.dir));
+    assert!(app.desk.tabs.iter().any(|tab| tab.name == "kept-name"));
+
+    app.session_load("kept-name").unwrap();
+    assert!(desk.poll(&mut app));
+    assert_eq!(app.session_name, "kept-name");
+    assert_eq!(real_path(&app.files_root()), real_path(&here.dir));
 }
 
 /// `path` as robotou names a folder it opens: Windows also has short names (`RUNNER~1`).
@@ -4404,12 +4438,12 @@ fn restored_terminal_follows_workspace_changes_but_preserves_shell_subdirectorie
 }
 
 #[test]
-fn named_session_persists_local_parent_and_child() {
+fn named_session_keeps_its_local_folder_when_other_folders_open() {
     const CHILD_PROCESS: &str = "ROBOTOU_NAMED_LOCAL_FOLLOWS_CHILD";
     if std::env::var_os(CHILD_PROCESS).is_none() {
         let home = tempfile::tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tests::named_session_persists_local_parent_and_child")
+            .arg("tests::named_session_keeps_its_local_folder_when_other_folders_open")
             .args(["--exact", "--nocapture"])
             .env(CHILD_PROCESS, "1")
             .env(robotou_core::config::HOME_ENV, home.path())
@@ -4441,27 +4475,30 @@ fn named_session_persists_local_parent_and_child() {
     )
     .unwrap();
     let mut next = app.switch_to.take().expect("parent switch");
-    assert_eq!(next.session, NAME);
+    assert_eq!(
+        next.session,
+        crate::workspaces::session_for_folder(&parent_path)
+    );
     assert!(next.lock.is_some());
     drop(app);
 
     std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
-    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    let app = crate::persist::start(&next.session, next.fresh, None, next.lock.take());
     assert_eq!(real_path(&app.files_root()), parent_path);
     app.save_now().unwrap();
     drop(app);
 
     let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(NAME).unwrap();
     let mut app = crate::persist::start(NAME, false, None, Some(lock));
-    assert_eq!(real_path(&app.files_root()), parent_path);
+    assert_eq!(real_path(&app.files_root()), child);
     app.execute("workspace.open", vec![child.to_string_lossy().into_owned()])
         .unwrap();
     let mut next = app.switch_to.take().expect("child switch");
-    assert_eq!(next.session, NAME);
+    assert_eq!(next.session, crate::workspaces::session_for_folder(&child));
     drop(app);
 
     std::env::set_current_dir(next.folder.as_ref().unwrap()).unwrap();
-    let app = crate::persist::start(NAME, next.fresh, None, next.lock.take());
+    let app = crate::persist::start(&next.session, next.fresh, None, next.lock.take());
     assert_eq!(real_path(&app.files_root()), child);
     app.save_now().unwrap();
     drop(app);
@@ -4892,7 +4929,6 @@ fn a_failed_session_save_keeps_the_current_workspace_running() {
         lock: None,
         folder: Some(other.path().to_path_buf()),
         fresh: true,
-        follow_named: false,
         recent_remote: None,
     });
     assert!(!app.quit);
@@ -5084,7 +5120,7 @@ fn quick_new_in_mail_actions_opens_the_mail_composer() {
 }
 
 #[test]
-fn the_file_menu_keeps_file_actions_and_sessions_owns_the_project_commands() {
+fn the_file_menu_keeps_file_actions_and_sessions_owns_workspace_commands() {
     let mut app = App::new_default();
     screen(&mut app);
     let menu = rect_of(&app, &Hit::Menu(0));
@@ -5093,7 +5129,11 @@ fn the_file_menu_keeps_file_actions_and_sessions_owns_the_project_commands() {
         panic!("no menu");
     };
     let commands: Vec<&str> = open.items.iter().map(|i| i.command.as_str()).collect();
-    assert!(commands.contains(&"workspace.open_prompt"), "{commands:?}");
+    assert!(
+        commands.contains(&"workspace.open_local_prompt"),
+        "{commands:?}"
+    );
+    assert!(!commands.contains(&"workspace.open_prompt"), "{commands:?}");
     assert!(commands.contains(&"editor.save"));
     assert!(commands
         .iter()
@@ -5120,22 +5160,66 @@ fn the_file_menu_keeps_file_actions_and_sessions_owns_the_project_commands() {
         panic!("no Sessions menu")
     };
     assert_eq!(sessions.bar, Some(6));
-    for id in [
+    let commands: Vec<_> = sessions
+        .items
+        .iter()
+        .map(|row| row.command.as_str())
+        .collect();
+    let mut expected = vec![
+        "",
+        "workspace.open_local_prompt",
+        "remote.open",
         "workspace.pick",
-        "session.running",
-        "session.activity",
-        "session.manage",
+        "",
+        "session.prev",
+        "session.next",
+    ];
+    #[cfg(any(target_os = "linux", windows))]
+    expected.push("session.popout");
+    expected.extend([
+        "",
         "session.new_prompt",
+        "session.manage",
+        "",
         "sessions.open",
-        "sessions.devices",
-    ] {
-        assert!(
-            sessions.items.iter().any(|row| row.command.as_str() == id),
-            "{id}"
-        );
-    }
-    assert_eq!(sessions.keys[0], "Alt+O");
-    // 'r' picks the recent workspaces.
+        "session.activity",
+    ]);
+    #[cfg(target_os = "linux")]
+    expected.push("session.connections");
+    assert_eq!(commands, expected);
+    let recent = commands
+        .iter()
+        .position(|command| *command == "workspace.pick")
+        .unwrap();
+    assert_eq!(sessions.keys[recent], "Alt+O");
+    let index = |command: &str| {
+        commands
+            .iter()
+            .position(|candidate| *candidate == command)
+            .unwrap()
+    };
+    let headings: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, command)| command.is_empty().then_some(i))
+        .collect();
+    let local = index("workspace.open_local_prompt");
+    let previous = index("session.prev");
+    let next = index("session.next");
+    let recent = index("workspace.pick");
+    assert!(headings.iter().all(|i| sessions.dimmed[*i]));
+    assert!(sessions.dimmed[previous] && sessions.dimmed[next]);
+    assert_eq!(sessions.selected, local);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert!(
+        matches!(&app.mode, Mode::Context(menu) if menu.selected == previous),
+        "Down skips the Switch heading"
+    );
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    assert!(matches!(&app.mode, Mode::Context(menu) if menu.selected == recent));
+    // Headings have no mnemonic and arrows skip them; 'r' picks recent and running.
     press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
     assert!(matches!(app.mode, Mode::Workspaces(_)));
     press(&mut app, KeyCode::Esc, KeyModifiers::NONE);

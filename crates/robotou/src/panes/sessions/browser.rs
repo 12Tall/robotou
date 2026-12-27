@@ -5,12 +5,14 @@ use crate::desk::Tab;
 
 #[derive(Default)]
 pub(super) struct Browser {
+    main_window: bool,
     current: u64,
     tabs: Vec<(u64, String, String)>,
     selected: Option<u64>,
     hits: Vec<(std::ops::Range<u16>, u64)>,
     height: u16,
     restart: Option<(u16, std::ops::Range<u16>)>,
+    open_local: Option<(u16, std::ops::Range<u16>)>,
     action: Option<std::ops::Range<u16>>,
     filter: Option<std::ops::Range<u16>>,
     preview: Option<Box<SessionsPane>>,
@@ -18,8 +20,9 @@ pub(super) struct Browser {
 }
 
 impl SessionsPane {
-    pub(crate) fn set_workspaces(&mut self, current: u64, tabs: &[Tab]) {
+    pub(crate) fn set_workspaces(&mut self, current: u64, tabs: &[Tab], main_window: bool) {
         let b = &mut self.browser;
+        b.main_window = main_window;
         b.current = current;
         b.tabs = tabs
             .iter()
@@ -48,9 +51,10 @@ impl SessionsPane {
         b.hits.clear();
         b.action = None;
         b.restart = None;
+        b.open_local = None;
         b.filter = None;
         b.height = 0;
-        if (b.tabs.is_empty() && self.view.server.is_none()) || area.width == 0 {
+        if (b.tabs.is_empty() && self.view.server.is_none() && !b.main_window) || area.width == 0 {
             return false;
         }
         let index = b.index();
@@ -60,7 +64,20 @@ impl SessionsPane {
             .saturating_sub(visible / 2)
             .min(b.tabs.len() - visible);
         let accent = Style::default().fg(Color::Cyan);
-        if area.height >= 4 && !b.tabs.is_empty() {
+        if b.main_window && b.selected.is_none() && area.height >= 2 {
+            let wide = format!("[l {}]", tr("Open local folder"));
+            let label = if cells::width(&wide) <= width {
+                wide
+            } else {
+                format!("[l {}]", tr("Open"))
+            };
+            let end = cells::width(&label).min(width) as u16;
+            screen.set_stringn(area.x, area.y, label, width, accent);
+            b.open_local = Some((b.height, 0..end));
+            b.height += 1;
+        }
+        if area.height >= b.height + 4 && !b.tabs.is_empty() {
+            let row = b.height;
             let mut x = 0;
             for (i, (id, name, _)) in b.tabs.iter().enumerate().skip(start).take(visible) {
                 let text = cells::cut(&format!(" {} {name} ", i + 1), (width / visible).min(32));
@@ -75,13 +92,13 @@ impl SessionsPane {
                 } else {
                     Style::default().fg(Color::Gray)
                 };
-                screen.set_string(area.x + x, area.y, text, style);
+                screen.set_string(area.x + x, area.y + row, text, style);
                 b.hits.push((x..end, *id));
                 x = end;
             }
-            b.height = 1;
+            b.height += 1;
         }
-        if area.height >= 3 && !b.tabs.is_empty() {
+        if area.height >= b.height + 3 && !b.tabs.is_empty() {
             let action = if b.selected.is_some() {
                 format!("[Enter {}]", tr("Switch workspace…"))
             } else if self.view.host_heading.is_some() {
@@ -143,7 +160,7 @@ impl SessionsPane {
             return false;
         }
         if let Some(preview) = &b.preview {
-            let lines = preview.tree_lines(width).0;
+            let lines = preview.tree_lines_with_actions(width, false).0;
             b.scroll = b
                 .scroll
                 .min(lines.len().saturating_sub(area.height as usize));
@@ -199,7 +216,11 @@ impl SessionsPane {
                 _ => {}
             }
         } else if ev.kind == MouseEventKind::Down(MouseButton::Left) && !self.filtering {
-            if let Some((_, range)) = b.restart.as_ref().filter(|(row, _)| ev.row == *row) {
+            if let Some((_, range)) = b.open_local.as_ref().filter(|(row, _)| ev.row == *row) {
+                if range.contains(&ev.column) && b.main_window && b.selected.is_none() {
+                    ctx.run("workspace.open_local_prompt", vec![]);
+                }
+            } else if let Some((_, range)) = b.restart.as_ref().filter(|(row, _)| ev.row == *row) {
                 if range.contains(&ev.column) && b.selected.is_none() {
                     ctx.run("sessions.server_restart", vec![]);
                 }
@@ -227,6 +248,10 @@ impl SessionsPane {
 }
 
 impl Browser {
+    pub(super) fn main_window(&self) -> bool {
+        self.main_window
+    }
+
     fn index(&self) -> usize {
         self.tabs
             .iter()
@@ -243,5 +268,73 @@ impl Browser {
     }
     pub(super) fn multiple(&self) -> bool {
         self.tabs.len() > 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robotou_core::Request;
+
+    fn runs(ctx: &mut Ctx) -> Vec<String> {
+        ctx.take_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Run { command, .. } => Some(command.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preview_suppresses_active_workspace_actions_and_nested_empty_actions() {
+        let mut pane = SessionsPane::with_clipboard(Clipboard::internal_only());
+        pane.browser.main_window = true;
+        pane.browser.current = 1;
+        pane.browser.tabs = vec![
+            (1, "current".into(), "local".into()),
+            (2, "preview".into(), "remote".into()),
+        ];
+        pane.browser.select(2);
+        pane.show_preview(SessionsView {
+            local_heading: "Preview sessions".into(),
+            jobs: Some(Vec::new()),
+            ..SessionsView::default()
+        });
+
+        let mut ctx = Ctx::new();
+        for code in ['l', 'n', 't', 'h', 'o'] {
+            pane.handle_key(
+                KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE),
+                &mut ctx,
+            );
+        }
+        assert!(runs(&mut ctx).is_empty());
+        let hints = pane.hints();
+        assert!(!hints
+            .iter()
+            .any(|(key, _)| matches!(key.as_str(), "l" | "n" | "t" | "h" | "o")));
+
+        let area = Rect::new(0, 0, 48, 12);
+        let mut screen = Buffer::empty(area);
+        pane.render(area, &mut screen, true, &mut Vec::new());
+        let rendered: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| screen[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered.contains("Open local folder"), "{rendered}");
+        assert!(!rendered.contains("New terminal"), "{rendered}");
+        assert!(rendered.contains("Preview sessions"), "{rendered}");
+        assert!(rendered.contains("no sessions"), "{rendered}");
+        assert!(rendered.contains("no jobs"), "{rendered}");
+
+        let mut click = crate::panes::list::click_at(0);
+        click.column = 1;
+        pane.handle_mouse(click, &mut ctx);
+        assert!(runs(&mut ctx).is_empty());
     }
 }

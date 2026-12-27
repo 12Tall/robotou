@@ -45,6 +45,16 @@ pub(crate) fn common_lines() -> Vec<String> {
     }
     for (heading, group) in [
         (
+            tr("Workspaces and sessions"),
+            &[
+                ("Alt+I", tr("Sessions menu")),
+                ("Alt+O", tr("Recent and running…")),
+                ("Alt+Shift+PgUp", tr("Previous workspace")),
+                ("Alt+Shift+PgDn", tr("Next workspace")),
+                ("workspace open", tr("Open local folder…")),
+            ][..],
+        ),
+        (
             tr("Agent draft"),
             &[
                 ("Ctrl+Space · / ↵", tr("Agent actions…")),
@@ -182,7 +192,11 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Session manager"),
             &[
+                ("l", tr("Open local folder")),
+                ("n", tr("New terminal")),
+                ("t", tr("Telnet / Serial")),
                 ("h", tr("Add from host")),
+                ("o", tr("other workspaces' jobs")),
                 ("sessions new-host", tr("New session on host…")),
                 ("u", tr("Safe restart")),
                 ("F5", tr("refresh")),

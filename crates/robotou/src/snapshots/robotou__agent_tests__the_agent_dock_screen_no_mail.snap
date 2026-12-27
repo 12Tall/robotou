@@ -8,7 +8,7 @@ expression: screen(&mut app)
 " ▾ 🗁 project               │ Welcome to robotou.     \\|// │  What is robotou? ×                    "
 " │ ▸ 🗀 src                 │                        .-'''-.│ ◆ claude-opus-5-5 · med                "
 " │   ⚑ .gitignore          │ Start                  ( o-o )│ ╭ you ───────────────────────── [Copy] "
-" │   🗎 README.md           │   Open folder…         d[=|=]b│ What is robotou?                       "
+" │   🗎 README.md           │   Open local folder…   d[=|=]b│ What is robotou?                       "
 "                           │   Connect to host…      \___/ │                                        "
 "                           │   Recent workspaces…      V   │ ◆ Assistant ─────────────────── [Copy] "
 "                           │                               │ robotou                                "

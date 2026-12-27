@@ -903,7 +903,6 @@ fn start(
                 lock: None,
                 folder: Some(folder),
                 fresh: opts.fresh,
-                follow_named: false,
                 recent_remote: None,
             }
         }
@@ -916,7 +915,6 @@ fn start(
                 lock: None,
                 folder: Some(folder),
                 fresh: opts.fresh,
-                follow_named: false,
                 recent_remote: None,
             }
         }
@@ -927,7 +925,6 @@ fn start(
                 lock: None,
                 folder: None,
                 fresh: opts.fresh,
-                follow_named: false,
                 recent_remote: None,
             }
         }
@@ -936,7 +933,6 @@ fn start(
             lock: None,
             folder: None,
             fresh: opts.fresh,
-            follow_named: false,
             recent_remote: None,
         },
     };

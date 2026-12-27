@@ -101,6 +101,14 @@ struct LocalSessionReturn {
     lock: Option<crate::workspaces::SessionLock>,
     parked: bool,
     named: bool,
+    preserve_place: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteCloseIntent {
+    FocusLocal,
+    ReplaceHost,
+    Disconnect,
 }
 
 /// How long quitting waits for work on the host to stop.
@@ -1061,7 +1069,7 @@ impl App {
             .as_ref()
             .is_some_and(|ws| ws.destination == destination);
         if self.remote.workspace.is_some() && !workspace_stays {
-            self.remote_close_inner(false);
+            self.remote_close_inner(RemoteCloseIntent::ReplaceHost);
             if self.remote.workspace.is_some() {
                 return false;
             }
@@ -1092,8 +1100,9 @@ impl App {
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
         self.remote.cancel_opening();
+        let focus_after = self.live_local_session();
         if self.remote.workspace.is_some() {
-            self.remote_close();
+            self.remote_close_inner(RemoteCloseIntent::Disconnect);
             if self.remote.workspace.is_some() {
                 return;
             }
@@ -1111,6 +1120,9 @@ impl App {
                 ));
             }
             None => self.notify(t!("SSH: not connected")),
+        }
+        if let Some(local) = focus_after {
+            self.desk.focus_named(&local);
         }
     }
 
@@ -1880,11 +1892,14 @@ impl App {
             lock,
             parked,
             named: false,
+            preserve_place: false,
         })
     }
 
     fn commit_local_session_return(&mut self, prepared: LocalSessionReturn) {
-        self.session_place = None;
+        if !prepared.preserve_place {
+            self.session_place = None;
+        }
         if prepared.named {
             return;
         }
@@ -1898,10 +1913,29 @@ impl App {
     }
 
     pub(crate) fn remote_close(&mut self) {
-        self.remote_close_inner(true);
+        self.remote_close_inner(RemoteCloseIntent::FocusLocal);
     }
 
-    fn remote_close_inner(&mut self, explicit: bool) {
+    fn live_local_session(&self) -> Option<String> {
+        if !crate::workspaces::is_folder_session(&self.session_name)
+            || (self.remote.workspace.is_none() && self.session_reopen.is_none())
+            || self.session_before_host_lock.is_some()
+        {
+            return None;
+        }
+        let local = self.session_before_host.clone().unwrap_or_else(|| {
+            crate::workspaces::session_for_folder(&crate::workspaces::strip_verbatim(
+                self.local_root(),
+            ))
+        });
+        self.desk
+            .tabs
+            .iter()
+            .any(|tab| tab.id != self.desk.id && tab.name.eq_ignore_ascii_case(&local))
+            .then_some(local)
+    }
+
+    fn remote_close_inner(&mut self, intent: RemoteCloseIntent) {
         if self.replace_is_applying() {
             self.notify(t!("replacements are still being applied"));
             return;
@@ -1910,6 +1944,19 @@ impl App {
             self.notify(message);
             return;
         }
+        let named = !crate::workspaces::is_folder_session(&self.session_name);
+        let live_local = self.live_local_session();
+        if intent == RemoteCloseIntent::FocusLocal
+            && live_local
+                .as_deref()
+                .is_some_and(|local| self.desk.focus_named(local))
+        {
+            // The local lock was transferred into its own live desk slot. `remote.close` means
+            // returning to that workspace, not dismantling the host or cloning the local slot.
+            return;
+        }
+        let preserve_ssh_slot = live_local.is_some();
+        let explicit = intent == RemoteCloseIntent::FocusLocal;
         if self.remote.workspace.is_none() {
             if explicit && self.session_reopen.is_some() {
                 if crate::workspaces::is_folder_session(&self.session_name) {
@@ -1945,9 +1992,10 @@ impl App {
             self.notify(t!("no remote workspace is open"));
             return;
         }
-        let named = !crate::workspaces::is_folder_session(&self.session_name);
-        let reopen_after_close = (named && !explicit).then(|| self.remote_reopen()).flatten();
-        let prepared = match if named {
+        let reopen_after_close = ((named && !explicit) || preserve_ssh_slot)
+            .then(|| self.remote_reopen())
+            .flatten();
+        let prepared = match if named || preserve_ssh_slot {
             self.save_now().and_then(|()| {
                 if self.persist && !self.desk.parked {
                     crate::workspaces::set_last_session(&self.session_name)?;
@@ -1957,6 +2005,7 @@ impl App {
                     lock: None,
                     parked: false,
                     named: true,
+                    preserve_place: preserve_ssh_slot,
                 })
             })
         } else {

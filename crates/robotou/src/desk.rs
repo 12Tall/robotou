@@ -734,7 +734,7 @@ impl Desk {
             Some((target, root)) => Reopen::Recent { target, root },
             None => to.folder.map_or(Reopen::Saved, Reopen::Folder),
         };
-        let mut next = crate::persist::start_with_setup(
+        let next = crate::persist::start_with_setup(
             &to.session,
             to.fresh,
             app.local_link.clone(),
@@ -746,11 +746,7 @@ impl Desk {
         if next.session_reopen.is_none() {
             workspaces::remember(workspaces::Place::Local(next.files_root()));
         }
-        if to.follow_named {
-            next.desk.id = app.desk.id;
-            next.workspace_generation = app.workspace_generation;
-        }
-        self.activate(app, next, to.follow_named);
+        self.activate(app, next, false);
     }
 
     /// Closing a workspace runs its ordinary confirmation/shutdown path. The last one exits.
@@ -1210,5 +1206,45 @@ mod tests {
         assert!(desk.poll(&mut app));
         assert_eq!(app.desk.id, 10);
         assert_eq!(app.focused_id(), prev_focus);
+    }
+
+    #[test]
+    fn session_manager_local_folder_prompt_cancels_back_to_the_same_session() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let data = tempfile::tempdir().unwrap();
+        let _guard = crate::workspaces::test_data_dir(data.path());
+        let mut desk = Desk::default();
+        let mut app = App::new_default();
+        app.desk.id = 42;
+        app.session_name = "kept".into();
+        let mut other = App::new_default();
+        other.desk.id = 84;
+        other.session_name = "previewed".into();
+        other.desk.parked = true;
+        desk.parked.push(other);
+        desk.sync(&mut app);
+
+        app.execute("sessions.open", vec![]).unwrap();
+        app.handle_key(KeyCode::Right.into());
+        app.handle_key(KeyCode::Char('l').into());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(app.desk.id, 42, "preview actions are ignored");
+
+        app.handle_key(KeyCode::Left.into());
+        app.handle_key(KeyCode::Char('l').into());
+        assert!(matches!(app.mode, Mode::Palette(_)));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(
+            app.desk.id, 42,
+            "the action belongs to the active workspace"
+        );
+
+        app.handle_key(KeyCode::Esc.into());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.modal, Some(Launcher::Sessions));
+        assert_eq!(app.desk.id, 42);
+        assert_eq!(app.session_name, "kept");
     }
 }
