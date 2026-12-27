@@ -321,15 +321,91 @@ pub fn session_for_folder(folder: &Path) -> String {
     folder_key(folder)
 }
 
-/// Finds the one automatic session that already owns a physical folder. `folder` is the path
-/// being opened and `alternate` is another spelling known to name that same folder (for example
-/// the app's symlink root or a Windows short name). A held, parked or live name wins, followed by
-/// a saved session under either spelling. Session files are only selected, never renamed.
+/// A resolved automatic session. When an existing candidate could not prove what folder it owns,
+/// its exact identity is retained and validated only after its lock is acquired. That ordering
+/// reports a competing owner before a damaged saved file and never tries another spelling.
+pub(crate) struct FolderSession {
+    name: String,
+    validate_root: Option<PathBuf>,
+}
+
+pub(crate) enum OpenLocalFolder {
+    Opened,
+    Focused,
+    AlreadyOpen(PathBuf),
+    Refused { error: anyhow::Error, notify: bool },
+}
+
+impl FolderSession {
+    pub(crate) fn ready(name: String) -> Self {
+        Self {
+            name,
+            validate_root: None,
+        }
+    }
+
+    fn unresolved(name: String, physical: PathBuf) -> Self {
+        Self {
+            name,
+            validate_root: Some(physical),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn into_name(self) -> String {
+        self.name
+    }
+
+    fn acquire(self) -> anyhow::Result<(String, SessionLock)> {
+        SessionLock::acquire_resolved(&self.name)
+    }
+
+    pub(crate) fn acquire_bound(self) -> anyhow::Result<(String, SessionLock)> {
+        let (name, lock) = SessionLock::acquire_bound(&self.name)?;
+        if let Some(physical) = self.validate_root {
+            validate_folder_session(&name, &physical)?;
+        }
+        Ok((name, lock))
+    }
+}
+
+fn validate_folder_session(name: &str, physical: &Path) -> anyhow::Result<()> {
+    let path = session_path(name).context(t!("invalid session name"))?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    validate_folder_file(&load_session(&path)?, name, physical)
+}
+
+pub(crate) fn validate_folder_file(
+    file: &SessionFile,
+    name: &str,
+    physical: &Path,
+) -> anyhow::Result<()> {
+    let root =
+        root_from_file(file).with_context(|| t!("session {name} has no local folder", name))?;
+    anyhow::ensure!(
+        same_folder(&root, physical),
+        t!("session {name} opens a different folder", name)
+    );
+    Ok(())
+}
+
+/// Finds the one automatic session that already owns a physical folder. `folder` is the caller's
+/// spelling and `alternate` is another spelling known to name that same folder (for example the
+/// app's symlink root or a Windows short name). `fallback` is the identity for a new session: the
+/// local root when returning from SSH, or the canonical path for an explicit open. A held, parked
+/// or live name wins, followed by a saved session under any spelling. Session files are only
+/// selected, never renamed.
 fn session_owning_folder<'a>(
     folder: &Path,
     alternate: Option<&Path>,
-    preferred: impl IntoIterator<Item = &'a str>,
-) -> String {
+    fallback: &Path,
+    preferred: impl IntoIterator<Item = (&'a str, Option<&'a Path>)>,
+) -> anyhow::Result<FolderSession> {
     let canonical = |path: &Path| {
         std::fs::canonicalize(path)
             .map(strip_verbatim)
@@ -351,30 +427,44 @@ fn session_owning_folder<'a>(
         }
     }
 
-    for name in preferred {
-        if candidates
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-        {
-            return name.to_string();
+    for (name, root) in preferred {
+        let matches = match root {
+            Some(root) => is_folder_session(name) && same_folder(root, &physical),
+            None => candidates
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(name)),
+        };
+        if matches {
+            return Ok(FolderSession::ready(name.to_string()));
         }
     }
     for candidate in &candidates {
-        let Some(name) = resolve_session_name(candidate).ok().flatten() else {
+        let Some(name) = resolve_session_name(candidate)? else {
             continue;
         };
         let Some(path) = session_path(&name) else {
             continue;
         };
-        if load_session(&path)
+        match load_session(&path)
             .ok()
             .and_then(|file| root_from_file(&file))
-            .is_some_and(|root| same_folder(&root, &physical))
         {
-            return name;
+            Some(root) if same_folder(&root, &physical) => {
+                return Ok(FolderSession::ready(name));
+            }
+            _ => return Ok(FolderSession::unresolved(name, physical)),
         }
     }
-    session_for_folder(&physical)
+    Ok(FolderSession::ready(session_for_folder(fallback)))
+}
+
+/// Resolves an explicitly opened folder before an app exists. The requested absolute spelling is
+/// kept for saved-session ownership while a new automatic session still uses the physical path.
+pub(crate) fn opening_folder_session(
+    requested: &Path,
+    physical: &Path,
+) -> anyhow::Result<FolderSession> {
+    session_owning_folder(requested, None, physical, std::iter::empty())
 }
 
 #[cfg(any(windows, test))]
@@ -1353,9 +1443,10 @@ fn confirmed_absent(path: &Path) -> bool {
 
 pub(crate) fn check_local_root(file: &SessionFile, name: &str) -> anyhow::Result<()> {
     if file.reopen.is_none() {
-        if let Some(root) =
-            root_from_file(file).filter(|root| !root.is_dir() || std::fs::read_dir(root).is_err())
-        {
+        let Some(root) = root_from_file(file) else {
+            anyhow::bail!(t!("session {name} has no local folder", name));
+        };
+        if !root.is_dir() || std::fs::read_dir(&root).is_err() {
             anyhow::bail!(t!(
                 "session {name} cannot open because its folder is missing: {root}",
                 name,
@@ -1896,7 +1987,7 @@ impl App {
             Choice::Recent {
                 place: Place::Local(folder),
                 ..
-            } => self.open_local_folder(&folder),
+            } => self.workspace_open(&folder),
             Choice::Recent {
                 place: Place::Remote { target, root },
                 ..
@@ -2052,44 +2143,75 @@ impl App {
     /// first time).
     pub(crate) fn workspace_open(&mut self, folder: &Path) {
         let folder = self.local_root().join(folder);
-        self.open_local_folder(&folder);
+        match self.open_local_folder(&folder) {
+            OpenLocalFolder::AlreadyOpen(folder) => {
+                self.notify(t!("{folder} is open", folder = tilde(&folder)))
+            }
+            OpenLocalFolder::Refused {
+                error,
+                notify: true,
+            } => self.notify(error.to_string()),
+            OpenLocalFolder::Refused { notify: false, .. } => {}
+            OpenLocalFolder::Opened | OpenLocalFolder::Focused => {}
+        }
     }
 
-    fn open_local_folder(&mut self, folder: &Path) {
-        let folder = match std::fs::canonicalize(folder) {
+    pub(crate) fn open_local_folder(&mut self, folder: &Path) -> OpenLocalFolder {
+        let requested_folder = if folder.is_absolute() {
+            folder.to_path_buf()
+        } else {
+            self.local_root().join(folder)
+        };
+        let folder = match std::fs::canonicalize(&requested_folder) {
             Ok(path) if path.is_dir() => path,
-            Ok(path) => return self.notify(t!("{path} is not a folder", path = path.display())),
+            Ok(path) => {
+                return OpenLocalFolder::Refused {
+                    error: anyhow::anyhow!(t!("{path} is not a folder", path = path.display())),
+                    notify: true,
+                }
+            }
             Err(e) => {
-                return self.notify(t!(
-                    "cannot open {folder}: {e}",
-                    folder = folder.display(),
-                    e
-                ))
+                return OpenLocalFolder::Refused {
+                    error: anyhow::anyhow!(t!(
+                        "cannot open {folder}: {e}",
+                        folder = requested_folder.display(),
+                        e
+                    )),
+                    notify: true,
+                }
             }
         };
         let folder = strip_verbatim(folder);
-        let requested = self.local_folder_session(&folder);
+        let requested = match self.resolve_local_folder_session(&requested_folder, &folder) {
+            Ok(session) => session,
+            Err(error) => {
+                return OpenLocalFolder::Refused {
+                    error,
+                    notify: true,
+                }
+            }
+        };
         // The current session can be keyed by the original path (e.g. a
         // Windows short name). Only reuse it for the same physical folder.
         let root = self.files_root();
         if self.remote.workspace.is_none()
             && self.session_reopen.is_none()
             && same_folder(&root, &folder)
-            && self.session_name.eq_ignore_ascii_case(&requested)
+            && self.session_name.eq_ignore_ascii_case(requested.name())
         {
             if self.remote.opening_outstanding() {
                 self.remote.cancel_opening();
             }
-            return self.notify(t!("{folder} is open", folder = tilde(&folder)));
+            return OpenLocalFolder::AlreadyOpen(folder);
         }
-        if self.desk.focus_named(&requested) {
-            return;
+        if self.desk.focus_named(requested.name()) {
+            return OpenLocalFolder::Focused;
         }
-        if self.session_before_host.as_deref() == Some(requested.as_str())
+        if self.session_before_host.as_deref() == Some(requested.name())
             && self.session_before_host_lock.is_some()
         {
             let to = Switch {
-                session: requested,
+                session: requested.name,
                 lock: None,
                 folder: Some(folder),
                 fresh: false,
@@ -2097,16 +2219,29 @@ impl App {
             };
             if self.desk.attached() {
                 self.switch_to_local_session_held_behind_host(to);
+                return if self.switch_to.is_some() {
+                    OpenLocalFolder::Opened
+                } else {
+                    OpenLocalFolder::Refused {
+                        error: anyhow::anyhow!(t!("workspace switch refused")),
+                        notify: false,
+                    }
+                };
             } else {
                 // Without a desk there is nowhere to keep the host workspace live. Use the
                 // guarded close path, which returns this same lock to the local session.
                 self.remote_close();
             }
-            return;
+            return OpenLocalFolder::Opened;
         }
-        let (session, lock) = match SessionLock::acquire_resolved(&requested) {
+        let (session, lock) = match requested.acquire() {
             Ok((session, lock)) => (session, Some(lock)),
-            Err(error) => return self.notify(error.to_string()),
+            Err(error) => {
+                return OpenLocalFolder::Refused {
+                    error,
+                    notify: true,
+                }
+            }
         };
         self.switch_workspace(Switch {
             session,
@@ -2115,16 +2250,44 @@ impl App {
             fresh: false,
             recent_remote: None,
         });
+        if self.switch_to.is_some() {
+            OpenLocalFolder::Opened
+        } else {
+            OpenLocalFolder::Refused {
+                error: anyhow::anyhow!(t!("workspace switch refused")),
+                notify: false,
+            }
+        }
     }
 
     /// The automatic session for a local folder, preserving an identity already owned by this
     /// process even when the app root and the requested path spell the folder differently.
-    pub(crate) fn local_folder_session(&self, folder: &Path) -> String {
+    fn resolve_local_folder_session(
+        &self,
+        folder: &Path,
+        fallback: &Path,
+    ) -> anyhow::Result<FolderSession> {
         let local_root = self.local_root();
-        let preferred = std::iter::once(self.session_name.as_str())
-            .chain(self.session_before_host.as_deref())
-            .chain(self.desk.tabs.iter().map(|tab| tab.name.as_str()));
-        session_owning_folder(folder, Some(&local_root), preferred)
+        let current_root = (self.remote.workspace.is_none() && self.session_reopen.is_none())
+            .then(|| self.files_root());
+        let preferred = std::iter::once((self.session_name.as_str(), current_root.as_deref()))
+            .chain(
+                self.session_before_host
+                    .as_deref()
+                    .map(|name| (name, Some(local_root.as_path()))),
+            )
+            .chain(
+                self.desk
+                    .tabs
+                    .iter()
+                    .map(|tab| (tab.name.as_str(), tab.root.as_deref())),
+            );
+        session_owning_folder(folder, Some(&local_root), fallback, preferred)
+    }
+
+    /// Resolves the app's own local-root spelling when returning from SSH.
+    pub(crate) fn local_folder_session(&self, folder: &Path) -> anyhow::Result<FolderSession> {
+        self.resolve_local_folder_session(folder, folder)
     }
 
     /// Parks the host workspace and transfers its saved local lock only after leaving is known to
@@ -2302,7 +2465,7 @@ pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     let canon = |p: &Path| {
         std::fs::canonicalize(p)
             .map(strip_verbatim)
@@ -2523,13 +2686,29 @@ mod tests {
         let owned = session_for_folder(&link);
 
         assert_eq!(
-            session_owning_folder(&real, Some(&link), [owned.as_str()]),
+            session_owning_folder(&real, Some(&link), &real, [(owned.as_str(), None)])
+                .unwrap()
+                .into_name(),
             owned
         );
         assert_ne!(
-            session_owning_folder(&other, Some(&link), [owned.as_str()]),
+            session_owning_folder(&other, Some(&link), &other, [(owned.as_str(), None)])
+                .unwrap()
+                .into_name(),
             owned,
             "an alternate spelling must be physically the same folder"
+        );
+        assert_ne!(
+            session_owning_folder(
+                &real,
+                None,
+                &other,
+                [(owned.as_str(), Some(other.as_path()))]
+            )
+            .unwrap()
+            .into_name(),
+            owned,
+            "a live name cannot match when its available root is a different folder"
         );
     }
 

@@ -33,6 +33,7 @@ pub(crate) struct Tab {
     pub place: String,
     pub(crate) title: String,
     pub(crate) dirty: bool,
+    pub(crate) root: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::connections::Summary>,
     location: Location,
@@ -388,6 +389,9 @@ impl App {
         } else {
             name.clone()
         };
+        let local_workspace = !self.remote.opening_outstanding()
+            && self.remote.workspace.is_none()
+            && self.session_reopen.is_none();
         let (location, state) = if self.desk.secondary {
             (Location::Window, "↗")
         } else if self.remote.opening_outstanding() {
@@ -418,6 +422,8 @@ impl App {
         if !alerts.is_empty() {
             label.push_str(&format!(" !{}", alerts.len()));
         }
+        let root =
+            (local_workspace && workspaces::is_folder_session(&name)).then(|| self.files_root());
         Tab {
             id: self.desk.id,
             name,
@@ -425,6 +431,7 @@ impl App {
             title: short,
             location,
             dirty,
+            root,
             place: place.label(),
             #[cfg(target_os = "linux")]
             network: crate::connections::Summary::from_app(self),
@@ -990,6 +997,18 @@ mod tests {
         tab.alerts.push("check".into());
         assert_eq!(tab.status().2, Color::LightRed);
         assert!(tab.line(42, false).to_string().contains("Alerts 1 ▶1"));
+    }
+
+    #[test]
+    fn separate_window_tab_keeps_its_local_folder_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(root.path());
+        app.session_name = workspaces::session_for_folder(root.path());
+        app.desk.secondary = true;
+
+        let tab = app.tab_summary();
+        assert_eq!(tab.location, Location::Window);
+        assert_eq!(tab.root.as_deref(), Some(root.path()));
     }
 
     #[cfg(target_os = "linux")]

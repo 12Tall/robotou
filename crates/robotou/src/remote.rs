@@ -1100,7 +1100,16 @@ impl App {
     /// Disconnects, cancelling an attempt or retry in progress, and closes the remote workspace.
     pub(crate) fn ssh_disconnect(&mut self) {
         self.remote.cancel_opening();
-        let focus_after = self.live_local_session();
+        let focus_after = match self.live_local_session() {
+            Ok(local) => local,
+            Err(error) => {
+                self.notify(t!(
+                    "cannot close the remote workspace because the local session could not be prepared: {err}",
+                    err = error
+                ));
+                return;
+            }
+        };
         if self.remote.workspace.is_some() {
             self.remote_close_inner(RemoteCloseIntent::Disconnect);
             if self.remote.workspace.is_some() {
@@ -1876,11 +1885,13 @@ impl App {
         let requested = self
             .session_before_host
             .clone()
-            .unwrap_or_else(|| self.local_folder_session(&self.local_root()));
+            .map(crate::workspaces::FolderSession::ready)
+            .map(Ok)
+            .unwrap_or_else(|| self.local_folder_session(&self.local_root()))?;
         let (name, lock) = if !self.persist || parked {
-            (requested, None)
+            (requested.into_name(), None)
         } else {
-            let (name, lock) = crate::workspaces::SessionLock::acquire_bound(&requested)?;
+            let (name, lock) = requested.acquire_bound()?;
             (name, Some(lock))
         };
         self.save_now()?;
@@ -1916,22 +1927,26 @@ impl App {
         self.remote_close_inner(RemoteCloseIntent::FocusLocal);
     }
 
-    fn live_local_session(&self) -> Option<String> {
+    fn live_local_session(&self) -> anyhow::Result<Option<String>> {
         if !crate::workspaces::is_folder_session(&self.session_name)
             || (self.remote.workspace.is_none() && self.session_reopen.is_none())
             || self.session_before_host_lock.is_some()
         {
-            return None;
+            return Ok(None);
         }
         let local = self
             .session_before_host
             .clone()
-            .unwrap_or_else(|| self.local_folder_session(&self.local_root()));
-        self.desk
+            .map(crate::workspaces::FolderSession::ready)
+            .map(Ok)
+            .unwrap_or_else(|| self.local_folder_session(&self.local_root()))?
+            .into_name();
+        Ok(self
+            .desk
             .tabs
             .iter()
             .any(|tab| tab.id != self.desk.id && tab.name.eq_ignore_ascii_case(&local))
-            .then_some(local)
+            .then_some(local))
     }
 
     fn remote_close_inner(&mut self, intent: RemoteCloseIntent) {
@@ -1944,7 +1959,16 @@ impl App {
             return;
         }
         let named = !crate::workspaces::is_folder_session(&self.session_name);
-        let live_local = self.live_local_session();
+        let live_local = match self.live_local_session() {
+            Ok(local) => local,
+            Err(error) => {
+                self.notify(t!(
+                    "cannot close the remote workspace because the local session could not be prepared: {err}",
+                    err = error
+                ));
+                return;
+            }
+        };
         if intent == RemoteCloseIntent::FocusLocal
             && live_local
                 .as_deref()

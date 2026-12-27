@@ -249,8 +249,15 @@ impl Intent {
                 (name, Some(checked_folder(&cwd)?), None)
             }
             Self::Folder(folder) => {
-                let folder = checked_folder(&folder)?;
-                (workspaces::session_for_folder(&folder), Some(folder), None)
+                if !folder.is_absolute() || !folder.is_dir() {
+                    bail!("invalid workspace folder");
+                }
+                match app.open_local_folder(&folder) {
+                    workspaces::OpenLocalFolder::Opened
+                    | workspaces::OpenLocalFolder::Focused
+                    | workspaces::OpenLocalFolder::AlreadyOpen(_) => return Ok(()),
+                    workspaces::OpenLocalFolder::Refused { error, .. } => return Err(error),
+                }
             }
             Self::Remote { target, root } => {
                 if target.is_empty()

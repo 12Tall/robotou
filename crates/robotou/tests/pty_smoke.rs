@@ -36,7 +36,13 @@ fn named_launch_restores_the_folder_and_terminal_after_a_workspace_change() {
     app.send(b"\x1ba");
     app.send(b"session rename Before After\r");
     app.wait_for("◆ After");
-    app.quit();
+    app.send(b"\x1bq");
+    app.wait_for("Close session After?");
+    app.send(b"y");
+    app.wait_for("inner.txt");
+    app.send(b"\x1bq");
+    app.wait_for("Quit robotou?");
+    app.send(b"y");
     assert!(app.wait_exit());
 
     let mut restored = start(&["--session", "after"]);

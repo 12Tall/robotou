@@ -2869,6 +2869,67 @@ fn closing_a_failed_automatic_startup_returns_to_the_local_folder_session() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn closing_a_failed_automatic_startup_keeps_the_symlink_local_root_name() {
+    const CHILD: &str = "ROBOTOU_AUTO_PENDING_SYMLINK_CLOSE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "remote_tests::closing_a_failed_automatic_startup_keeps_the_symlink_local_root_name",
+            )
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let _data = crate::workspaces::test_data_dir(data.path());
+    let real = scratch("automatic-pending-symlink-close-real");
+    let link = real.with_file_name("automatic-pending-symlink-close-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    new_host("automatic-pending-symlink-close");
+    let mut saved = remote_workspace_app(
+        &link,
+        &scratch("automatic-pending-symlink-close-cache-saved"),
+    );
+    let remote_name = crate::workspaces::session_for_host_folder("dev", "/home/deb/p");
+    let local_name = crate::workspaces::session_for_folder(&link);
+    let canonical_name = crate::workspaces::session_for_folder(&real);
+    assert_ne!(local_name, canonical_name);
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    saved.persist = true;
+    saved.session_name = remote_name.clone();
+    saved.session_lock = Some(lock);
+    saved.session_place = Some(("dev".into(), "/home/deb/p".into()));
+    saved.save_now().unwrap();
+    drop(saved);
+
+    let (configured, transport) = app_with(Err(SshError::Failed("offline".into())));
+    let hosts = configured.remote.hosts;
+    let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&remote_name).unwrap();
+    let mut app = crate::persist::start_for_test(&remote_name, false, Some(lock), move |app| {
+        app.remote.hosts = hosts;
+        app.remote.transport = transport;
+        app.remote.cache_base = Some(scratch("automatic-pending-symlink-close-cache"));
+    });
+    settle(&mut app);
+    app.execute("remote.close", Vec::new()).unwrap();
+    assert_eq!(app.session_name, local_name);
+    assert!(
+        robotou_core::session::session_path(&canonical_name)
+            .unwrap()
+            .try_exists()
+            .is_ok_and(|exists| !exists),
+        "returning from SSH must not create the canonical spelling"
+    );
+}
+
 #[test]
 fn failed_automatic_close_preparation_keeps_the_opening_running() {
     const CHILD: &str = "ROBOTOU_AUTO_CLOSE_PREP_FAILURE_CHILD";
@@ -4351,6 +4412,107 @@ fn opening_a_symlink_root_by_its_real_path_uses_the_held_session() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn opening_an_alias_reuses_its_live_saved_or_busy_session() {
+    const CHILD: &str = "ROBOTOU_OPEN_LOCAL_ALIAS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("remote_tests::opening_an_alias_reuses_its_live_saved_or_busy_session")
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    for case in ["live-link", "live-real", "saved", "recent", "busy"] {
+        let real = scratch(&format!("open-local-alias-{case}-real"));
+        let link = real.with_file_name(format!("open-local-alias-{case}-link"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(link.join("saved-layout.txt"), case).unwrap();
+        let alias_session = crate::workspaces::session_for_folder(&link);
+        let real_session = crate::workspaces::session_for_folder(&real);
+        let unrelated = scratch(&format!("open-local-alias-{case}-other"));
+        let unrelated_session = crate::workspaces::session_for_folder(&unrelated);
+
+        let mut x = App::new_with_root(&link);
+        let (_, x_lock) = crate::workspaces::SessionLock::acquire_resolved(&alias_session).unwrap();
+        x.persist = true;
+        x.session_name = alias_session.clone();
+        x.session_lock = Some(x_lock);
+        x.save_now().unwrap();
+
+        let mut y = App::new_with_root(&unrelated);
+        let (_, y_lock) =
+            crate::workspaces::SessionLock::acquire_resolved(&unrelated_session).unwrap();
+        y.persist = true;
+        y.session_name = unrelated_session.clone();
+        y.session_lock = Some(y_lock);
+        y.desk.id = 10;
+        let mut desk = crate::desk::Desk::default();
+        match case {
+            "live-link" | "live-real" => {
+                x.desk.id = 20;
+                desk.park_for_test(x);
+                desk.sync(&mut y);
+                let requested = if case == "live-real" { &real } else { &link };
+                y.execute(
+                    "workspace.open",
+                    vec![requested.to_string_lossy().into_owned()],
+                )
+                .unwrap();
+                assert!(desk.poll(&mut y), "opening {case} focuses live X");
+                assert_eq!(y.session_name, alias_session);
+                assert!(crate::workspaces::same_folder(&y.files_root(), &real));
+                assert_eq!(y.desk.tabs.len(), 2, "no second X session was opened");
+            }
+            "saved" | "recent" => {
+                drop(x);
+                desk.sync(&mut y);
+                if case == "recent" {
+                    y.pick_workspace(crate::workspaces::Choice::Recent {
+                        place: crate::workspaces::Place::Local(link.clone()),
+                        current: false,
+                        metadata: None,
+                    });
+                } else {
+                    y.execute("workspace.open", vec![link.to_string_lossy().into_owned()])
+                        .unwrap();
+                }
+                assert!(desk.poll(&mut y));
+                assert_eq!(y.session_name, alias_session);
+                assert_eq!(y.files_root(), link, "the saved alias layout was restored");
+                assert_eq!(y.desk.tabs.len(), 2);
+            }
+            "busy" => {
+                drop(x);
+                let owner = crate::workspaces::SessionLock::acquire(&alias_session).unwrap();
+                desk.sync(&mut y);
+                y.execute("workspace.open", vec![link.to_string_lossy().into_owned()])
+                    .unwrap();
+                assert_eq!(y.session_name, unrelated_session);
+                assert!(y.switch_to.is_none());
+                assert!(
+                    message(&y).contains(&format!("session {alias_session} is open")),
+                    "the alias owner is reported: {:?}",
+                    message(&y)
+                );
+                assert_eq!(y.desk.tabs.len(), 1, "no second X session was opened");
+                assert!(crate::workspaces::SessionLock::acquire(&real_session).is_ok());
+                drop(owner);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[test]
 fn closing_remote_reacquires_the_local_lock_after_its_tab_is_closed() {
     const CHILD: &str = "ROBOTOU_CLOSE_REMOTE_REACQUIRES_LOCAL_CHILD";
@@ -4572,7 +4734,10 @@ fn opening_another_host_completes_with_the_local_folder_tab_live_or_closed() {
             app.execute("remote.close", Vec::new()).unwrap();
             assert!(desk.poll(&mut app), "closing B focuses live X");
             assert_eq!(app.session_name, local_session);
-            assert_eq!(app.files_root(), local_root);
+            assert!(crate::workspaces::same_folder(
+                &app.files_root(),
+                &local_root
+            ));
             app.save_now().unwrap();
 
             let saved_a = robotou_core::session::load_session(
@@ -4591,7 +4756,8 @@ fn opening_another_host_completes_with_the_local_folder_tab_live_or_closed() {
                 .iter()
                 .find(|pane| pane.kind == robotou_core::PaneKind::Files)
                 .unwrap();
-            assert_eq!(files.state["root"], serde_json::json!(local_root));
+            let saved_root = PathBuf::from(files.state["root"].as_str().unwrap());
+            assert!(crate::workspaces::same_folder(&saved_root, &local_root));
             let saved_b = robotou_core::session::load_session(
                 &robotou_core::session::session_path(&beta_session).unwrap(),
             )
@@ -4700,6 +4866,105 @@ fn closing_remote_keeps_ssh_open_when_another_process_owns_the_local_session() {
         message(&app)
     );
     drop(busy);
+}
+
+#[cfg(unix)]
+#[test]
+fn damaged_or_rootless_alias_session_never_lets_remote_close_use_another_name() {
+    const CHILD: &str = "ROBOTOU_CLOSE_REMOTE_UNRESOLVED_ALIAS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(
+                "remote_tests::damaged_or_rootless_alias_session_never_lets_remote_close_use_another_name",
+            )
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env(robotou_core::config::HOME_ENV, home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated regression ended {status}");
+        return;
+    }
+
+    let data = robotou_core::config::data_dir().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    for damaged in [true, false] {
+        for busy in [true, false] {
+            let tag = format!("close-unresolved-alias-{damaged}-{busy}");
+            new_host(&tag);
+            let real = scratch(&format!("{tag}-real"));
+            let link = real.with_file_name(format!("{tag}-link"));
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let mut app = App::new_with_root(&link);
+            let (configured, transport) = app_with(probe_ok());
+            app.remote.transport = transport;
+            app.remote.hosts = configured.remote.hosts;
+            app.remote.open_files = open_host_files;
+            app.remote.cache_base = Some(scratch(&format!("{tag}-cache")));
+            let alias_session = crate::workspaces::session_for_folder(&link);
+            let real_session = crate::workspaces::session_for_folder(&real);
+            assert_ne!(alias_session, real_session);
+            let (_, lock) =
+                crate::workspaces::SessionLock::acquire_resolved(&alias_session).unwrap();
+            app.persist = true;
+            app.session_name = alias_session.clone();
+            app.session_lock = Some(lock);
+            app.save_now().unwrap();
+
+            app.execute("remote.open", vec!["dev".into()]).unwrap();
+            settle(&mut app);
+            let remote_session = app.session_name.clone();
+            let mut desk = crate::desk::Desk::default();
+            desk.sync(&mut app);
+            app.execute("workspace.open", vec![link.to_string_lossy().into_owned()])
+                .unwrap();
+            assert!(desk.poll(&mut app));
+            assert!(desk.resume(&mut app), "close the local tab and resume SSH");
+            assert_eq!(app.session_name, remote_session);
+            let alias_path = robotou_core::session::session_path(&alias_session).unwrap();
+            if damaged {
+                std::fs::write(&alias_path, b"not a session").unwrap();
+            } else {
+                let mut file: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&alias_path).unwrap()).unwrap();
+                file["panes"].as_array_mut().unwrap().retain(|pane| {
+                    pane.get("kind") != Some(&serde_json::json!(robotou_core::PaneKind::Files))
+                });
+                std::fs::write(&alias_path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            }
+            let owner =
+                busy.then(|| crate::workspaces::SessionLock::acquire(&alias_session).unwrap());
+
+            app.execute("remote.close", Vec::new()).unwrap();
+            assert!(
+                app.remote.workspace.is_some(),
+                "unresolved alias must leave SSH intact: damaged={damaged}, busy={busy}"
+            );
+            assert_eq!(app.session_name, remote_session);
+            let notice = message(&app);
+            assert!(
+                notice.contains("cannot close the remote workspace because the local session could not be prepared"),
+                "existing close failure is preserved: {notice:?}"
+            );
+            if busy {
+                assert!(
+                    notice.contains(&format!("session {alias_session} is open")),
+                    "the alias lock must be reported: {notice:?}"
+                );
+            }
+            assert!(
+                robotou_core::session::session_path(&real_session)
+                    .unwrap()
+                    .try_exists()
+                    .is_ok_and(|exists| !exists),
+                "no real-path session was created"
+            );
+            assert!(crate::workspaces::SessionLock::acquire(&real_session).is_ok());
+            drop(owner);
+        }
+    }
 }
 
 #[test]

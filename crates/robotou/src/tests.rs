@@ -4313,6 +4313,95 @@ fn workspace_open_switches_to_the_folders_own_session() {
 }
 
 #[test]
+fn workspace_open_leaves_unopenable_saved_folder_sessions_untouched() {
+    if rerun_with_isolated_home(
+        "tests::workspace_open_leaves_unopenable_saved_folder_sessions_untouched",
+    ) {
+        return;
+    }
+    let data = robotou_core::config::data_dir().unwrap();
+    let _data = crate::workspaces::test_data_dir(&data);
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let spellings = vec![real.clone()];
+    // Alias semantics are Unix-specific; the real-path cases run on Windows too.
+    #[cfg(unix)]
+    let spellings = {
+        let mut spellings = spellings;
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        spellings.push(alias);
+        spellings
+    };
+
+    for invalid in [true, false] {
+        for spelling in &spellings {
+            let name = crate::workspaces::session_for_folder(spelling);
+            let path = robotou_core::session::session_path(&name).unwrap();
+            let mut saved = App::new_with_root(spelling);
+            let (_, lock) = crate::workspaces::SessionLock::acquire_resolved(&name).unwrap();
+            saved.persist = true;
+            saved.session_name = name.clone();
+            saved.session_lock = Some(lock);
+            saved.save_now().unwrap();
+            drop(saved);
+            if invalid {
+                std::fs::write(&path, b"not json").unwrap();
+            } else {
+                let mut file: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let files = file["panes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|pane| {
+                        pane.get("kind") == Some(&serde_json::json!(robotou_core::PaneKind::Files))
+                    })
+                    .unwrap();
+                files["state"].as_object_mut().unwrap().remove("root");
+                std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+
+            let mut app = App::new_with_root(root.path());
+            app.session_name = "unrelated".into();
+            app.workspace_open(spelling);
+            let to = app.switch_to.take().unwrap_or_else(|| {
+                panic!(
+                    "unopenable {name} should still be opened: {:?}",
+                    status_text(&app)
+                )
+            });
+            assert_eq!(to.session, name);
+            let mut desk = crate::desk::Desk::default();
+            desk.open(&mut app, to);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let notice = status_text(&app).unwrap_or_default();
+            if invalid {
+                assert!(
+                    notice.contains("saved session was invalid; started fresh"),
+                    "{notice}"
+                );
+            } else {
+                assert!(notice.contains("not saved over it"), "{notice}");
+            }
+
+            drop(app);
+            let busy = crate::workspaces::SessionLock::acquire(&name).unwrap();
+            let mut refused = App::new_with_root(root.path());
+            refused.session_name = "unrelated".into();
+            refused.workspace_open(spelling);
+            assert!(refused.switch_to.is_none());
+            assert!(status_text(&refused)
+                .unwrap_or_default()
+                .contains(&format!("session {name} is open")));
+            drop(busy);
+        }
+    }
+}
+
+#[test]
 fn workspace_open_parks_a_named_session_instead_of_retargeting_it() {
     if rerun_with_isolated_home(
         "tests::workspace_open_parks_a_named_session_instead_of_retargeting_it",

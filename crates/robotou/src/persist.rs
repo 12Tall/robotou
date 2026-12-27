@@ -72,6 +72,25 @@ pub fn start(
     )
 }
 
+/// Starts an automatic session for an explicitly requested local folder.
+pub(crate) fn start_folder(
+    session_name: &str,
+    fresh: bool,
+    local_link: Option<std::sync::Arc<robotou_remote::HostLink>>,
+    session_lock: Option<crate::workspaces::SessionLock>,
+    root: std::path::PathBuf,
+) -> App {
+    start_with_setup(
+        session_name,
+        fresh,
+        local_link,
+        session_lock,
+        Reopen::Folder(root),
+        true,
+        |_| {},
+    )
+}
+
 /// Starts a local or named session for an explicit workspace operand. Its saved remote reopen is
 /// not started: the operand is opened by the caller through the ordinary in-app command path.
 pub fn start_without_reopen(
@@ -175,6 +194,9 @@ pub(crate) fn start_with_setup(
         match saved_session {
             Ok(Some(mut file)) => match check_openable(&file, session_name).and_then(|()| {
                 crate::workspaces::check_local_root(&file, session_name)?;
+                if let Reopen::Folder(root) = &requested {
+                    crate::workspaces::validate_folder_file(&file, session_name, root)?;
+                }
                 if let Some(lock) = session_lock.as_mut() {
                     lock.bind_saved(session_name, &file)?;
                 }
