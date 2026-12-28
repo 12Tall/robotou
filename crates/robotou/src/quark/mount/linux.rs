@@ -87,11 +87,17 @@ fn prepare(home: &Path, path: &Path) -> io::Result<File> {
     Ok(guard)
 }
 
-pub(super) fn run(writable: bool) -> io::Result<()> {
+pub(super) fn run(writable: bool, shared: bool) -> io::Result<()> {
     serve(
         "Robotou-Quark",
         writable,
-        if writable { RW_HELLO } else { HELLO },
+        if shared {
+            super::SHARED_HELLO
+        } else if writable {
+            RW_HELLO
+        } else {
+            HELLO
+        },
         drive::MAX_ITEMS,
         drive::MAX_COPY,
     )
@@ -118,6 +124,7 @@ fn serve(name: &str, writable: bool, greeting: &[u8], limit: usize, bytes: u64) 
     let nodes = read_nodes(io::stdin().lock(), limit, bytes)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let fs = View {
+        generation: (greeting == super::SHARED_HELLO).then_some(0),
         writable,
         nodes,
         rx,
@@ -146,29 +153,67 @@ fn serve(name: &str, writable: bool, greeting: &[u8], limit: usize, bytes: u64) 
     session.run()
 }
 
-fn frame(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+fn frame(input: &mut impl Read) -> io::Result<Result<Vec<u8>, i32>> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header);
     if size == u32::MAX {
-        return Ok(None);
+        return Ok(Err(libc::EIO));
+    }
+    if size == super::BUSY_FRAME {
+        return Ok(Err(libc::EBUSY));
     }
     if size > CHUNK {
         return Err(invalid());
     }
     let mut bytes = vec![0; size as usize];
     input.read_exact(&mut bytes)?;
-    Ok(Some(bytes))
+    Ok(Ok(bytes))
 }
 
 struct View {
+    generation: Option<u64>,
     writable: bool,
     nodes: Vec<Node>,
-    rx: Receiver<Option<Vec<u8>>>,
+    rx: Receiver<Result<Vec<u8>, i32>>,
     since: SystemTime,
 }
 
 impl View {
+    fn ttl(&self) -> Duration {
+        if self.generation.is_some() {
+            Duration::ZERO
+        } else {
+            TTL
+        }
+    }
+
+    fn refresh(&mut self) -> Result<(), i32> {
+        let Some(gen) = self.generation else {
+            return Ok(());
+        };
+        let bytes = self.change(SYNC, 1, gen, &[])?;
+        if !bytes.is_empty() {
+            let (updated, nodes): (u64, Vec<Node>) =
+                serde_json::from_slice(&bytes).map_err(|_| libc::EIO)?;
+            if nodes.len() < self.nodes.len()
+                || nodes.len() > drive::MAX_ITEMS
+                || !nodes[0].dir
+                || nodes[0].parent != 1
+                || nodes.iter().any(|n| {
+                    n.parent as usize > nodes.len()
+                        || !drive::normal_name(&n.name)
+                        || n.size > drive::MAX_COPY
+                })
+            {
+                return Err(libc::EIO);
+            }
+            self.nodes = nodes;
+            self.generation = Some(updated);
+        }
+        Ok(())
+    }
+
     fn node(&self, ino: u64) -> Option<&Node> {
         self.nodes
             .get(usize::try_from(ino.checked_sub(1)?).ok()?)
@@ -220,13 +265,27 @@ impl View {
         packet[..4].copy_from_slice(&((op << 28) | ino as u32).to_be_bytes());
         packet[4..12].copy_from_slice(&offset.to_be_bytes());
         packet[12..].copy_from_slice(&(data.len() as u32).to_be_bytes());
-        out.write_all(&packet)
-            .and_then(|_| out.write_all(data))
-            .and_then(|_| out.flush())
-            .map_err(|_| libc::EIO)?;
-        self.rx.recv().ok().flatten().ok_or(libc::EIO)
+        // Linux delivers RELEASE asynchronously after close(2). Give the other
+        // helper time to hand off its lease. Never retry an uncertain cloud write.
+        let started = std::time::Instant::now();
+        loop {
+            out.write_all(&packet)
+                .and_then(|_| out.write_all(data))
+                .and_then(|_| out.flush())
+                .map_err(|_| libc::EIO)?;
+            match self.rx.recv().map_err(|_| libc::EIO)? {
+                Err(libc::EBUSY)
+                    if self.generation.is_some()
+                        && started.elapsed() < Duration::from_millis(350) =>
+                {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                result => return result,
+            }
+        }
     }
     fn add(&mut self, parent: u64, name: &OsStr, dir: bool) -> Result<FileAttr, i32> {
+        self.refresh()?;
         let name = name.to_str().ok_or(libc::EINVAL)?;
         if !self.node(parent).ok_or(libc::ENOENT)?.dir {
             return Err(libc::ENOTDIR);
@@ -264,6 +323,7 @@ impl View {
         new: &OsStr,
         flags: u32,
     ) -> Result<(), i32> {
+        self.refresh()?;
         if !self.writable {
             return Err(libc::EROFS);
         }
@@ -333,6 +393,7 @@ impl View {
         Ok(())
     }
     fn remove(&mut self, parent: u64, name: &OsStr, dir: bool) -> Result<(), i32> {
+        self.refresh()?;
         let ino = self
             .children(parent)
             .find(|(_, old)| OsStr::new(old) == name)
@@ -385,7 +446,7 @@ impl View {
         self.rx
             .recv()
             .ok()
-            .flatten()
+            .and_then(Result::ok)
             .filter(|data| data.len() == size as usize)
             .ok_or(libc::EIO)
     }
@@ -404,38 +465,50 @@ impl Filesystem for View {
             .map_err(|_| libc::EIO)
     }
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
         match self
             .children(parent)
             .find(|(_, s)| OsStr::new(s) == name)
             .and_then(|(ino, _)| self.attr(ino))
         {
-            Some(a) => reply.entry(&TTL, &a, 0),
+            Some(a) => reply.entry(&self.ttl(), &a, 0),
             None => reply.error(libc::ENOENT),
         }
     }
     fn getattr(&mut self, _: &Request<'_>, ino: u64, _: Option<u64>, reply: ReplyAttr) {
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
         match self.attr(ino) {
-            Some(a) => reply.attr(&TTL, &a),
+            Some(a) => reply.attr(&self.ttl(), &a),
             None => reply.error(libc::ENOENT),
         }
     }
     fn open(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
         if !self.writable && flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
             return reply.error(libc::EROFS);
         }
         match self.node(ino) {
             Some(n) if !n.dir => {
+                let writer = flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+                let handle = if writer { ino } else { 0 };
+                if writer && self.generation.is_some() && self.change(ACQUIRE, ino, 0, &[]).is_err()
+                {
+                    return reply.error(libc::EBUSY);
+                }
                 if flags & libc::O_TRUNC != 0 {
                     if let Err(e) = self.resize(ino, 0) {
+                        if self.generation.is_some() {
+                            let _ = self.change(RELEASE, ino, 0, &[]);
+                        }
                         return reply.error(e);
                     }
                 }
-                // Closing an unrelated reader must never publish a writer's partial edits.
-                let handle = if flags & (libc::O_ACCMODE | libc::O_TRUNC) == libc::O_RDONLY {
-                    0
-                } else {
-                    ino
-                };
                 reply.opened(handle, fuser::consts::FOPEN_DIRECT_IO)
             }
             Some(_) => reply.error(libc::EISDIR),
@@ -453,6 +526,9 @@ impl Filesystem for View {
         _: Option<u64>,
         reply: ReplyData,
     ) {
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
         match self.range(&mut io::stdout(), ino, offset, size) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(e),
@@ -470,7 +546,7 @@ impl Filesystem for View {
         reply: ReplyCreate,
     ) {
         match self.add(parent, name, false) {
-            Ok(a) => reply.created(&TTL, &a, 0, a.ino, fuser::consts::FOPEN_DIRECT_IO),
+            Ok(a) => reply.created(&self.ttl(), &a, 0, a.ino, fuser::consts::FOPEN_DIRECT_IO),
             Err(e) => reply.error(e),
         }
     }
@@ -484,7 +560,7 @@ impl Filesystem for View {
         reply: ReplyEntry,
     ) {
         match self.add(parent, name, true) {
-            Ok(a) => reply.entry(&TTL, &a, 0),
+            Ok(a) => reply.entry(&self.ttl(), &a, 0),
             Err(e) => reply.error(e),
         }
     }
@@ -576,9 +652,24 @@ impl Filesystem for View {
             return reply.error(libc::EOPNOTSUPP);
         }
         match self.attr(ino) {
-            Some(a) => reply.attr(&TTL, &a),
+            Some(a) => reply.attr(&self.ttl(), &a),
             None => reply.error(libc::ENOENT),
         }
+    }
+    fn release(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        _: i32,
+        _: Option<u64>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        if self.generation.is_some() && fh != 0 {
+            let _ = self.change(RELEASE, ino, 0, &[]);
+        }
+        reply.ok();
     }
     fn flush(&mut self, _: &Request<'_>, ino: u64, fh: u64, _: u64, reply: ReplyEmpty) {
         if fh == 0 {
@@ -600,6 +691,9 @@ impl Filesystem for View {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
         let Some(node) = self.node(ino) else {
             return reply.error(libc::ENOENT);
         };

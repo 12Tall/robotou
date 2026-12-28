@@ -12,6 +12,9 @@ pub enum Permission {
     ReadFiles,
     /// Change files and the editor's text.
     WriteFiles,
+    /// Access to the signed-in drive is separate from workspace grants.
+    QuarkRead,
+    QuarkWrite,
     /// Run programs in the workspace through robotou: any (`None`) or this one.
     Run(Option<String>),
     /// Nothing robotou checks: a statement, shown when it is enabled.
@@ -23,12 +26,14 @@ impl Permission {
         Ok(match text {
             "read-files" => Permission::ReadFiles,
             "write-files" => Permission::WriteFiles,
+            "quark-read" => Permission::QuarkRead,
+            "quark-write" => Permission::QuarkWrite,
             "run" => Permission::Run(None),
             "network" => Permission::Network,
             other => match other.strip_prefix("run:") {
                 Some(program) if !program.is_empty() => Permission::Run(Some(program.into())),
                 _ => bail!(
-                    "unknown permission {other:?} (read-files, write-files, run, run:<program>, network)"
+                    "unknown permission {other:?} (read-files, write-files, quark-read, quark-write, run, run:<program>, network)"
                 ),
             },
         })
@@ -39,6 +44,8 @@ impl Permission {
         match self {
             Permission::ReadFiles => "read-files".into(),
             Permission::WriteFiles => "write-files".into(),
+            Permission::QuarkRead => "quark-read".into(),
+            Permission::QuarkWrite => "quark-write".into(),
             Permission::Run(None) => "run".into(),
             Permission::Run(Some(program)) => format!("run:{program}"),
             Permission::Network => "network".into(),

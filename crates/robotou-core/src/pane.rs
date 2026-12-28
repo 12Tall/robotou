@@ -509,6 +509,8 @@ pub enum Request {
     Alert(String),
     /// Open a file in the editor.
     OpenFile(PathBuf),
+    /// List, read or save a client-side Quark file from any workspace.
+    QuarkFiles(crate::quark_files::Operation),
     /// The editor wrote this file to disk at the user's request.
     FileSaved(PathBuf),
     /// Open a file at a line and column (0-based), as a jump to a definition does: a relative
@@ -631,7 +633,19 @@ impl Ctx {
         self.requests.push(Request::Notify(message.into()));
     }
 
-    /// Requests that a file is opened.
+    /// Submit files/list, files/read or files/write with the same JSON parameters as
+    /// the plugin API. Use an absolute quark:/ path. Poll pending.rx.try_recv() on tick.
+    pub fn quark_files(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> crate::quark_files::Pending {
+        let (operation, pending) = crate::quark_files::Operation::new(method, params);
+        self.requests.push(Request::QuarkFiles(operation));
+        pending
+    }
+
+    /// Requests that a file is opened, including a quark:/ path in the drive editor.
     pub fn open_file(&mut self, path: impl Into<PathBuf>) {
         self.requests.push(Request::OpenFile(path.into()));
     }

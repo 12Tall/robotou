@@ -1,13 +1,22 @@
 //! Shared drive contract and native Quark Web API client.
 mod native;
+pub(super) mod webapi;
 use super::{Entry, Error, Result};
-pub(super) use native::{configured_id, connect, enroll, login_qr, uses_qr};
+pub(super) use native::{configured_id, enroll, login_qr, uses_qr};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+pub(super) fn connect(webapi: bool) -> Result<Box<dyn Drive>> {
+    if webapi {
+        Ok(Box::new(webapi::WebApi::local()?))
+    } else {
+        native::connect()
+    }
+}
 
 const MAX_ROWS: usize = 20_000;
 pub(super) const MAX_COPY: u64 = 256 * 1024 * 1024;

@@ -28,6 +28,7 @@ pub mod lsp;
 pub mod marking;
 pub mod pane;
 pub mod path_complete;
+pub mod quark_files;
 pub mod scoped_fs;
 pub mod scrollbar;
 pub mod session;

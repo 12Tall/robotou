@@ -458,14 +458,14 @@ fn setup_validates_masks_and_discards_input_without_saving() {
 
 #[test]
 fn quark_backend_selection_fails_closed() {
-    assert_eq!(sandbox_selected(""), Ok(false));
+    assert_eq!(backend(""), Ok(Backend::Native));
     assert_eq!(
-        sandbox_selected("[addons.quark]\nbackend='native'"),
-        Ok(false)
+        backend("[addons.quark]\nbackend='native'"),
+        Ok(Backend::Native)
     );
     assert_eq!(
-        sandbox_selected("[addons.quark]\nbackend='sandbox'"),
-        Ok(true)
+        backend("[addons.quark]\nbackend='sandbox'"),
+        Ok(Backend::Sandbox)
     );
     let mut app = App::new_default();
     for config in [
@@ -759,4 +759,63 @@ fn quark_no_registration_has_no_misleading_login_code() {
     let Mode::Quark(p) = &app.mode else { panic!() };
     assert!(p.qr.is_none());
     assert!(p.rows().contains(&Error::QrUnavailable.text().to_string()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quark_webapi_picker_has_optional_shared_writes_and_rechecks_ssh() {
+    use ratatui::{backend::TestBackend, Terminal};
+    assert_eq!(
+        backend("[addons.quark]\nbackend='webapi'"),
+        Ok(Backend::WebApi)
+    );
+    let mut app = crate::remote_tests::quark_workspace();
+    let mut picker = Picker {
+        entries: vec![entry("共享", "folder", true)],
+        webapi: true,
+        ..Picker::default()
+    };
+    picker.filter();
+    assert!(picker.can_delete(0));
+    picker.key(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        &mut app,
+    );
+    assert!(picker.worker.is_none());
+    assert_eq!(
+        mount::Mode::choices(false),
+        [mount::Mode::Read, mount::Mode::Write]
+    );
+    picker.key(KeyCode::F(6).into(), &mut app);
+    let rows = picker.rows();
+    assert_eq!(rows.len(), 6);
+    assert!(rows[3].contains("SSH") && rows[3].contains(tr("Local")));
+    assert!(rows[3].contains(tr("Share read-write")));
+    assert_eq!(rows[4], tr("Cancel"));
+    assert_eq!(picker.setup_click(3, 2), Some(false));
+    assert_eq!(picker.cursor(), 0);
+    assert_eq!(picker.setup_click(3, 1), Some(true));
+    assert_eq!(picker.cursor(), 3);
+    picker.key(KeyCode::Esc.into(), &mut app);
+    assert!(picker.confirm.is_none() && app.quark_mount.is_none());
+    picker.key(KeyCode::F(6).into(), &mut app);
+    picker.key(KeyCode::Down.into(), &mut app);
+    assert_eq!(picker.cursor(), 1);
+    picker.key(
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+        &mut app,
+    );
+    assert!(picker.confirm.is_some());
+    app.mode = Mode::Quark(Box::new(picker));
+    let mut term = Terminal::new(TestBackend::new(34, 10)).unwrap();
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(term.backend().to_string().contains("同时只读挂载到"));
+    });
+    app.workspace_generation += 1;
+    app.handle_quark_key(KeyCode::Enter.into());
+    assert!(app.quark_mount.is_none());
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert_eq!(p.error, Some(Error::Destination));
 }

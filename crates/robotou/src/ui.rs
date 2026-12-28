@@ -439,6 +439,12 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
             editor.render(frame, area);
             None
         }
+        Mode::Quark(state) if state.editing() => {
+            if let Mode::Quark(state) = &mut app.mode {
+                state.draw_document(frame, area);
+            }
+            None
+        }
         Mode::Quark(state) if state.draw_login_qr(frame, area) => None,
         Mode::Quark(state) => render_popup(
             frame,

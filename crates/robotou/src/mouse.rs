@@ -208,6 +208,15 @@ impl App {
             }
             return;
         }
+        if matches!(&self.mode,Mode::Quark(state) if state.editing()) {
+            if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                self.register_click(ev.column, ev.row, now);
+            }
+            if let Mode::Quark(state) = &mut self.mode {
+                state.document_mouse(ev, self.clicks);
+            }
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             match ev.kind {
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown

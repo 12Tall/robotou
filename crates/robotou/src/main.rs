@@ -671,12 +671,18 @@ fn main() -> Result<()> {
         anyhow::ensure!(args.len() == 2, "invalid window helper arguments");
         return preview::run_windows(&args[1]);
     }
-    if args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "__quark_mount_v1" | "__quark_mount_rw_v2"))
-    {
+    if args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "__quark_mount_v1" | "__quark_mount_rw_v2" | "__quark_shared_rw_v3"
+        )
+    }) {
         anyhow::ensure!(args.len() == 1, "invalid Quark helper arguments");
-        return quark::mount::helper(args[0] == "__quark_mount_rw_v2").map_err(Into::into);
+        return quark::mount::helper(
+            args[0] != "__quark_mount_v1",
+            args[0] == "__quark_shared_rw_v3",
+        )
+        .map_err(Into::into);
     }
     #[cfg(target_os = "linux")]
     if args.len() == 1 {

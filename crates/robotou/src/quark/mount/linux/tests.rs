@@ -46,11 +46,10 @@ fn quark_full_duplex_reads_only_requested_ranges_and_reuses_one_client_copy() {
     let (ready, ack) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         exchange(
-            client.try_clone().unwrap(),
-            client,
+            vec![(client.try_clone().unwrap(), client)],
             &*provider,
             root(),
-            &AtomicBool::new(false),
+            &Arc::default(),
             false,
             |_| ready.send(()).unwrap(),
         )
@@ -64,6 +63,7 @@ fn quark_full_duplex_reads_only_requested_ranges_and_reuses_one_client_copy() {
     assert_eq!(drive.0.load(Ordering::SeqCst), 0);
     let (tx, rx) = mpsc::sync_channel(1);
     let view = View {
+        generation: None,
         writable: false,
         nodes,
         rx,
@@ -145,6 +145,7 @@ fn quark_manifest_and_response_lengths_are_bounded_and_eof_releases_reads() {
     let (tx, rx) = mpsc::channel();
     drop(tx);
     let view = View {
+        generation: None,
         writable: false,
         nodes: manifest(valid.as_bytes()).unwrap(),
         rx,
@@ -158,7 +159,7 @@ fn quark_manifest_and_response_lengths_are_bounded_and_eof_releases_reads() {
 fn quark_real_ssh_mount_lazily_reads_then_detaches_when_cancelled() {
     use std::process::Stdio;
     crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
-        let mut child = super::super::ssh_command(&ssh, "outage-host", false)
+        let mut child = super::super::ssh_command(&ssh, "outage-host", super::super::Mode::Read)
             .unwrap()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -171,9 +172,14 @@ fn quark_real_ssh_mount_lazily_reads_then_detaches_when_cancelled() {
         let drive = provider.clone();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = super::super::serve(&mut child, &*drive, root(), &cancel, false, |_| {
-                tx.send(()).unwrap()
-            });
+            let result = super::super::serve(
+                std::slice::from_mut(&mut child),
+                &*drive,
+                root(),
+                &cancel,
+                false,
+                |_| tx.send(()).unwrap(),
+            );
             let status = child.wait().unwrap();
             (result, status)
         });
@@ -207,9 +213,14 @@ fn exercise_writable_mount(mut cmd: std::process::Command, home: &Path) {
     let drive = provider.clone();
     let (tx, rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let result = super::super::serve(&mut child, &*drive, cloud::root(), &cancel, true, |_| {
-            tx.send(()).unwrap()
-        });
+        let result = super::super::serve(
+            std::slice::from_mut(&mut child),
+            &*drive,
+            cloud::root(),
+            &cancel,
+            true,
+            |_| tx.send(()).unwrap(),
+        );
         let status = child.wait().unwrap();
         (result, status)
     });
@@ -371,8 +382,192 @@ fn quark_real_writable_local_mount() {
 fn quark_real_writable_ssh_mount() {
     crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
         exercise_writable_mount(
-            super::super::ssh_command(&ssh, "outage-host", true).unwrap(),
+            super::super::ssh_command(&ssh, "outage-host", super::super::Mode::Write).unwrap(),
             home,
         );
+    });
+}
+
+#[test]
+fn shared_mount_waits_for_both_peers_routes_ranges_and_ends_on_either_eof() {
+    let drive = Arc::new(Fake::default());
+    let timeout = Duration::from_secs(4);
+    let (local, mut a) = UnixStream::pair().unwrap();
+    let (remote, mut b) = UnixStream::pair().unwrap();
+    let (ready, ack) = mpsc::channel();
+    let provider = drive.clone();
+    let worker = std::thread::spawn(move || {
+        let pipes = [local, remote]
+            .into_iter()
+            .map(|s| (s.try_clone().unwrap(), s))
+            .collect();
+        exchange(pipes, &*provider, root(), &Arc::default(), false, |_| {
+            ready.send(()).unwrap()
+        })
+    });
+    for stream in [&mut a, &mut b] {
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        stream.write_all(HELLO).unwrap();
+    }
+    let read_manifest = |stream: &UnixStream| {
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert!(!line.contains("private_cloud"));
+        assert_eq!(manifest(line.as_bytes()).unwrap().len(), 2);
+        line
+    };
+    assert_eq!(read_manifest(&a), read_manifest(&b));
+    a.write_all(READY).unwrap();
+    assert!(ack.recv_timeout(Duration::from_millis(100)).is_err());
+    b.write_all(READY).unwrap();
+    ack.recv_timeout(timeout).unwrap();
+    assert_eq!(drive.0.load(Ordering::SeqCst), 0);
+    let range = |s: &mut UnixStream, offset: u64| {
+        s.write_all(&2u32.to_be_bytes()).unwrap();
+        s.write_all(&offset.to_be_bytes()).unwrap();
+        s.write_all(&2u32.to_be_bytes()).unwrap();
+        frame(s).unwrap().unwrap()
+    };
+    std::thread::scope(|scope| {
+        let local = scope.spawn(|| range(&mut a, 0));
+        let remote = scope.spawn(|| range(&mut b, 3));
+        assert_eq!(local.join().unwrap(), b"ab");
+        assert_eq!(remote.join().unwrap(), b"\0e");
+    });
+    assert_eq!(drive.0.load(Ordering::SeqCst), 1);
+    b.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(Error::Interrupted));
+    // The read half may stay alive until our socket closes, but no more
+    // requests can be served after one endpoint goes away.
+    a.shutdown(std::net::Shutdown::Both).unwrap();
+}
+
+#[test]
+fn shared_mount_rejects_writers_and_partial_handshakes() {
+    for writable in [true, false] {
+        let pipes = (0..2)
+            .map(|_| (std::io::Cursor::new(*b"RQW2OPEN"), Vec::<u8>::new()))
+            .collect();
+        assert_eq!(
+            exchange(
+                pipes,
+                &Fake::default(),
+                root(),
+                &Arc::default(),
+                writable,
+                |_| panic!("a partial or writable pair must never be published")
+            ),
+            Err(Error::Mount)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires ROBOTOU_TEST_EXE, loopback sshd and /dev/fuse"]
+fn quark_real_shared_mount_reads_once_on_local_and_ssh_and_detaches_both() {
+    use std::os::unix::fs::MetadataExt;
+    crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut local = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
+        local.env("HOME", tmp.path()).arg("__quark_mount_v1");
+        let remote =
+            super::super::ssh_command(&ssh, "outage-host", super::super::Mode::Read).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let drive = Arc::new(Fake::default());
+        let provider = drive.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            super::super::run_helpers(
+                vec![remote, local],
+                &*provider,
+                root(),
+                &cancel,
+                false,
+                |_| tx.send(()).unwrap(),
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let points = [tmp.path(), home].map(|dir| dir.join("Robotou-Quark"));
+        std::thread::scope(|scope| {
+            for point in &points {
+                scope.spawn(move || {
+                    let path = point.join("样例.bin");
+                    assert_eq!(fs::read(&path).unwrap(), b"abc\0ef");
+                    assert!(fs::write(path, b"deny").is_err());
+                    assert!(fs::write(point.join("new"), b"deny").is_err());
+                });
+            }
+        });
+        assert_eq!(drive.0.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::Release);
+        assert_eq!(worker.join().unwrap(), Err(Error::Interrupted));
+        for point in points {
+            assert_eq!(
+                point.metadata().unwrap().dev(),
+                point.parent().unwrap().metadata().unwrap().dev()
+            );
+            assert!(fs::read_dir(point).unwrap().next().is_none());
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires ROBOTOU_TEST_EXE, loopback sshd and /dev/fuse"]
+fn quark_real_shared_writes_are_visible_on_both_hosts_and_exclude_other_writers() {
+    use super::super::{store::tests::Memory, Mode};
+    use std::io::Write;
+    crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut local = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
+        local.env("HOME", tmp.path()).arg("__quark_shared_rw_v3");
+        let remote = super::super::ssh_command(&ssh, "outage-host", Mode::SharedWrite).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let drive = Arc::new(Memory::with_root());
+        let provider = drive.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            super::super::run_helpers(
+                vec![remote, local],
+                &*provider,
+                super::super::store::tests::root(),
+                &cancel,
+                true,
+                |event| {
+                    if matches!(event, super::super::Event::Ready) {
+                        tx.send(()).unwrap();
+                    }
+                },
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        let a = tmp.path().join("Robotou-Quark");
+        let b = home.join("Robotou-Quark");
+        let mut first = File::create(a.join("data")).unwrap();
+        assert!(File::create(b.join("data")).is_err());
+        first.write_all(b"local draft").unwrap();
+        first.sync_all().unwrap();
+        drop(first);
+        assert_eq!(fs::read(b.join("data")).unwrap(), b"local draft");
+        fs::write(b.join("data"), b"from remote").unwrap();
+        assert_eq!(fs::read(a.join("data")).unwrap(), b"from remote");
+        assert_eq!(drive.bytes("data").unwrap(), b"from remote");
+        assert!(drive.archived(b"local draft"));
+        fs::create_dir(a.join("docs")).unwrap();
+        for _ in 0..10 {
+            fs::write(b.join("docs/new"), b"new text").unwrap();
+            assert_eq!(fs::read(a.join("docs/new")).unwrap(), b"new text");
+            fs::rename(a.join("docs/new"), a.join("docs/renamed")).unwrap();
+            assert!(b.join("docs/renamed").is_file());
+            fs::remove_file(b.join("docs/renamed")).unwrap();
+            assert!(!a.join("docs/renamed").exists());
+        }
+        stop.store(true, Ordering::Release);
+        assert_eq!(worker.join().unwrap(), Err(Error::Interrupted));
+        for point in [a, b] {
+            assert!(fs::read_dir(point).unwrap().next().is_none());
+        }
     });
 }

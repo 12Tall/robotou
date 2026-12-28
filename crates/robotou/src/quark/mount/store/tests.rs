@@ -507,3 +507,96 @@ fn replacement_archives_only_the_empty_directory_and_keeps_source_children() {
 }
 
 mod recovery_tests;
+
+#[test]
+fn quark_files_share_revisions_with_editor_and_reject_stale_or_unversioned_replacements() {
+    use crate::quark::files::request;
+    use serde_json::json;
+    let drive = Memory::with_root();
+    let stop = AtomicBool::new(false);
+    let call = |method, path, params| request(&drive, method, path, &params, &stop);
+    let path = "quark:/documents/data";
+    assert_eq!(
+        call("files/list", "quark:/", json!({})).unwrap(),
+        json!({"entries":["documents/"]})
+    );
+    let read = call("files/read", path, json!({})).unwrap();
+    assert_eq!(read["text"], "abc");
+    assert!(read["version"].is_string());
+    assert!(call("files/write", path, json!({"text":"unsafe"})).is_err());
+    let update = json!({"text":"updated","version":read["version"]});
+    let new = call("files/write", path, update.clone()).unwrap();
+    assert_ne!(new["version"], read["version"]);
+    assert!(drive.archived(b"abc"));
+    assert_eq!(call("files/write", path, update), Err(Error::Changed));
+    let folder = vec![("root".to_string(), "documents".to_string())];
+    let original = drive
+        .browse("root", &stop, Instant::now())
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "data")
+        .unwrap();
+    call(
+        "files/write",
+        path,
+        json!({"text":"on SSH","version":new["version"]}),
+    )
+    .unwrap();
+    assert!(matches!(
+        recovery::save(&drive, &stop, &folder, "data", Some(&original), b"stale"),
+        Err(Error::Changed)
+    ));
+    assert_eq!(drive.bytes("data").unwrap(), b"on SSH");
+    let binary = "quark:/documents/bytes";
+    call("files/write", binary, json!({"base64":"AP8="})).unwrap();
+    assert_eq!(
+        call("files/read", binary, json!({"encoding":"base64"})).unwrap()["base64"],
+        "AP8="
+    );
+    assert_eq!(call("files/read", binary, json!({})), Err(Error::Text));
+    for bad in [
+        "quark:/../bad",
+        "quark://data",
+        "quark:/documents/Robotou-Recovery",
+        "quark:/documents/data/bad",
+    ] {
+        assert!(call("files/write", bad, json!({"text":"bad"})).is_err());
+    }
+    let dir = recovery::organize(&drive, &stop, &folder, None, "new").unwrap();
+    assert_eq!(
+        recovery::organize(&drive, &stop, &folder, Some(&dir), "renamed")
+            .unwrap()
+            .name,
+        "renamed"
+    );
+}
+
+#[test]
+fn pane_quark_requests_read_and_write_without_a_workspace_path() {
+    use robotou_core::{Ctx, Request};
+    use serde_json::json;
+    let drive = Memory::with_root();
+    let run = |method, params| {
+        let mut ctx = Ctx::new();
+        let pending = ctx.quark_files(method, params);
+        let Request::QuarkFiles(op) = ctx.take_requests().pop().unwrap() else {
+            panic!()
+        };
+        let result = crate::quark::files::perform(&drive, &op).unwrap();
+        op.finish(Ok(result));
+        pending.rx.try_recv().unwrap().unwrap()
+    };
+    let path = "quark:/documents/data";
+    let value = run("files/read", json!({"path":path}));
+    run(
+        "files/write",
+        json!({"path":path,"text":"from pane","version":value["version"]}),
+    );
+    assert_eq!(drive.bytes("data").unwrap(), b"from pane");
+    let mut ctx = Ctx::new();
+    drop(ctx.quark_files("files/list", json!({"dir":"quark:/"})));
+    let Request::QuarkFiles(op) = ctx.take_requests().pop().unwrap() else {
+        panic!()
+    };
+    assert!(op.cancel.load(Ordering::Acquire));
+}

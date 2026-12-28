@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod shared;
+// RQW3 only. The controller rejected the request before making any change.
+const BUSY_FRAME: u32 = u32::MAX - 1;
+const SHARED_HELLO: &[u8; 4] = b"RQW3";
 #[cfg(target_os = "linux")]
 pub(crate) use linux::usb_drive;
 
@@ -33,6 +37,7 @@ struct Node {
 
 mod store;
 pub(super) use store::recovery;
+pub(super) use store::writable_name;
 use store::Source;
 const RW_HELLO: &[u8; 4] = b"RQW2";
 
@@ -46,7 +51,8 @@ pub(crate) struct Mount {
     stop: Arc<AtomicBool>,
     events: Receiver<Result<Event>>,
     pub ready: bool,
-    pub writable: bool,
+    pub(super) mode: Mode,
+    pub webapi: bool,
     pub label: String,
 }
 
@@ -56,14 +62,12 @@ impl Drop for Mount {
     }
 }
 
-fn ssh_command(
-    ssh: &robotou_remote::OpenSsh,
-    destination: &str,
-    writable: bool,
-) -> Result<Command> {
+fn ssh_command(ssh: &robotou_remote::OpenSsh, destination: &str, mode: Mode) -> Result<Command> {
     robotou_remote::ssh::check_destination(destination).map_err(|_| Error::Destination)?;
     // Fixed command only. No cloud names, workspace paths or user input in the shell.
-    let helper = if writable {
+    let helper = if mode == Mode::SharedWrite {
+        r#"exec "$HOME/.robotou/bin/robotou" __quark_shared_rw_v3"#
+    } else if mode == Mode::Write {
         r#"exec "$HOME/.robotou/bin/robotou" __quark_mount_rw_v2"#
     } else {
         r#"exec "$HOME/.robotou/bin/robotou" __quark_mount_v1"#
@@ -73,27 +77,66 @@ fn ssh_command(
     Ok(cmd)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Read,
+    Write,
+    Shared,
+    SharedWrite,
+}
+
+impl Mode {
+    pub(super) fn choices(remote: bool) -> &'static [Self] {
+        if remote {
+            &[Self::Read, Self::Write, Self::Shared, Self::SharedWrite]
+        } else {
+            &[Self::Read, Self::Write]
+        }
+    }
+    pub(super) fn shared(self) -> bool {
+        matches!(self, Self::Shared | Self::SharedWrite)
+    }
+}
+
+fn local_command(mode: Mode) -> Result<Command> {
+    if !cfg!(target_os = "linux") {
+        return Err(Error::Mount);
+    }
+    let mut cmd = Command::new(std::env::current_exe().map_err(|_| Error::Mount)?);
+    cmd.arg(if mode == Mode::SharedWrite {
+        "__quark_shared_rw_v3"
+    } else if mode == Mode::Write {
+        "__quark_mount_rw_v2"
+    } else {
+        "__quark_mount_v1"
+    });
+    Ok(cmd)
+}
+
 impl Mount {
-    pub(super) fn start(app: &App, item: Entry, target: Target, writable: bool) -> Result<Self> {
-        let mut cmd = if let Some(host) = &target.remote {
+    pub(super) fn start(
+        app: &App,
+        item: Entry,
+        target: Target,
+        mode: Mode,
+        webapi: bool,
+    ) -> Result<Self> {
+        if !Mode::choices(target.can_share()).contains(&mode) {
+            return Err(Error::Mount);
+        }
+        let writable = matches!(mode, Mode::Write | Mode::SharedWrite);
+        let mut commands = Vec::new();
+        if let Some(host) = &target.remote {
             if host.windows {
                 return Err(Error::Mount);
             }
             let ssh = app.remote.transport.open_ssh().ok_or(Error::Mount)?;
-            ssh_command(ssh, &host.destination, writable)?
-        } else {
-            if !cfg!(target_os = "linux") {
-                return Err(Error::Mount);
-            }
-            let mut cmd = Command::new(std::env::current_exe().map_err(|_| Error::Mount)?);
-            cmd.arg(if writable {
-                "__quark_mount_rw_v2"
-            } else {
-                "__quark_mount_v1"
-            });
-            cmd
-        };
-        let label = format!("{} → {}", item.name, target.mount_label());
+            commands.push(ssh_command(ssh, &host.destination, mode)?);
+        }
+        if target.remote.is_none() || mode.shared() {
+            commands.push(local_command(mode)?);
+        }
+        let label = format!("{} → {}", item.name, target.mount_label(mode.shared()));
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let (tx, events) = mpsc::sync_channel(8);
@@ -101,15 +144,9 @@ impl Mount {
             .name("quark-mount".into())
             .spawn(move || {
                 let run = || {
-                    let client = drive::connect()?;
-                    let mut child = cmd
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .map_err(|_| Error::Mount)?;
-                    let result = serve(
-                        &mut child,
+                    let client = drive::connect(webapi)?;
+                    run_helpers(
+                        commands,
                         client.as_ref(),
                         item,
                         &cancel,
@@ -117,15 +154,7 @@ impl Mount {
                         |event| {
                             let _ = tx.try_send(Ok(event));
                         },
-                    );
-                    // Dropping stdin tells both local and SSH helpers to unmount.
-                    let until = Instant::now() + Duration::from_secs(3);
-                    while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
-                        std::thread::sleep(POLL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    result
+                    )
                 };
                 let _ = tx.send(Err(run().err().unwrap_or(Error::Mount)));
             })
@@ -135,7 +164,8 @@ impl Mount {
             stop,
             events,
             ready: false,
-            writable,
+            mode,
+            webapi,
             label,
         })
     }
@@ -158,40 +188,101 @@ impl Mount {
     }
 }
 
-// One request at a time. Bound both queues, including when an SSH peer stops reading.
-fn serve(
-    child: &mut Child,
+// One lifetime for all helpers, including a partial spawn or handshake failure.
+fn run_helpers(
+    commands: Vec<Command>,
     drive: &dyn Drive,
     item: Entry,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
 ) -> Result<()> {
-    let output = child.stdout.take().ok_or(Error::Mount)?;
-    let input = child.stdin.take().ok_or(Error::Mount)?;
-    exchange(output, input, drive, item, stop, writable, report)
+    let mut children = Vec::new();
+    let result = (|| {
+        for mut cmd in commands {
+            if stop.load(Ordering::Acquire) {
+                return Err(Error::Interrupted);
+            }
+            children.push(
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| Error::Mount)?,
+            );
+        }
+        serve(&mut children, drive, item, stop, writable, report)
+    })();
+    // Closing stdin detaches each helper, including SSH. Bound the grace period.
+    let until = Instant::now() + Duration::from_secs(3);
+    for mut child in children {
+        drop(child.stdin.take());
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
+            std::thread::sleep(POLL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
-fn exchange(
-    mut output: impl Read + Send + 'static,
-    mut input: impl Write + Send + 'static,
+fn serve(
+    children: &mut [Child],
     drive: &dyn Drive,
     item: Entry,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
 ) -> Result<()> {
-    let (tx, rx) = mpsc::sync_channel(1);
+    let streams = children
+        .iter_mut()
+        .map(|child| {
+            Ok((
+                child.stdout.take().ok_or(Error::Mount)?,
+                child.stdin.take().ok_or(Error::Mount)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    exchange(streams, drive, item, stop, writable, report)
+}
+
+struct Peer {
+    handshake: Receiver<[u8; 4]>,
+    send: mpsc::SyncSender<Vec<u8>>,
+}
+
+type Request = (usize, [u8; 16], Vec<u8>);
+
+fn peer(
+    index: usize,
+    mut output: impl Read + Send + 'static,
+    mut input: impl Write + Send + 'static,
+    writable: bool,
+    tx: mpsc::SyncSender<Request>,
+    group_stop: Option<Arc<AtomicBool>>,
+) -> Result<Peer> {
+    let cancel_group = move || {
+        if let Some(stop) = &group_stop {
+            stop.store(true, Ordering::Release);
+        }
+    };
+    let reader_failed = cancel_group.clone();
+    let (hello, handshake) = mpsc::sync_channel(2);
     std::thread::Builder::new()
         .name("quark-read".into())
         .spawn(move || {
-            for len in [4, 4].into_iter().chain(std::iter::repeat(16)) {
-                let mut packet = [0u8; 16];
-                if output.read_exact(&mut packet[..len]).is_err() {
-                    break;
+            // EOF on either side also interrupts a pending cloud download.
+            for _ in 0..2 {
+                let mut word = [0; 4];
+                if output.read_exact(&mut word).is_err() || hello.send(word).is_err() {
+                    reader_failed();
+                    return;
                 }
+            }
+            let mut packet = [0u8; 16];
+            while output.read_exact(&mut packet).is_ok() {
                 let mut payload = Vec::new();
-                if len == 16 && packet[0] >> 4 != 0 {
+                if packet[0] >> 4 != 0 {
                     let count = u32::from_be_bytes(packet[12..].try_into().unwrap());
                     if !writable || count > CHUNK {
                         break;
@@ -201,10 +292,11 @@ fn exchange(
                         break;
                     }
                 }
-                if tx.send((packet, payload)).is_err() {
+                if tx.send((index, packet, payload)).is_err() {
                     break;
                 }
             }
+            reader_failed();
         })
         .map_err(|_| Error::Local)?;
     let (send, writes) = mpsc::sync_channel::<Vec<u8>>(1);
@@ -213,12 +305,17 @@ fn exchange(
         .spawn(move || {
             for frame in writes {
                 if input.write_all(&frame).and_then(|_| input.flush()).is_err() {
+                    cancel_group();
                     break;
                 }
             }
         })
         .map_err(|_| Error::Local)?;
-    let receive = |deadline: Option<Instant>| loop {
+    Ok(Peer { handshake, send })
+}
+
+fn receive<T>(rx: &Receiver<T>, stop: &AtomicBool, deadline: Option<Instant>) -> Result<T> {
+    loop {
         if stop.load(Ordering::Acquire) {
             return Err(Error::Interrupted);
         }
@@ -230,52 +327,101 @@ fn exchange(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err(Error::Mount),
         }
-    };
-    let handshake = || receive(Some(Instant::now() + Duration::from_secs(30)));
-    if &handshake()?.0[..4] != if writable { RW_HELLO } else { HELLO } {
+    }
+}
+
+// Independent pipes, one validated inventory and one lazy cache. Serialize cloud
+// requests and route each reply only to the helper that requested it.
+fn exchange(
+    streams: Vec<(impl Read + Send + 'static, impl Write + Send + 'static)>,
+    drive: &dyn Drive,
+    item: Entry,
+    stop: &Arc<AtomicBool>,
+    writable: bool,
+    report: impl Fn(Event),
+) -> Result<()> {
+    let paired_write = writable && streams.len() == 2;
+    if !(1..=2).contains(&streams.len()) {
         return Err(Error::Mount);
     }
+    let (tx, rx) = mpsc::sync_channel(streams.len());
+    let group_stop = (streams.len() == 2).then(|| stop.clone());
+    let peers = streams
+        .into_iter()
+        .enumerate()
+        .map(|(i, (output, input))| {
+            peer(i, output, input, writable, tx.clone(), group_stop.clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    drop(tx);
+    let handshake = |expected: &[u8; 4]| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for p in &peers {
+            if receive(&p.handshake, stop, Some(deadline)).as_ref() != Ok(expected) {
+                return Err(Error::Mount);
+            }
+        }
+        Ok(())
+    };
+    handshake(if paired_write {
+        SHARED_HELLO
+    } else if writable {
+        RW_HELLO
+    } else {
+        HELLO
+    })?;
     let (mut source, nodes) = Source::inventory(drive, item, stop)?;
     let mut manifest = serde_json::to_vec(&nodes).map_err(|_| Error::Protocol)?;
     manifest.push(b'\n');
-    send.try_send(manifest).map_err(|_| Error::Mount)?;
-    if &handshake()?.0[..4] != READY {
-        return Err(Error::Mount);
+    for p in &peers {
+        p.send
+            .try_send(manifest.clone())
+            .map_err(|_| Error::Mount)?;
     }
+    handshake(READY)?;
+    let mut shared = shared::Shared::default();
     report(Event::Ready);
     loop {
-        let (request, payload) = receive(None)?;
+        let (index, request, payload) = receive(&rx, stop, None)?;
         let mutation = request[0] >> 4 != 0;
-        let bytes = if mutation && writable {
+        let bytes = if mutation && paired_write {
+            shared.change(index, &mut source, drive, stop, request, &payload)
+        } else if mutation && writable {
             source.mutate(drive, stop, request, &payload)
         } else {
             source.read(drive, stop, request)
         };
-        if mutation && bytes.is_err() {
-            report(Event::Failed(source.draft_path(request)));
-        }
-        let mut frame = bytes
-            .as_ref()
-            .map_or(u32::MAX, |buf| buf.len() as u32)
-            .to_be_bytes()
-            .to_vec();
+        let size = match &bytes {
+            Ok(data) => data.len() as u32,
+            Err(Error::Busy) if paired_write => BUSY_FRAME,
+            Err(_) => {
+                if mutation && u32::from(request[0] >> 4) < store::SYNC {
+                    report(Event::Failed(source.draft_path(request)));
+                }
+                u32::MAX
+            }
+        };
+        let mut frame = size.to_be_bytes().to_vec();
         match bytes {
             Ok(data) => frame.extend_from_slice(&data),
             Err(Error::Protocol) if !mutation => return Err(Error::Protocol),
             Err(_) => (),
         }
-        send.try_send(frame).map_err(|_| Error::Mount)?;
+        peers[index]
+            .send
+            .try_send(frame)
+            .map_err(|_| Error::Mount)?;
     }
 }
 
-pub(crate) fn helper(writable: bool) -> std::io::Result<()> {
+pub(crate) fn helper(writable: bool, shared: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::run(writable)
+        linux::run(writable, shared)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = writable;
+        let _ = (writable, shared);
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }

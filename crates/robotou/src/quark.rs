@@ -1,6 +1,8 @@
 //! Quark Drive browser and recovery. The backend runs only on the client. Local and SSH
 //! copies use the Files pane's existing transfer and collision handling.
 mod drive;
+mod editor;
+pub(crate) mod files;
 mod history;
 #[cfg(feature = "quark-sandbox")]
 mod sandbox;
@@ -27,6 +29,12 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Error {
     Backend,
+    Busy,
+    Text,
+    Name,
+    WebSetup,
+    WebLogin,
+    WebRequest,
     Missing,
     Credentials,
     InvalidEnv,
@@ -53,6 +61,12 @@ enum Error {
 impl Error {
     fn text(self) -> &'static str {
         match self {
+            Self::Busy => tr("The other host is still writing this file."),
+            Self::Text => tr("Not UTF-8 text. Use Ctrl+S in the list to copy the file."),
+            Self::Name => tr("Choose a valid Quark file or folder name."),
+            Self::WebSetup => tr("Check ROBOTOU_QUARK_WEBAPI and the Python environment."),
+            Self::WebLogin => tr("Run python3 -m quarkpan login locally, then press F5."),
+            Self::WebRequest => tr("Quark WebAPI failed. Check the connection and press F5."),
             Self::Backend => tr("Quark backend unavailable. Check config.toml and build features."),
             Self::Missing => tr("An approved Quark app is required."),
             Self::InvalidEnv => tr("Fix ROBOTOU_QUARK_CLIENT_ID and restart robotou."),
@@ -145,12 +159,21 @@ impl Target {
                     .map(|link| link.generation())
     }
 
-    fn mount_label(&self) -> String {
+    fn can_share(&self) -> bool {
+        cfg!(target_os = "linux") && self.remote.as_ref().is_some_and(|h| !h.windows)
+    }
+
+    fn mount_label(&self, shared: bool) -> String {
         let host = self.remote.as_ref().map_or_else(
             || tr("Local").to_owned(),
             |h| format!("SSH · {}", h.destination),
         );
-        format!("{host} · {}", mount::LOCATION)
+        let both = if shared {
+            format!("{} + ", tr("Local"))
+        } else {
+            String::new()
+        };
+        format!("{both}{host} · {}", mount::LOCATION)
     }
 
     fn label(&self) -> String {
@@ -187,6 +210,10 @@ fn folder_path(folder: &Folder) -> String {
 enum Task {
     Qr(Option<Arc<robotou_quark_addon::QrApp>>),
     Open,
+    Path(String),
+    Edit(Entry),
+    Save(Folder, String, Option<Entry>, String),
+    Organize(Folder, Option<Entry>, String),
     Enroll(setup::Setup),
     List(Folder),
     Delete(Folder, Entry),
@@ -206,6 +233,8 @@ enum Response {
     Setup(Error),
     Listed(Folder, Vec<Entry>),
     Deleted(Entry),
+    Document(Option<(Folder, Vec<Entry>)>, Entry, String),
+    Saved(Option<Entry>, Entry),
     History(recovery::Page),
     More(recovery::Page),
     Preview(Option<Box<recovery::Original>>),
@@ -242,9 +271,12 @@ pub(crate) struct Picker {
     error: Option<Error>,
     confirm: Option<(Entry, Target)>,
     mounting: bool,
+    webapi: bool,
+    document: Option<Box<editor::Document>>,
+    naming: Option<editor::Naming>,
     deleting: Option<(Entry, usize)>,
     history: Option<History>,
-    attached: Option<(String, bool, bool)>,
+    attached: Option<(String, bool, mount::Mode)>,
     worker: Option<Worker>,
 }
 
@@ -257,60 +289,96 @@ impl std::fmt::Debug for Picker {
     }
 }
 
-fn sandbox_selected(text: &str) -> Result<bool> {
+#[derive(Debug, PartialEq, Eq)]
+enum Backend {
+    Native,
+    WebApi,
+    Sandbox,
+}
+
+fn backend(text: &str) -> Result<Backend> {
     let table = text.parse::<toml::Table>().map_err(|_| Error::Backend)?;
     let Some(addons) = table.get("addons") else {
-        return Ok(false);
+        return Ok(Backend::Native);
     };
     let Some(quark) = addons.as_table().ok_or(Error::Backend)?.get("quark") else {
-        return Ok(false);
+        return Ok(Backend::Native);
     };
     let Some(value) = quark.as_table().ok_or(Error::Backend)?.get("backend") else {
-        return Ok(false);
+        return Ok(Backend::Native);
     };
     match value.as_str() {
-        Some("native") => Ok(false),
-        Some("sandbox") => Ok(true),
+        Some("webapi") => Ok(Backend::WebApi),
+        Some("native") => Ok(Backend::Native),
+        Some("sandbox") => Ok(Backend::Sandbox),
         _ => Err(Error::Backend),
     }
+}
+
+pub(crate) fn configure(text: &str) {
+    drive::webapi::configure(
+        crate::addons::is_enabled("quark") && backend(text) == Ok(Backend::WebApi),
+    );
 }
 
 impl Picker {
     pub fn open(active: Option<&mount::Mount>) -> Self {
         if let Some(active) = active {
             return Self {
-                attached: Some((active.label.clone(), active.ready, active.writable)),
+                webapi: active.webapi,
+                attached: Some((active.label.clone(), active.ready, active.mode)),
                 ..Self::default()
             };
         }
         Self::configured(&crate::persist::user_config_text())
     }
 
+    pub(crate) fn path(path: String) -> Self {
+        let mut picker = Self::default();
+        match backend(&crate::persist::user_config_text()) {
+            Ok(backend @ (Backend::Native | Backend::WebApi)) => {
+                picker.webapi = backend == Backend::WebApi;
+                picker.start(Task::Path(path));
+            }
+            _ => picker.error = Some(Error::Backend),
+        }
+        picker
+    }
+
     fn configured(text: &str) -> Self {
         let mut picker = Self::default();
-        match sandbox_selected(text) {
-            Ok(false) => picker.start(Task::Open),
+        match backend(text) {
+            Ok(Backend::WebApi) => {
+                picker.webapi = true;
+                picker.start(Task::Open);
+            }
+            Ok(Backend::Native) => picker.start(Task::Open),
             #[cfg(feature = "quark-sandbox")]
-            Ok(true) => match robotou_core::config::data_dir() {
+            Ok(Backend::Sandbox) => match robotou_core::config::data_dir() {
                 Some(dir) => {
                     picker.demo = Some(Box::new(sandbox::Screen::new(dir.join("quark-sandbox"))))
                 }
                 None => picker.error = Some(Error::Backend),
             },
             #[cfg(not(feature = "quark-sandbox"))]
-            Ok(true) => picker.error = Some(Error::Backend),
+            Ok(Backend::Sandbox) => picker.error = Some(Error::Backend),
             Err(error) => picker.error = Some(error),
         }
         picker
     }
 
     fn start(&mut self, task: Task) {
+        let webapi = self.webapi;
+        if webapi && matches!(task, Task::Login | Task::Qr(_) | Task::Enroll(_)) {
+            self.error = Some(Error::Backend);
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();
         let restore_count = match &task {
             Task::Restore(_, backups) => backups.len(),
-            Task::Delete(..) => 1,
+            Task::Delete(..) | Task::Save(..) | Task::Organize(..) => 1,
             _ => 0,
         };
         let title = match &task {
@@ -321,7 +389,8 @@ impl Picker {
             Task::Delete(..) => tr("Moving to Robotou-Recovery…"),
             Task::Login | Task::Enroll(_) => tr("Complete Quark sign-in in your browser"),
             Task::List(_) | Task::Open => tr("Loading Quark Drive…"),
-            Task::Copy(..) => tr("Downloading from Quark Drive…"),
+            Task::Save(..) | Task::Organize(..) => tr("Saving to Quark Drive…"),
+            Task::Path(..) | Task::Edit(..) | Task::Copy(..) => tr("Downloading from Quark Drive…"),
         };
         self.confirm = None;
         self.mounting = false;
@@ -369,7 +438,7 @@ impl Picker {
                             let _ = tx.send(Ok(Response::LoginLink(None)));
                             (client, Task::List(Vec::new()))
                         }
-                        other => (drive::connect()?, other),
+                        other => (drive::connect(webapi)?, other),
                     };
                     let cli = client.as_mut();
                     let folder = match task {
@@ -381,6 +450,40 @@ impl Picker {
                             Vec::new()
                         }
                         Task::List(folder) => folder,
+                        Task::Path(path) => {
+                            let (folder, item) = files::resolve(cli, &path, &stop)?;
+                            if let Some(item) = item {
+                                let text = files::text(cli, &item, &stop)?;
+                                let id = folder.last().map_or("0", |v| v.0.as_str());
+                                let entries = cli.browse(
+                                    id,
+                                    &stop,
+                                    Instant::now() + Duration::from_secs(90),
+                                )?;
+                                return Ok(Response::Document(Some((folder, entries)), item, text));
+                            }
+                            folder
+                        }
+                        Task::Edit(item) => {
+                            let text = files::text(cli, &item, &stop)?;
+                            return Ok(Response::Document(None, item, text));
+                        }
+                        Task::Save(folder, name, old, text) => {
+                            let item = recovery::save(
+                                cli,
+                                &stop,
+                                &folder,
+                                &name,
+                                old.as_ref(),
+                                text.as_bytes(),
+                            )?;
+                            return Ok(Response::Saved(old, item));
+                        }
+                        Task::Organize(folder, old, name) => {
+                            let item =
+                                recovery::organize(cli, &stop, &folder, old.as_ref(), &name)?;
+                            return Ok(Response::Saved(old, item));
+                        }
                         Task::Delete(folder, item) => {
                             recovery::remove(cli, &stop, &folder, &item)?;
                             return Ok(Response::Deleted(item));
@@ -446,6 +549,15 @@ impl Picker {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.worker.is_some() || self.error.is_some() {
+            return;
+        }
+        if let Some(doc) = &mut self.document {
+            return doc.paste(text);
+        }
+        if let Some(form) = &mut self.naming {
+            return append_query(&mut form.value, text);
+        }
         #[cfg(feature = "quark-sandbox")]
         if self.demo.is_some() {
             return;
@@ -502,9 +614,15 @@ impl Picker {
         if let Some((item, _)) = &self.confirm {
             return item.name.clone();
         }
+        if let Some(form) = &self.naming {
+            return format!("{}  {}", tr("Name"), form.value);
+        }
         let folder = folder_path(&self.folder);
         if let Some(history) = &self.history {
             return history.header(&folder);
+        }
+        if self.webapi {
+            return format!("{}  /{folder}  {}", tr("WebAPI · read-write"), self.query);
         }
         format!("/{folder}  {}", self.query)
     }
@@ -523,15 +641,15 @@ impl Picker {
         if let Some(page) = &self.welcome {
             return page.rows();
         }
-        if let Some((_, ready, writable)) = &self.attached {
-            return vec![if *ready && *writable {
-                tr("Mounted read-write · F6 to unmount")
-            } else if *ready {
-                tr("Mounted read-only · F6 to unmount")
-            } else {
-                tr("Mounting… F6 to cancel")
-            }
-            .into()];
+        if let Some((_, ready, mode)) = &self.attached {
+            let status = match (*ready, mode) {
+                (false, _) => tr("Mounting… F6 to cancel"),
+                (true, mount::Mode::Read) => tr("Mounted read-only · F6 to unmount"),
+                (true, mount::Mode::Write) => tr("Mounted read-write · F6 to unmount"),
+                (true, mount::Mode::SharedWrite) => tr("Shared read-write · F6 to unmount both"),
+                (true, mount::Mode::Shared) => tr("Shared read-only · F6 to unmount both"),
+            };
+            return vec![status.into()];
         }
         if let Some(link) = &self.link {
             return link.rows();
@@ -557,17 +675,41 @@ impl Picker {
         if let Some(err) = self.error {
             return vec![err.text().into()];
         }
+        if let Some(form) = &self.naming {
+            return if form.old.is_some() {
+                vec![tr("Rename").into(), tr("Cancel").into()]
+            } else {
+                vec![
+                    tr("New file…").into(),
+                    tr("New folder…").into(),
+                    tr("Cancel").into(),
+                ]
+            };
+        }
         if let Some(history) = &self.history {
             return history.rows(&self.folder);
         }
         if let Some((_, target)) = &self.confirm {
             if self.mounting {
-                return vec![
-                    format!("{}  {}", tr("Mount read-only"), target.mount_label()),
-                    format!("{}  {}", tr("Mount read-write"), target.mount_label()),
-                    tr("Cancel").into(),
-                    tr("Writes change Quark. Deletes move items to Robotou-Recovery.").into(),
-                ];
+                let mut rows = mount::Mode::choices(target.can_share())
+                    .iter()
+                    .map(|&mode| {
+                        let title = match mode {
+                            mount::Mode::Read => tr("Mount read-only"),
+                            mount::Mode::Write => tr("Mount read-write"),
+                            mount::Mode::Shared => tr("Share read-only"),
+                            mount::Mode::SharedWrite => tr("Share read-write"),
+                        };
+                        format!("{title}  {}", target.mount_label(mode.shared()))
+                    })
+                    .collect::<Vec<_>>();
+                rows.push(tr("Cancel").into());
+                {
+                    rows.push(
+                        tr("Writes change Quark. Deletes move items to Robotou-Recovery.").into(),
+                    );
+                }
+                return rows;
             }
             return vec![
                 format!("{}  {}", tr("Copy to"), target.label()),
@@ -575,6 +717,9 @@ impl Picker {
             ];
         }
         if self.matches.is_empty() {
+            if self.webapi && self.query.is_empty() {
+                return vec![tr("Empty folder · n to create").into()];
+            }
             return vec![tr("No matching files").into()];
         }
         self.matches
@@ -632,6 +777,12 @@ impl Picker {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.error.is_some() {
+            if self.document.is_some() || self.naming.is_some() {
+                return vec![("Esc", "back")];
+            }
+            if self.webapi {
+                return vec![("F5", "refresh"), ("Esc", "back")];
+            }
             return vec![
                 ("F5", "refresh"),
                 ("Ctrl+L", "Quark sign-in"),
@@ -640,6 +791,27 @@ impl Picker {
         }
         if let Some(history) = &self.history {
             return history.keys();
+        }
+        if let Some(doc) = &self.document {
+            return doc.keys();
+        }
+        if self.naming.is_some() {
+            return vec![("Tab", "choose"), ("Enter", "confirm"), ("Esc", "cancel")];
+        }
+        if self.webapi {
+            return vec![
+                ("Enter", "open"),
+                ("n", "New file…"),
+                ("F2", "Rename"),
+                ("Ctrl+S", "copy selection"),
+                ("F6", "mount folder"),
+                ("Delete", "Move to Robotou-Recovery"),
+                ("Ctrl+R", "Quark recovery"),
+                ("Backspace", "parent"),
+                ("F5", "refresh"),
+                ("type", "filter"),
+                ("Esc", "close"),
+            ];
         }
         vec![
             ("Enter", "open / copy"),
@@ -656,7 +828,7 @@ impl Picker {
     }
 
     pub fn restoring(&self) -> bool {
-        self.worker.as_ref().is_some_and(|w| w.restore_count > 0)
+        self.document.is_some() || self.worker.as_ref().is_some_and(|w| w.restore_count > 0)
     }
 
     pub fn cursor(&self) -> usize {
@@ -672,6 +844,8 @@ impl Picker {
             0
         } else if let Some(history) = &self.history {
             history.cursor()
+        } else if let Some(form) = &self.naming {
+            usize::from(form.folder)
         } else {
             self.selected
         }
@@ -694,9 +868,9 @@ impl Picker {
             }
             let len = if self.deleting.is_some() {
                 2
-            } else if self.confirm.is_some() {
+            } else if let Some((_, target)) = &self.confirm {
                 if self.mounting {
-                    3
+                    mount::Mode::choices(target.can_share()).len() + 1
                 } else {
                     2
                 }
@@ -708,7 +882,9 @@ impl Picker {
     }
 
     pub(crate) fn can_delete(&self, index: usize) -> bool {
-        self.setup.is_none()
+        self.document.is_none()
+            && self.naming.is_none()
+            && self.setup.is_none()
             && self.welcome.is_none()
             && self.worker.is_none()
             && self.attached.is_none()
@@ -736,6 +912,30 @@ impl Picker {
             }
             return Some(false);
         }
+        if let Some((_, target)) = &self.confirm {
+            let cancel = if self.mounting {
+                mount::Mode::choices(target.can_share()).len()
+            } else {
+                1
+            };
+            if clicks != 1 || row > cancel {
+                return Some(false);
+            }
+            self.choose(row);
+            return Some(true);
+        }
+        if let Some(form) = &mut self.naming {
+            if clicks != 1 || self.worker.is_some() || self.error.is_some() {
+                return Some(false);
+            }
+            let cancel = if form.old.is_some() { 1 } else { 2 };
+            if row == cancel {
+                self.naming = None;
+                return Some(false);
+            }
+            form.folder = row == 1;
+            return Some(true);
+        }
         let page = self.welcome.as_mut()?;
         if clicks == 1 && row < 3 {
             page.choose(row);
@@ -755,6 +955,18 @@ impl Picker {
         #[cfg(feature = "quark-sandbox")]
         if let Some(screen) = &mut self.demo {
             return screen.key(key);
+        }
+        if (self.document.is_some() || self.naming.is_some()) && self.worker.is_none() {
+            if self.error.is_some() {
+                if once && key.code == KeyCode::Esc {
+                    self.error = None;
+                }
+            } else if self.document.is_some() {
+                self.document_key(key);
+            } else {
+                self.name_key(key);
+            }
+            return false;
         }
         if self.error == Some(Error::Backend) {
             return once && key.code == KeyCode::Esc;
@@ -878,6 +1090,9 @@ impl Picker {
         if self.worker.is_some() {
             return false;
         }
+        if self.webapi && robotou_core::keymap::control(&key, 'l') {
+            return false;
+        }
         if self.error.is_some() && self.history.is_some() {
             if key.code == KeyCode::F(5) && once {
                 self.load_history(app);
@@ -924,26 +1139,48 @@ impl Picker {
                 KeyCode::End => self.choose(usize::MAX),
                 KeyCode::Enter if once && self.confirm.is_some() => {
                     let (entry, target) = self.confirm.take().unwrap();
-                    if self.selected == 0 || (self.mounting && self.selected == 1) {
-                        if Target::current(app).as_ref() == Ok(&target) {
-                            if self.mounting {
-                                match mount::Mount::start(app, entry, target, self.selected == 1) {
-                                    Ok(active) => {
-                                        app.quark_mount = Some(active);
-                                        *self = Self::open(app.quark_mount.as_ref());
-                                    }
-                                    Err(err) => self.error = Some(err),
+                    let mounting = std::mem::take(&mut self.mounting);
+                    let mode = mount::Mode::choices(target.can_share())
+                        .get(self.selected)
+                        .copied();
+                    if (mounting && mode.is_some()) || (!mounting && self.selected == 0) {
+                        if Target::current(app).as_ref() != Ok(&target) {
+                            self.error = Some(Error::Destination);
+                        } else if !mounting {
+                            self.start(Task::Copy(entry, target));
+                        } else if let Some(mode) = mode {
+                            match mount::Mount::start(app, entry, target, mode, self.webapi) {
+                                Ok(active) => {
+                                    app.quark_mount = Some(active);
+                                    *self = Self::open(app.quark_mount.as_ref());
                                 }
-                            } else {
-                                self.start(Task::Copy(entry, target))
+                                Err(err) => self.error = Some(err),
                             }
-                        } else {
-                            self.error = Some(Error::Destination)
                         }
                     }
                     self.selected = 0;
                 }
                 _ if self.confirm.is_some() => (),
+                KeyCode::Char('n') | KeyCode::F(2)
+                    if self.webapi
+                        && once
+                        && key.modifiers.is_empty()
+                        && (self.query.is_empty() || key.code == KeyCode::F(2)) =>
+                {
+                    let old = if key.code == KeyCode::F(2) {
+                        let Some(i) = self.matches.get(self.selected) else {
+                            return false;
+                        };
+                        Some(self.entries[*i].clone())
+                    } else {
+                        None
+                    };
+                    self.naming = Some(editor::Naming {
+                        value: old.as_ref().map_or_else(String::new, |e| e.name.clone()),
+                        old,
+                        folder: false,
+                    });
+                }
                 KeyCode::Delete
                     if once && key.modifiers.is_empty() && self.can_delete(self.selected) =>
                 {
@@ -974,6 +1211,8 @@ impl Picker {
                         let item = self.entries[*index].clone();
                         if !item.dir && key.code == KeyCode::F(6) {
                             self.error = Some(Error::Folder);
+                        } else if !item.dir && self.webapi && key.code == KeyCode::Enter {
+                            self.start(Task::Edit(item));
                         } else if item.dir && key.code == KeyCode::Enter {
                             let mut folder = self.folder.clone();
                             folder.push((item.id, item.name));
@@ -1224,6 +1463,25 @@ impl App {
                     state.filter();
                 }
                 self.notify(message);
+            }
+            Ok(Response::Document(folder, item, text)) => {
+                if let Some((folder, entries)) = folder {
+                    state.folder = folder;
+                    state.entries = entries;
+                    state.filter();
+                }
+                state.document = Some(editor::Document::new(item.name.clone(), Some(item), &text));
+            }
+            Ok(Response::Saved(old, item)) => {
+                state
+                    .entries
+                    .retain(|v| !old.as_ref().is_some_and(|e| e.id == v.id) && v.id != item.id);
+                state.entries.insert(0, item);
+                state.document = None;
+                state.naming = None;
+                state.query.clear();
+                state.filter();
+                self.notify(tr("Saved to Quark Drive"));
             }
             Ok(Response::Deleted(item)) => {
                 let cursor = state.selected;

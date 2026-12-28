@@ -1287,6 +1287,34 @@ Quark Drive is hidden by default. Turn it on in **Settings → Advanced features
 set `enabled = true` under `[addons.quark]` and restart. Explicit choices survive upgrades.
 Unmount before switching it off.
 
+**Optional yapp WebAPI backend (experimental, read-write).** Use a trusted local copy of
+`yapp/quark-webapi` with the dependencies in its `requirements.txt` installed.
+Set `enabled = true` and `backend = "webapi"` under `[addons.quark]` in your user config.
+From the robotou source root, sign in locally with the Quark app, then launch robotou.
+
+```sh
+export ROBOTOU_QUARK_WEBAPI="$(realpath ../yapp/quark-webapi)"
+export ROBOTOU_QUARK_PYTHON="$(command -v python3)"
+(cd "$ROBOTOU_QUARK_WEBAPI" && "$ROBOTOU_QUARK_PYTHON" -m quarkpan login)
+./target/debug/robotou
+```
+
+Keep these variables set when launching robotou. The interpreter defaults to `python3`.
+To use a virtual environment, specify its interpreter's absolute path.
+The unofficial Python client manages sign-in locally. Never copy its login files to the SSH host.
+While enabled, the client checks membership after five idle minutes. Disabling the add-on
+or exiting stops keepalive. If authorization expires, repeat the local login and press F5.
+
+**In-app access with WebAPI.** Local and SSH workspaces use the same drive on the client.
+Open **File → Quark Drive** or run `open quark:/docs/note.txt`. No system mount is required.
+Enter opens folders and UTF-8 files up to 2 MiB. In the editor, Ctrl+S saves to Quark and
+Esc goes back, asking before discarding changes. Saving checks the original revision and
+moves the old file to `Robotou-Recovery`. On conflict the draft stays open. Copy your edits
+before reopening the latest version. In the list, press n to create, Tab to switch between
+a file and a folder, Enter to confirm, F2 to rename and F5 to refresh. Ctrl+S in the list
+copies the selection to the workspace. Delete and Ctrl+R use recovery as described below.
+Plugins can also use [Quark paths](#quark-plugin-files).
+
 **Sign in by QR code (experimental).** Choose **File → Quark Drive → Register a QR app**.
 This requires an application approved by Quark for agent authorization. An administrator
 can choose **Register a QR app** to enter the application's ID, signing key and registered
@@ -1345,7 +1373,13 @@ Each copy is limited to 256 MiB, 512 entries including the selection and 32 leve
 below it. Each listing can contain up to 20,000 entries and 16 MiB of metadata.
 
 **Linux mount.** Select a folder in the Quark browser and press F6. Read-only is selected
-by default. Press Down to select **Mount read-write**. Check the host and press Enter.
+by default. Choose **Mount read-write** to edit on the current host. In an SSH workspace,
+choose **Share read-write** or **Share read-only** to
+mount on both the local machine and this SSH host. Check the destination and press Enter.
+Both Linux systems must meet the requirements below. Both use the same folder listing and
+client cache. F6 unmounts both together. If either helper disconnects, both mounts end.
+Only one host can hold a writer for a given file at a time. Close the writer before
+editing from the other host. Remount after changes from in-app tools or external clients.
 Once mounted, open `~/Robotou-Quark` on that host from any program.
 Esc hides the status window. Reopen Quark Drive and press F6 to unmount or Enter to browse.
 The target user needs access to `/dev/fuse` and a FUSE mount helper. The mount point is
@@ -4692,6 +4726,29 @@ same requests work in a remote workspace, where they go to the host:
 | `files/write {path, text}` | `{}` | `write-files` |
 | `editor/edit {path, old, new}` | `{}`: `old` must occur once | `write-files` |
 | `process/run {command, timeout_secs?}` | `{ok, text}`: runs out of sight in the workspace's folder | `run`, or `run:<program>` for that program alone, with no `;`, `&`, `\|`, `$`, `<`, `>` and the like (a program such as `git` can itself start others, so this is no sandbox) |
+
+<a id="quark-plugin-files"></a>
+
+**Quark plugin files.** With the add-on enabled, use `quark:/` paths from either workspace.
+These requests run on the client. Give each request a unique JSON-RPC id. Request the
+necessary drive-wide permissions in `plugin.toml` and enable the plugin again after changes.
+Workspace file permissions alone grant no access through this API.
+
+| Request | Answer | Needs |
+| --- | --- | --- |
+| `files/list {"dir":"quark:/docs"}` | `{entries}` with a trailing slash for folders | `quark-read` |
+| `files/read {"path":"quark:/docs/note.txt"}` | `{text, version}` | `quark-read` |
+| `files/write {"path":"quark:/docs/note.txt","text":"hello"}` | `{version}` on creation | `quark-write` |
+
+To replace a file, include the last returned `version` in the write parameters.
+Stale versions fail. Omitting the version creates a new file only. For binary files,
+read with `"encoding":"base64"` and use `base64` in place of `text` in both directions.
+The limit is 2 MiB per file before encoding. Use only trusted plugins.
+
+Built-in panes use `ctx.open_file("quark:/docs/note.txt")` for interactive editing.
+For programmatic access call `ctx.quark_files("files/read", json!({"path":"quark:/docs/note.txt"}))`
+and poll the returned handle's `rx.try_recv()` from the pane tick. Keep the handle until
+completion. Listing and saving use the same methods and parameters as the plugin table.
 
 A plugin that lists `events = ["saved", "changed", "workspace"]` in `plugin.toml` is told of
 them, and started on the first one: `event/saved {path}` (a file saved in the editor),

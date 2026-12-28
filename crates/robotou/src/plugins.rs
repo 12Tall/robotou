@@ -123,6 +123,8 @@ pub struct Plugins {
     mcp_problem: Option<String>,
     /// The MCP server `mcp test` is trying, and its tools or what went wrong.
     testing: Option<(String, Receiver<McpTools>)>,
+    /// Drive operations handled on the client in all workspaces.
+    quark: Vec<QuarkRequest>,
     /// Plugins' requests made with the agent's tools, by their chat id.
     pub(crate) waiting: HashMap<u64, crate::plugin_requests::Waiting>,
     /// The last of those chat ids, from [`crate::plugin_requests::PLUGIN_CHAT`].
@@ -241,6 +243,7 @@ impl Plugins {
 
     /// Stops every plugin and MCP server (robotou is quitting).
     pub fn stop_all(&mut self) {
+        self.quark.clear();
         let keys: Vec<String> = self.running.keys().cloned().collect();
         for key in keys {
             self.stop(&key);
@@ -555,6 +558,12 @@ fn settings_from_toml(text: &str) -> HashMap<String, Value> {
         .collect()
 }
 
+struct QuarkRequest {
+    key: String,
+    id: Value,
+    pending: robotou_core::quark_files::Pending,
+}
+
 impl App {
     /// Finds the plugins and adds the commands of the enabled ones (at start).
     pub(crate) fn load_plugins(&mut self, plugins: Plugins) {
@@ -578,6 +587,7 @@ impl App {
     /// What runs as `key` is gone: its requests still being made, and its open `ui/pick`, are
     /// answered to no one (a program started again would get answers it never asked for).
     fn forget_requests(&mut self, key: &str) {
+        self.plugins.quark.retain(|job| job.key != key);
         self.plugins.waiting.retain(|_, w| w.key != key);
         if self.plugins.picking.as_ref().is_some_and(|p| p.key == key) {
             self.plugins.picking = None;
@@ -1304,7 +1314,7 @@ impl App {
             self.plugin_workspace_changed();
             self.pick_closed();
         }
-        let mut changed = self.poll_mcp_test();
+        let mut changed = self.poll_mcp_test() | self.poll_quark_requests();
         let names: Vec<String> = self.plugins.running.keys().cloned().collect();
         for name in names {
             for _ in 0..MESSAGES_PER_TICK {
@@ -1477,6 +1487,74 @@ impl App {
         }
     }
 
+    fn quark_request(
+        &mut self,
+        name: &str,
+        id: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> Option<Result<Value, String>> {
+        use robotou_plugin::Permission;
+        let required = match method {
+            "files/read" | "files/list" => Permission::QuarkRead,
+            "files/write" => Permission::QuarkWrite,
+            _ => return Some(Err("Unsupported quark:/ operation".into())),
+        };
+        if !self.plugins.manifest(name).is_some_and(|(m, _)| {
+            self.plugins.standing(m) == Standing::Enabled && m.permissions.contains(&required)
+        }) {
+            return Some(Err(format!(
+                "{method} needs the permission {} (plugin.toml)",
+                required.as_text()
+            )));
+        }
+        let Some(id) = id.filter(|v| v.is_number() || v.is_string()) else {
+            return Some(Err("Quark requests require an id".into()));
+        };
+        if self.plugins.quark.len() >= 8
+            || self
+                .plugins
+                .quark
+                .iter()
+                .any(|p| p.key == name && p.id == id)
+        {
+            return Some(Err("Quark request already pending or queue full".into()));
+        }
+        let (op, pending) = robotou_core::quark_files::Operation::new(method, params.clone());
+        crate::quark::files::submit(op);
+        self.plugins.quark.push(QuarkRequest {
+            key: name.into(),
+            id,
+            pending,
+        });
+        None
+    }
+
+    fn poll_quark_requests(&mut self) -> bool {
+        if self.plugins.quark.is_empty() {
+            return false;
+        }
+        let enabled = crate::addons::is_enabled("quark");
+        let mut changed = false;
+        for i in (0..self.plugins.quark.len()).rev() {
+            let result = if enabled {
+                match self.plugins.quark[i].pending.rx.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Empty) => continue,
+                    Err(_) => Err("Quark worker stopped".into()),
+                }
+            } else {
+                Err(t!("Quark Drive is disabled."))
+            };
+            let job = self.plugins.quark.swap_remove(i);
+            if let Some(running) = self.plugins.running.get_mut(&job.key) {
+                let _ = running.plugin.respond(job.id.clone(), result);
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// What a plugin asked robotou.
     fn plugin_request(
         &mut self,
@@ -1485,6 +1563,25 @@ impl App {
         method: &str,
         params: &Value,
     ) -> Option<Result<Value, String>> {
+        let field = if matches!(method, "files/list" | "files/search") {
+            "dir"
+        } else {
+            "path"
+        };
+        if matches!(
+            method,
+            "files/read"
+                | "files/write"
+                | "files/list"
+                | "files/search"
+                | "editor/open"
+                | "editor/edit"
+        ) && params[field]
+            .as_str()
+            .is_some_and(|p| p.starts_with("quark:"))
+        {
+            return self.quark_request(name, id, method, params);
+        }
         match method {
             "ui/notify" | "ui/show" => Some(self.plugin_ui_request(name, method, params)),
             "ui/pick" => self.plugin_pick(name, id, params),

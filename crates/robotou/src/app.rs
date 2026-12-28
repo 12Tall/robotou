@@ -2269,6 +2269,7 @@ impl App {
                 Request::CancelTransfer(job) => self.cancel_transfer(job),
                 Request::TransferConflictReply(reply) => self.answer_transfer_conflict(reply),
                 Request::OpenFile(path) => self.open_file(path),
+                Request::QuarkFiles(op) => crate::quark::files::submit(op),
                 Request::FileSaved(path) => {
                     self.remote_file_saved(&path);
                     self.plugin_file_saved(&path);
@@ -2444,6 +2445,17 @@ impl App {
     /// had focus last (or the first editor there) and focuses it. Relative paths are taken
     /// from the files root.
     pub fn open_file(&mut self, path: PathBuf) {
+        if let Some(path) = path
+            .to_str()
+            .filter(|s| s.starts_with(crate::quark::files::PREFIX))
+        {
+            if !crate::addons::is_enabled("quark") {
+                self.notify(t!("Quark Drive is disabled."));
+            } else if !matches!(&self.mode, Mode::Quark(state) if state.restoring()) {
+                self.mode = Mode::Quark(Box::new(crate::quark::Picker::path(path.to_owned())));
+            }
+            return;
+        }
         let path = if path.is_absolute() {
             path
         } else {
@@ -3928,6 +3940,7 @@ impl App {
                             }
                             crate::addons::set_runtime_enabled(&id, false)
                                 .map_err(anyhow::Error::msg)?;
+                            crate::quark::configure(text);
                         }
                     } else if enabled
                         && matches!(id.as_str(), "todo" | "calendar" | "memo" | "contacts")

@@ -17215,6 +17215,11 @@ fn quark_staged_folder_goes_to_the_open_ssh_workspace_only() {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn quark_workspace() -> App {
+    test_workspace("quark-mount-picker").1
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn with_quark_ssh_fixture(test: impl FnOnce(robotou_remote::OpenSsh, &std::path::Path)) {
     let host = OutageSshd::start();
     test(host.ssh(), &host.home);

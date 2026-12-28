@@ -808,3 +808,19 @@ fn mcp_test_tries_a_server_as_config_toml_has_it_now() {
         .unwrap_err();
     assert!(err.to_string().contains("no MCP server named other"));
 }
+
+#[test]
+fn quark_paths_need_explicit_permissions_even_with_workspace_file_access() {
+    let (mut app, _home) = app_with("works", "");
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.answer_confirm(true);
+    ask(&mut app, "works", "files/list", json!({"dir":"quark:/"}));
+    wait_status(&mut app, "quark-read");
+    ask(
+        &mut app,
+        "works",
+        "files/write",
+        json!({"path":"quark:/test","text":"x"}),
+    );
+    wait_status(&mut app, "quark-write");
+}

@@ -6,6 +6,8 @@ use super::*;
 use crate::quark::drive::{normal_name, Change, MAX_COPY, MAX_ITEMS};
 use std::time::SystemTime;
 
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) const RECOVERY: &str = "Robotou-Recovery";
 pub(super) const CREATE: u32 = 1;
 pub(super) const WRITE: u32 = 2;
@@ -15,9 +17,12 @@ pub(super) const UNLINK: u32 = 5;
 pub(super) const MKDIR: u32 = 6;
 pub(super) const RMDIR: u32 = 7;
 pub(super) const RENAME: u32 = 8;
+pub(super) const SYNC: u32 = 9;
+pub(super) const ACQUIRE: u32 = 10;
+pub(super) const RELEASE: u32 = 11;
 pub(super) const MASK: u32 = (1 << 28) - 1;
 
-pub(super) fn writable_name(name: &str) -> bool {
+pub(in crate::quark) fn writable_name(name: &str) -> bool {
     normal_name(name)
         && !name.eq_ignore_ascii_case(RECOVERY)
         && !name.contains(['*', '?', '"', '|', '<', '>'])
@@ -257,6 +262,24 @@ impl Cloud<'_> {
 }
 
 impl Source {
+    pub(super) fn is_file(&self, ino: u32) -> bool {
+        self.index(ino).is_ok_and(|i| !self.files[i].original.dir)
+    }
+
+    pub(super) fn snapshot(&self, generation: u64) -> Result<Vec<u8>> {
+        let nodes: Vec<_> = self
+            .files
+            .iter()
+            .map(|slot| Node {
+                parent: if slot.removed { 0 } else { slot.parent },
+                name: slot.original.name.clone(),
+                size: slot.size,
+                dir: slot.original.dir,
+            })
+            .collect();
+        serde_json::to_vec(&(generation, nodes)).map_err(|_| Error::Protocol)
+    }
+
     pub(super) fn inventory(
         drive: &dyn Drive,
         root: Entry,
@@ -569,6 +592,7 @@ impl Source {
         req: [u8; 16],
         payload: &[u8],
     ) -> Result<Vec<u8>> {
+        let _guard = WRITE_LOCK.lock().map_err(|_| Error::Write)?;
         let (tag, offset, len) = fields(&req);
         let ino = tag & MASK;
         let op = tag >> 28;

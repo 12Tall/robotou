@@ -145,18 +145,73 @@ pub fn deletable(path: &Path, item: &Entry) -> bool {
     destination(path).is_ok() && writable_name(&item.name)
 }
 
-/// The picker moves a selected folder as a unit. Mount rmdir and old archives
-/// retain their empty-directory invariant. No recursive delete API is needed.
-pub fn remove(drive: &dyn Drive, stop: &AtomicBool, path: &Path, item: &Entry) -> Result<()> {
-    let target = destination(path)?;
-    if !writable_name(&item.name) {
-        return Err(Error::RecoveryFolder);
+/// The browser, embedded editor and plugin file API share the mount's staged
+/// replacement and recovery protocol. Missing revision means create only.
+pub fn save(
+    drive: &dyn Drive,
+    stop: &AtomicBool,
+    path: &Path,
+    name: &str,
+    old: Option<&Entry>,
+    bytes: &[u8],
+) -> Result<Entry> {
+    let parent = destination(path)?;
+    if !writable_name(name) || old.is_some_and(|e| e.name != name || e.dir) {
+        return Err(Error::Name);
     }
+    let size = bytes.len() as u64;
+    if size > MAX_COPY {
+        return Err(Error::Limit);
+    }
+    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let cloud = Cloud {
+        drive,
+        stop,
+        end: Instant::now() + Duration::from_secs(600),
+    };
+    verify_path(&cloud, path)?;
+    let temp = drive::private_dir()?;
+    let source = temp.path().join(name);
+    std::fs::write(&source, bytes).map_err(|_| Error::Local)?;
+    let staged = Staged { temp, source };
+    if let Some(item) = old {
+        let directory = Directory {
+            root: parent.to_owned(),
+            descendants: Vec::new(),
+        };
+        cloud
+            .archive(&directory, item, Replacement::Upload(&staged, size))?
+            .ok_or(Error::Write)
+    } else {
+        cloud.apply(parent, name, Change::Upload(&staged.source), false, size)
+    }
+}
+
+pub fn organize(
+    drive: &dyn Drive,
+    stop: &AtomicBool,
+    path: &Path,
+    old: Option<&Entry>,
+    name: &str,
+) -> Result<Entry> {
+    let parent = destination(path)?;
+    if !writable_name(name) || old.is_some_and(|e| !writable_name(&e.name)) {
+        return Err(Error::Name);
+    }
+    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
     let cloud = Cloud {
         drive,
         stop,
         end: Instant::now() + Duration::from_secs(180),
     };
+    verify_path(&cloud, path)?;
+    match old {
+        Some(item) => cloud.transfer(parent, item, parent, name),
+        None => cloud.folder(parent, name),
+    }
+}
+
+fn verify_path<'a>(cloud: &Cloud<'_>, path: &'a Path) -> Result<HashSet<&'a str>> {
     let mut parent = "0";
     let mut ids = HashSet::from([parent]);
     for (id, name) in path {
@@ -169,6 +224,23 @@ pub fn remove(drive: &dyn Drive, stop: &AtomicBool, path: &Path, item: &Entry) -
         }
         parent = id;
     }
+    Ok(ids)
+}
+
+/// The picker moves a selected folder as a unit. Mount rmdir and old archives
+/// retain their empty-directory invariant. No recursive delete API is needed.
+pub fn remove(drive: &dyn Drive, stop: &AtomicBool, path: &Path, item: &Entry) -> Result<()> {
+    let target = destination(path)?;
+    if !writable_name(&item.name) {
+        return Err(Error::RecoveryFolder);
+    }
+    let cloud = Cloud {
+        drive,
+        stop,
+        end: Instant::now() + Duration::from_secs(180),
+    };
+    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let mut ids = verify_path(&cloud, path)?;
     if !ids.insert(&item.id) || cloud.find(target, &item.name)?.as_ref() != Some(item) {
         return Err(Error::Changed);
     }
@@ -391,6 +463,7 @@ pub fn restore_selection(
     if backups.is_empty() || backups.len() > PAGE_SIZE {
         return Err(Error::Limit);
     }
+    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
     let mut outcome = Outcome {
         restored: Vec::new(),
         error: None,
