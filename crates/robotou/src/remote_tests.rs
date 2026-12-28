@@ -17221,8 +17221,17 @@ pub(crate) fn quark_workspace() -> App {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn with_quark_ssh_fixture(test: impl FnOnce(robotou_remote::OpenSsh, &std::path::Path)) {
+    with_quark_ssh_outage(|ssh, home, _, _| test(ssh, home));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_quark_ssh_outage(
+    test: impl FnOnce(robotou_remote::OpenSsh, &std::path::Path, &dyn Fn(), &dyn Fn()),
+) {
     let host = OutageSshd::start();
-    test(host.ssh(), &host.home);
+    test(host.ssh(), &host.home, &|| host.relay.cut(), &|| {
+        host.relay.mend()
+    });
 }
 
 #[test]

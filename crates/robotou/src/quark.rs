@@ -53,6 +53,7 @@ enum Error {
     MountBusy,
     MountSession,
     MountDisconnected,
+    MountInvisible,
     Folder,
     Write,
     RecoveryFolder,
@@ -103,6 +104,7 @@ impl Error {
             Self::MountBusy => tr(".drive is already mounted or in use. Close the other mount first."),
             Self::MountSession => tr("FUSE did not start. Check fusermount3 and mount permissions on the host."),
             Self::MountDisconnected => tr("The workspace mount disconnected."),
+            Self::MountInvisible => tr("The workspace cannot access .drive. Check the workspace path and permissions."),
             Self::Destination => {
                 tr("Workspace or destination changed. Select a folder and try again.")
             }
@@ -949,7 +951,7 @@ impl Picker {
         {
             *self = Self::open(app.quark_mount.as_ref());
         } else if key.code == KeyCode::F(5) && once && self.confirm.is_none() {
-            app.quark_workspace.retry_failed();
+            app.quark_workspace.refresh_mount();
             self.start(Task::List(self.folder.clone()));
         } else if self.error.is_none() {
             match key.code {
@@ -1097,6 +1099,8 @@ impl App {
             return false;
         };
         let event = active.poll(self);
+        let location = matches!(event, Ok(Some(mount::Event::Ready)))
+            .then(|| active.target.mount_label(active.mode.shared()));
         if event.is_ok() {
             self.quark_mount = Some(active);
         }
@@ -1124,12 +1128,14 @@ impl App {
                 return true;
             }
         }
-        self.notify(
-            event
-                .err()
-                .map_or_else(|| tr("Quark Drive mounted"), Error::text)
-                .to_owned(),
-        );
+        match event {
+            Err(error) => self.notify(error.text().to_owned()),
+            Ok(_) => self.notify(format!(
+                "{} · {}",
+                tr("Quark Drive mounted"),
+                location.unwrap_or_default().replace(char::is_control, "�")
+            )),
+        }
         true
     }
 

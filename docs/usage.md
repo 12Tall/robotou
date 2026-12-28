@@ -1354,6 +1354,13 @@ active workspace. The rest of your workspace stays local. In SSH workspaces
 the mount is on the host. **Workspaces with the same directory name share files**.
 Connect only to trusted hosts. The Linux FUSE and SSH requirements below apply.
 
+Check the Quark Drive window title for the mount state, host and path. The
+Files root determines the location. Changing directories in a terminal leaves
+it unchanged. Automatic SSH mounts use the same server connection as Files.
+Robotou verifies the directory through Files and checks for FUSE with
+`stat -f -c %t` on the host. Keep `/usr/bin/setsid` (util-linux) available
+so the helper can detach on SSH connection loss.
+
 Apps and plugins can access `.drive` with ordinary workspace file permissions.
 To keep the mount and compatibility link out of Git, add `/.drive` and
 `/.robotou-quark-*/` to the project's root `.gitignore`.
@@ -1370,7 +1377,8 @@ Disable **Settings → Add-ons → Mount Quark Drive at .drive** or set
 Changing workspaces or disabling the plugin detaches the automatic mount.
 Robotou leaves a nonempty directory or symlink alone. If mounting fails,
 fix the reported issue and press **F5** in the Quark file list to retry.
-F5 leaves a healthy mount alone. Toggle the setting off and on to refresh
+F5 checks that the workspace can still open the directory and keeps a healthy
+mount attached. Toggle the setting off and on to refresh
 the snapshot after changes from outside the mount. Turn off the setting
 before moving, renaming or removing the mounted root or its parent.
 

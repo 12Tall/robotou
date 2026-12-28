@@ -653,21 +653,36 @@ fn quark_real_workspace_drive_legacy_ssh_uses_private_mount_and_removes_link() {
 
 fn exercise_workspace_mount(legacy: bool) {
     use super::super::store::tests::Memory;
-    use super::super::{run_helpers, workspace_command, Event, Root};
+    use super::super::{run_helpers, Event, Helpers, Root};
+    use crate::quark::workspace::check_mount;
     let project = "工作区 $demo 'one'";
     let cloud = Arc::new(Memory::default());
     let tmp = tempfile::tempdir().unwrap();
-    let exercise = |cmd, base: &Path, first: bool| {
+    let exercise = |helpers: Helpers, base: &Path, first: bool| {
         let workspace = base.join(project);
         fs::create_dir(&workspace).unwrap();
         let point = workspace.join(".drive");
+        let client = match &helpers {
+            Helpers::Commands(_) => None,
+            Helpers::Workspace(client) => Some(client.clone()),
+        };
+        assert_eq!(
+            check_mount(client.as_ref(), &workspace),
+            Err(Error::MountInvisible)
+        );
+        fs::create_dir(&point).unwrap();
+        assert_eq!(
+            check_mount(client.as_ref(), &workspace),
+            Err(Error::MountInvisible)
+        );
+        fs::remove_dir(&point).unwrap();
         let drive = cloud.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let (tx, rx) = mpsc::channel();
         let task = std::thread::spawn(move || {
             run_helpers(
-                vec![cmd],
+                helpers,
                 &*drive,
                 Root::Workspace(workspace),
                 &cancel,
@@ -680,6 +695,25 @@ fn exercise_workspace_mount(legacy: bool) {
             )
         });
         rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let root = point.parent().unwrap();
+        check_mount(client.as_ref(), root).expect("Files must be able to open the reported mount");
+        if let Some(client) = &client {
+            let run = client
+                .run(
+                    &["/bin/ls".into(), "-la".into(), ".drive/".into()],
+                    root.to_str().unwrap(),
+                    &Default::default(),
+                    &[],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            assert_eq!(
+                run.code,
+                Some(0),
+                "ls -la .drive/ failed on the workspace server"
+            );
+            assert!(String::from_utf8_lossy(&run.stdout).contains("notes"));
+        }
         assert_eq!(point.is_symlink(), legacy && !first);
         let folder = point.join("notes");
         if first {
@@ -703,6 +737,10 @@ fn exercise_workspace_mount(legacy: bool) {
         );
         stop.store(true, Ordering::Release);
         let _ = task.join().unwrap();
+        assert_eq!(
+            check_mount(client.as_ref(), root),
+            Err(Error::MountInvisible)
+        );
         assert!(
             fs::symlink_metadata(&point).is_err(),
             "created mount point left behind"
@@ -711,7 +749,7 @@ fn exercise_workspace_mount(legacy: bool) {
     };
     let mut local = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
     local.env("HOME", tmp.path()).arg("__quark_workspace_v1");
-    exercise(local, tmp.path(), true);
+    exercise(vec![local].into(), tmp.path(), true);
     crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
         if legacy {
             // Modify only this test server's private copy. In CI the current
@@ -733,18 +771,19 @@ exec "$0.real" "$@"
                 fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        exercise(
-            workspace_command(Some((&ssh, "outage-host"))).unwrap(),
-            home,
-            false,
-        );
+        let (link, _) = robotou_remote::connection::link_once(&ssh, "outage-host").unwrap();
+        let (client, generation) = link.pin_connected().unwrap();
+        drop(ssh);
+        exercise(Helpers::Workspace(client.clone()), home, false);
+        assert_eq!(link.generation(), generation);
+        assert!(!client.is_closed());
         if legacy {
             let workspace = home.join(project);
             let point = workspace.join(".drive");
             std::os::unix::fs::symlink("absent", &point).unwrap();
             assert_eq!(
                 run_helpers(
-                    vec![workspace_command(Some((&ssh, "outage-host"))).unwrap()],
+                    Helpers::Workspace(client),
                     &Fake::default(),
                     Root::Workspace(workspace),
                     &Arc::default(),
@@ -802,4 +841,147 @@ fn quark_workspace_handshake_rejects_unknown_banners_and_reports_the_stage() {
     }
     assert_eq!(startup_error(Some(b"MOTD"), false), Error::MountHelper);
     assert_eq!(startup_error(None, true), Error::MountSession);
+}
+
+#[test]
+#[ignore = "isolated client, real SSH workspace, terminal and FUSE"]
+fn quark_real_app_ssh_workspace() {
+    use crate::app::App;
+    const CHILD: &str = "ROBOTOU_QUARK_REHEARSAL";
+    if std::env::var_os(CHILD).is_none() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        fs::create_dir_all(root.join("data/quark")).unwrap();
+        fs::write(root.join("data/quark/session.json"), b"{}").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["quark_real_app_ssh_workspace", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env("HOME", root)
+            .env(robotou_core::config::HOME_ENV, root)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    fn wait(app: &mut App, predicate: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !predicate(app) {
+            app.tick();
+            assert!(
+                start.elapsed() < Duration::from_secs(25),
+                "{}",
+                app.quark_drive_title()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    super::super::TEST_CLOUD.store(true, Ordering::Release);
+    crate::addons::configure("[addons.quark]\nenabled = true\nauto_mount = true\n").unwrap();
+    assert!(robotou_quark_addon::Client::local()
+        .unwrap()
+        .session_available());
+    crate::remote_tests::with_quark_ssh_outage(|ssh, home, cut, mend| {
+        if let Some(old) = std::env::var_os("ROBOTOU_TEST_QUARK_LEGACY") {
+            fs::copy(old, home.join(".robotou/bin/robotou")).unwrap();
+        }
+        let root = home.join("project");
+        let point = root.join(".drive");
+        let local = tempfile::tempdir().unwrap();
+        let mut app = App::new_with_root(local.path());
+        app.remote.ssh = ssh.clone();
+        app.remote.transport = Arc::new(ssh);
+        app.remote.open_files = crate::remote::open_on_server;
+        app.remote.linker = None;
+        app.remote.cache_base = Some(local.path().join("cache"));
+        app.remote.hosts = robotou_remote::hosts::profiles_from_toml(&format!(
+            "[[remote.hosts]]\nid = 'outage'\ndestination = 'outage-host'\nroot = '{}'\n",
+            root.display()
+        ))
+        .unwrap();
+        let terminal = app.docks.terminal;
+        app.panes.insert(
+            terminal,
+            Box::new(robotou_term::TerminalPane::new(local.path().into())),
+        );
+        app.execute("remote.open", vec!["outage".into()]).unwrap();
+        wait(&mut app, |app| app.remote.workspace.is_some());
+        wait(&mut app, |app| {
+            app.quark_drive_title()
+                .contains(crate::quark::tr("Mounted"))
+        });
+        let title = app.quark_drive_title();
+        assert!(
+            title.contains("outage-host") && title.contains(point.to_str().unwrap()),
+            "{title}"
+        );
+        assert!(!local.path().join(".drive").exists());
+        fs::write(point.join("note.txt"), "drive-ok").unwrap();
+        app.execute("remote.terminal", Vec::new()).unwrap();
+        wait(&mut app, |app| {
+            app.panes[&terminal]
+                .recent_output_in("outage (remote)", 30)
+                .is_some_and(|s| s.contains("project"))
+        });
+        app.execute(
+            "term.run",
+            vec!["ls -la .drive/ && cat .drive/note.txt".into()],
+        )
+        .unwrap();
+        wait(&mut app, |app| {
+            app.panes[&terminal]
+                .recent_output_in("outage (remote)", 50)
+                .is_some_and(|s| s.contains("drive-ok"))
+        });
+        // F5 rechecks the same mount without replacing the session.
+        app.quark_workspace.refresh_mount();
+        assert!(!app
+            .quark_drive_title()
+            .contains(crate::quark::tr("Mounted")));
+        wait(&mut app, |app| {
+            app.quark_drive_title()
+                .contains(crate::quark::tr("Mounted"))
+        });
+        assert_eq!(fs::read(point.join("note.txt")).unwrap(), b"drive-ok");
+        crate::addons::set_runtime_enabled("quark", false).unwrap();
+        wait(&mut app, |_| fs::symlink_metadata(&point).is_err());
+        crate::addons::set_runtime_enabled("quark", true).unwrap();
+        wait(&mut app, |app| {
+            app.quark_drive_title()
+                .contains(crate::quark::tr("Mounted"))
+        });
+        let link = app.remote.workspace.as_ref().unwrap().host_link().unwrap();
+        let generation = link.generation();
+        cut();
+        // Let pipe EOF clean up before the client attempts to reconnect.
+        let start = Instant::now();
+        while point.symlink_metadata().is_ok()
+            || fs::read_dir(&root).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".robotou-quark-")
+            })
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "mount survived lost SSH connection"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        mend();
+        wait(&mut app, |app| {
+            link.generation() != generation
+                && app
+                    .quark_drive_title()
+                    .contains(crate::quark::tr("Mounted"))
+        });
+        assert!(point.is_dir());
+        crate::addons::set_runtime_enabled("quark", false).unwrap();
+        wait(&mut app, |_| fs::symlink_metadata(&point).is_err());
+        app.tick();
+        assert!(!app
+            .quark_drive_title()
+            .contains(crate::quark::tr("Mounted")));
+    });
 }

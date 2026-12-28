@@ -40,38 +40,42 @@ impl From<Entry> for Root {
     }
 }
 
-fn workspace_command(ssh: Option<(&robotou_remote::OpenSsh, &str)>) -> Result<Command> {
-    if let Some((ssh, destination)) = ssh {
-        robotou_remote::ssh::check_destination(destination).map_err(|_| Error::Destination)?;
-        let mut cmd = Command::new(&ssh.options.program);
-        // Do not feed a workspace frame to older CLIs: they treat an unknown
-        // subcommand as a folder to open. Keep stdin intact for the helper.
-        let script = concat!(
-            r#"bin="$HOME/.robotou/bin/robotou"; "#,
-            r#"version=$("$bin" --version </dev/null) || { printf '!VER'; exit 1; }; "#,
-            r#"case ${version%% (*} in 'robotou 0.10.5-linux.1'[012]) "#,
-            r#"test -x /usr/bin/python3 || { printf '!PY3'; exit 1; }; "#,
-            r#"exec /usr/bin/python3 -I -S -c "$1" "$bin" ;; esac; "#,
-            r#"exec "$bin" __quark_workspace_v1"#,
-        );
-        // Keep the SSH command one line. The bridge is bundled, and only
-        // interpreted by supported legacy hosts. No project code is loaded.
-        let source = serde_json::to_string(include_str!("mount/legacy.py"))
-            .map_err(|_| Error::MountHelper)?;
-        let command = robotou_remote::quote::sh_command(&[
-            "sh",
-            "-c",
-            script,
-            "quark",
-            &format!("exec({source})"),
-        ]);
-        cmd.args(ssh.args(destination, &command));
-        Ok(cmd)
-    } else {
-        let mut cmd = local_helper()?;
-        cmd.arg("__quark_workspace_v1");
-        Ok(cmd)
+enum Helpers {
+    Commands(Vec<Command>),
+    Workspace(robotou_server::Client),
+}
+
+impl From<Vec<Command>> for Helpers {
+    fn from(commands: Vec<Command>) -> Self {
+        Self::Commands(commands)
     }
+}
+
+// Run through the same server channel as Files. Starting a separate batch
+// SSH login loses the workspace's route and can fail after a successful login.
+// Pass the bundled bridge as a literal argument and the path only over stdin.
+fn workspace_program() -> [String; 5] {
+    let script = concat!(
+        r#"bin="$HOME/.robotou/bin/robotou"; "#,
+        r#"version=$("$bin" --version </dev/null) || { printf '!VER'; exit 1; }; "#,
+        // The server kills a command's process group when the connection
+        // ends. Let the FUSE session receive pipe EOF and unmount normally.
+        // No background job: setsid waits and keeps the same stdio pipes.
+        r#"helper() { if test -x /usr/bin/setsid; then exec /usr/bin/setsid -w "$@"; fi; exec "$@"; }; "#,
+        r#"release=${version%% (*}; case "$release" in 'robotou 0.10.5-linux.1'[012]) "#,
+        r#"test -x /usr/bin/python3 || { printf '!PY3'; exit 1; }; "#,
+        r#"helper /usr/bin/python3 -I -S -c "$1" "$bin" ;; "#,
+        r#"'robotou 0.10.5-linux.'*) test "${release##*.}" -ge 13 2>/dev/null && "#,
+        r#"helper "$bin" __quark_workspace_v1 ;; esac; printf '!VER'; exit 1"#,
+    );
+    [
+        "/bin/sh",
+        "-c",
+        script,
+        "quark",
+        include_str!("mount/legacy.py"),
+    ]
+    .map(String::from)
 }
 
 const HELLO: &[u8; 4] = b"RQD1";
@@ -201,6 +205,10 @@ fn local_command(mode: Mode) -> Result<Command> {
     Ok(cmd)
 }
 
+// Only the isolated App rehearsal substitutes an in-memory cloud.
+#[cfg(all(test, target_os = "linux"))]
+static TEST_CLOUD: AtomicBool = AtomicBool::new(false);
+
 impl Mount {
     pub(super) fn start(app: &App, item: Entry, target: Target, mode: Mode) -> Result<Self> {
         if !Mode::choices(target.can_share()).contains(&mode) {
@@ -218,32 +226,27 @@ impl Mount {
             commands.push(local_command(mode)?);
         }
         let label = format!("{} → {}", item.name, target.mount_label(mode.shared()));
-        Self::launch(commands, target, Root::Selected(item), mode, label)
+        Self::launch(commands.into(), target, Root::Selected(item), mode, label)
     }
 
     pub(super) fn workspace(app: &App, target: Target) -> Result<Self> {
-        let ssh = match &target.remote {
+        let helpers = match &target.remote {
             Some(host) if host.windows => return Err(Error::Mount),
-            Some(host) => Some((
-                app.remote.transport.open_ssh().ok_or(Error::Mount)?,
-                host.destination.as_str(),
-            )),
-            None => None,
+            Some(_) => Helpers::Workspace(target.workspace_client(app)?),
+            None => {
+                let mut cmd = local_helper()?;
+                cmd.arg("__quark_workspace_v1");
+                Helpers::Commands(vec![cmd])
+            }
         };
         let path = target.workspace_root().to_owned();
         let name = super::workspace::name(&path)?;
         let label = format!("Robotou/{name} → .drive");
-        Self::launch(
-            vec![workspace_command(ssh)?],
-            target,
-            Root::Workspace(path),
-            Mode::Write,
-            label,
-        )
+        Self::launch(helpers, target, Root::Workspace(path), Mode::Write, label)
     }
 
     fn launch(
-        commands: Vec<Command>,
+        commands: Helpers,
         target: Target,
         item: Root,
         mode: Mode,
@@ -257,7 +260,15 @@ impl Mount {
             .name("quark-mount".into())
             .spawn(move || {
                 let run = || {
-                    let client = drive::connect()?;
+                    let connect = drive::connect;
+                    #[cfg(all(test, target_os = "linux"))]
+                    let connect: fn() -> Result<Box<dyn Drive>> =
+                        if TEST_CLOUD.load(Ordering::Acquire) {
+                            || Ok(Box::new(store::tests::Memory::default()))
+                        } else {
+                            connect
+                        };
+                    let client = connect()?;
                     run_helpers(
                         commands,
                         client.as_ref(),
@@ -302,13 +313,53 @@ impl Mount {
 
 // One lifetime for all helpers, including a partial spawn or handshake failure.
 fn run_helpers(
-    commands: Vec<Command>,
+    commands: impl Into<Helpers>,
     drive: &dyn Drive,
     item: impl Into<Root>,
     stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
 ) -> Result<()> {
+    let commands = match commands.into() {
+        Helpers::Commands(commands) => commands,
+        Helpers::Workspace(client) => {
+            if stop.load(Ordering::Acquire) {
+                return Err(Error::Interrupted);
+            }
+            let child = client
+                .spawn(&workspace_program(), "/", &Default::default())
+                .map_err(|_| {
+                    if client.is_closed() {
+                        Error::MountDisconnected
+                    } else {
+                        Error::MountHelper
+                    }
+                })?;
+            let mut child = robotou_remote::server_process::started(child);
+            if let Some(mut errors) = child.stderr.take() {
+                // Drain without displaying or storing remote diagnostic text.
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut errors, &mut std::io::sink());
+                });
+            }
+            let result = exchange(
+                vec![(child.stdout, child.stdin)],
+                drive,
+                item,
+                stop,
+                writable,
+                report,
+            );
+            // Dropping the writer sends EOF. Give FUSE and the legacy bridge
+            // time to unmount and remove only the paths they created.
+            let until = Instant::now() + Duration::from_secs(10);
+            while !child.process.ended().unwrap_or(true) && Instant::now() < until {
+                std::thread::sleep(POLL);
+            }
+            child.process.kill();
+            return result;
+        }
+    };
     let mut children = Vec::new();
     let result = (|| {
         for mut cmd in commands {

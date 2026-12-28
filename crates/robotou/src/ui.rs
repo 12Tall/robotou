@@ -449,7 +449,7 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         Mode::Quark(state) => render_popup(
             frame,
             area,
-            "Quark Drive",
+            &app.quark_drive_title(),
             &state.header(),
             &state.rows(),
             state.cursor(),

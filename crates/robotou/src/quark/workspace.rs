@@ -39,31 +39,157 @@ impl Target {
             .as_ref()
             .map_or(self.root.as_path(), |host| Path::new(&host.root))
     }
+
+    fn location(&self) -> String {
+        let host = self.remote.as_ref().map_or_else(
+            || tr("Local").to_owned(),
+            |h| format!("SSH · {}", h.destination),
+        );
+        format!(
+            "{host} · {}",
+            self.workspace_root().join(".drive").display()
+        )
+        .replace(char::is_control, "�")
+    }
+
+    pub(super) fn workspace_client(&self, app: &App) -> Result<robotou_server::Client> {
+        let (client, generation) = app
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.host_link())
+            .and_then(|link| link.pin_connected())
+            .ok_or(Error::MountDisconnected)?;
+        if self.remote.is_none()
+            || self.link_generation != Some(generation)
+            || !self.same_workspace(app)
+        {
+            return Err(Error::Destination);
+        }
+        Ok(client)
+    }
+
+    fn verify_mount(&self, app: &App) -> Result<Receiver<Result<()>>> {
+        let client = self
+            .remote
+            .as_ref()
+            .map(|_| self.workspace_client(app))
+            .transpose()?;
+        let root = self.workspace_root().to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("quark-check".into())
+            .spawn(move || {
+                // A brief filesystem or RPC hiccup should not detach a live mount.
+                let mut result = check_mount(client.as_ref(), &root);
+                for delay in [200, 600] {
+                    if result != Err(Error::MountInvisible) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(delay));
+                    result = check_mount(client.as_ref(), &root);
+                }
+                let _ = tx.send(result);
+            })
+            .map_err(|_| Error::Local)?;
+        Ok(rx)
+    }
+}
+
+// OPEN only confirms the helper's view. Also check the path through the
+// workspace's filesystem before telling the user that the drive is available.
+pub(super) fn check_mount(client: Option<&robotou_server::Client>, root: &Path) -> Result<()> {
+    if let Some(client) = client {
+        let root = root.to_str().ok_or(Error::MountRoot)?;
+        let failed = || {
+            if client.is_closed() {
+                Error::MountDisconnected
+            } else {
+                Error::MountInvisible
+            }
+        };
+        // Check both views. A listable empty directory can be left behind
+        // after unmount. The trailing slash follows the legacy symlink.
+        client.fs_list(root, ".drive", true).map_err(|_| failed())?;
+        let stat = client
+            .run(
+                &[
+                    "/bin/sh",
+                    "-c",
+                    "PATH=/usr/bin:/bin; exec stat -f -c %t .drive/",
+                ]
+                .map(String::from),
+                root,
+                &Default::default(),
+                &[],
+                Duration::from_secs(5),
+            )
+            .map_err(|_| failed())?;
+        // Linux FUSE_SUPER_MAGIC in hex, also when the workspace is on FUSE.
+        if stat.code != Some(0) || stat.stdout.trim_ascii() != b"65735546" {
+            return Err(failed());
+        }
+    } else {
+        let point = root.join(".drive");
+        if !point.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(Error::MountInvisible);
+        }
+        #[cfg(target_os = "linux")]
+        if !rustix::fs::statfs(&point)
+            .is_ok_and(|s| s.f_type as u64 == libc::FUSE_SUPER_MAGIC as u64)
+        {
+            return Err(Error::MountInvisible);
+        }
+        std::fs::read_dir(point).map_err(|_| Error::MountInvisible)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 pub(crate) struct WorkspaceDrive {
     active: Option<mount::Mount>,
+    checking: Option<Receiver<Result<()>>>,
+    recheck: bool,
     // Remember failed attempts to avoid repeated mkdir requests or SSH prompts.
     failed: Option<Target>,
     next_check: Option<Instant>,
 }
 
 impl App {
+    pub(crate) fn quark_drive_title(&self) -> String {
+        let drive = &self.quark_workspace;
+        let status = if let Some(active) = drive.active.as_ref() {
+            if active.ready && drive.checking.is_none() && !drive.recheck {
+                format!("{} · {}", tr("Mounted"), active.target.location())
+            } else {
+                format!("{} · {}", tr("Checking .drive…"), active.target.location())
+            }
+        } else if let Some(target) = drive.failed.as_ref() {
+            format!(
+                "{} · {}",
+                tr(".drive failed · F5 to retry"),
+                target.location()
+            )
+        } else if !crate::addons::quark_workspace_enabled() {
+            tr(".drive disabled").to_owned()
+        } else {
+            tr(".drive not mounted").to_owned()
+        };
+        format!("{} · {status}", tr("Quark Drive"))
+    }
+
     fn workspace_mount_failed(&mut self, error: Error) {
         let target = Target::workspace(self);
-        let host = if target.remote.is_some() {
-            "SSH"
-        } else {
-            tr("Local")
-        };
+        let host = target.location();
+        self.quark_workspace.checking = None;
+        self.quark_workspace.recheck = false;
         self.quark_workspace.failed = Some(target);
         self.notify(format!(
-            "{} · {} {} {}",
-            host,
+            "{} {} {} · {}",
             tr("Could not mount .drive."),
+            tr("Press F5 in Quark Drive to retry."),
             error.text(),
-            tr("Press F5 in Quark Drive to retry.")
+            host
         ));
     }
 
@@ -77,6 +203,23 @@ impl App {
         }
     }
 
+    fn detach_workspace_drive(&mut self) -> bool {
+        let previous = std::mem::take(&mut self.quark_workspace);
+        let Some(active) = previous.active else {
+            return previous.failed.is_some();
+        };
+        if active.ready && previous.checking.is_none() {
+            self.notify(format!(
+                "{} · {}",
+                tr("Workspace drive detached"),
+                active.target.location()
+            ));
+        }
+        drop(active);
+        self.refresh_workspace_drive();
+        true
+    }
+
     pub(crate) fn poll_workspace_drive(&mut self) -> bool {
         let enabled = cfg!(target_os = "linux")
             && crate::addons::quark_workspace_enabled()
@@ -85,20 +228,38 @@ impl App {
             || self.remote.opening_outstanding()
             || !robotou_quark_addon::Client::local().is_ok_and(|c| c.session_available())
         {
-            let changed = self.quark_workspace.active.is_some();
-            self.quark_workspace = WorkspaceDrive::default();
-            if changed {
-                self.refresh_workspace_drive();
-            }
-            return changed;
+            return self.detach_workspace_drive();
         }
         if let Some(mut active) = self.quark_workspace.active.take() {
             if !active.target.same_workspace(self) || active.target.root != self.files_root() {
-                drop(active);
-                self.quark_workspace = WorkspaceDrive::default();
-                return true;
+                self.quark_workspace.active = Some(active);
+                return self.detach_workspace_drive();
             }
-            let event = active.poll(self);
+            let event = active.poll(self).and_then(|event| {
+                if matches!(event, Some(mount::Event::Ready)) || self.quark_workspace.recheck {
+                    self.quark_workspace.recheck = false;
+                    if self.quark_workspace.checking.is_none() {
+                        self.quark_workspace.checking = Some(active.target.verify_mount(self)?);
+                    }
+                    if matches!(event, Some(mount::Event::Ready)) {
+                        return Ok(None);
+                    }
+                }
+                if event.is_none() {
+                    if let Some(rx) = &self.quark_workspace.checking {
+                        match rx.try_recv() {
+                            Ok(result) => {
+                                result?;
+                                self.quark_workspace.checking = None;
+                                return Ok(Some(mount::Event::Ready));
+                            }
+                            Err(TryRecvError::Disconnected) => return Err(Error::MountInvisible),
+                            Err(TryRecvError::Empty) => (),
+                        }
+                    }
+                }
+                Ok(event)
+            });
             if let Err(error) = event {
                 self.refresh_workspace_drive();
                 self.workspace_mount_failed(if active.ready && error == Error::Mount {
@@ -112,7 +273,11 @@ impl App {
             match event {
                 Ok(Some(mount::Event::Ready)) => {
                     self.refresh_workspace_drive();
-                    self.notify(tr("Quark Drive mounted at .drive").to_owned());
+                    self.notify(format!(
+                        "{} · {}",
+                        tr("Quark Drive mounted at .drive"),
+                        Target::workspace(self).location()
+                    ));
                 }
                 Ok(Some(mount::Event::Failed(path))) => {
                     let mut warning = Error::Write.text().to_owned();
@@ -134,6 +299,17 @@ impl App {
         if self.quark_workspace.failed.as_ref() == Some(&target) {
             return false;
         }
+        // An opening or reconnecting link has no client yet. Do not latch a
+        // failed attempt or initiate another SSH login while waiting for it.
+        if self
+            .remote
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.host_link())
+            .is_some_and(|link| link.pin_connected().is_none())
+        {
+            return false;
+        }
         self.quark_workspace.failed = None;
         match mount::Mount::workspace(self, target) {
             Ok(active) => self.quark_workspace.active = Some(active),
@@ -144,7 +320,10 @@ impl App {
 }
 
 impl WorkspaceDrive {
-    pub(super) fn retry_failed(&mut self) {
+    pub(super) fn refresh_mount(&mut self) {
+        if self.active.as_ref().is_some_and(|m| m.ready) && self.checking.is_none() {
+            self.recheck = true;
+        }
         if self.failed.take().is_some() {
             self.next_check = None;
         }
@@ -178,6 +357,9 @@ mod tests {
         let mut app = App::new_default();
         let mut picker = Picker::default();
         app.workspace_mount_failed(Error::MountDevice);
+        let title = app.quark_drive_title();
+        assert!(title.contains("F5") && title.contains(".drive"));
+        assert!(title.contains(&Target::workspace(&app).location()));
         app.quark_workspace.next_check = Some(Instant::now() + Duration::from_secs(30));
         let repeat =
             KeyEvent::new_with_kind(KeyCode::F(5), KeyModifiers::NONE, KeyEventKind::Repeat);
@@ -188,7 +370,16 @@ mod tests {
         assert!(app.quark_workspace.next_check.is_none());
         let pending = Some(Instant::now());
         app.quark_workspace.next_check = pending;
-        app.quark_workspace.retry_failed();
+        app.quark_workspace.refresh_mount();
         assert_eq!(app.quark_workspace.next_check, pending);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn quark_visibility_requires_a_mount_at_the_workspace_root() {
+        let work = tempfile::tempdir().unwrap();
+        assert_eq!(check_mount(None, work.path()), Err(Error::MountInvisible));
+        std::fs::create_dir(work.path().join(".drive")).unwrap();
+        assert_eq!(check_mount(None, work.path()), Err(Error::MountInvisible));
     }
 }
