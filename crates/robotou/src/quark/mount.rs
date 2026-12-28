@@ -44,13 +44,31 @@ fn workspace_command(ssh: Option<(&robotou_remote::OpenSsh, &str)>) -> Result<Co
     if let Some((ssh, destination)) = ssh {
         robotou_remote::ssh::check_destination(destination).map_err(|_| Error::Destination)?;
         let mut cmd = Command::new(&ssh.options.program);
-        cmd.args(ssh.args(
-            destination,
-            r#"exec "$HOME/.robotou/bin/robotou" __quark_workspace_v1"#,
-        ));
+        // Do not feed a workspace frame to older CLIs: they treat an unknown
+        // subcommand as a folder to open. Keep stdin intact for the helper.
+        let script = concat!(
+            r#"bin="$HOME/.robotou/bin/robotou"; "#,
+            r#"version=$("$bin" --version </dev/null) || { printf '!VER'; exit 1; }; "#,
+            r#"case ${version%% (*} in 'robotou 0.10.5-linux.1'[012]) "#,
+            r#"test -x /usr/bin/python3 || { printf '!PY3'; exit 1; }; "#,
+            r#"exec /usr/bin/python3 -I -S -c "$1" "$bin" ;; esac; "#,
+            r#"exec "$bin" __quark_workspace_v1"#,
+        );
+        // Keep the SSH command one line. The bridge is bundled, and only
+        // interpreted by supported legacy hosts. No project code is loaded.
+        let source = serde_json::to_string(include_str!("mount/legacy.py"))
+            .map_err(|_| Error::MountHelper)?;
+        let command = robotou_remote::quote::sh_command(&[
+            "sh",
+            "-c",
+            script,
+            "quark",
+            &format!("exec({source})"),
+        ]);
+        cmd.args(ssh.args(destination, &command));
         Ok(cmd)
     } else {
-        let mut cmd = Command::new(std::env::current_exe().map_err(|_| Error::Mount)?);
+        let mut cmd = local_helper()?;
         cmd.arg("__quark_workspace_v1");
         Ok(cmd)
     }
@@ -58,6 +76,30 @@ fn workspace_command(ssh: Option<(&robotou_remote::OpenSsh, &str)>) -> Result<Co
 
 const HELLO: &[u8; 4] = b"RQD1";
 const READY: &[u8; 4] = b"OPEN";
+// Only fixed status words cross the boundary. Never display helper stderr,
+// SSH banners, workspace paths or arbitrary remote text as a diagnostic.
+const DEVICE: &[u8; 4] = b"!DEV";
+const BAD_ROOT: &[u8; 4] = b"!DIR";
+const BAD_PATH: &[u8; 4] = b"!PTH";
+const OCCUPIED: &[u8; 4] = b"!USE";
+const NOT_EMPTY: &[u8; 4] = b"!DAT";
+const SESSION: &[u8; 4] = b"!MNT";
+
+fn startup_error(word: Option<&[u8; 4]>, ready: bool) -> Error {
+    match word {
+        Some(DEVICE) => Error::MountDevice,
+        Some(BAD_ROOT) => Error::MountRoot,
+        Some(BAD_PATH) => Error::MountPath,
+        Some(OCCUPIED) => Error::MountBusy,
+        Some(NOT_EMPTY) => Error::MountData,
+        Some(SESSION) => Error::MountSession,
+        Some(b"!VER") => Error::MountVersion,
+        Some(b"!OLD") => Error::MountLegacyPath,
+        Some(b"!PY3") => Error::MountLegacyPython,
+        _ if ready => Error::MountSession,
+        _ => Error::MountHelper,
+    }
+}
 const CHUNK: u32 = 1024 * 1024;
 const POLL: Duration = Duration::from_millis(100);
 pub(super) const LOCATION: &str = "~/Robotou-Quark";
@@ -132,11 +174,23 @@ impl Mode {
     }
 }
 
-fn local_command(mode: Mode) -> Result<Command> {
+fn local_helper() -> Result<Command> {
     if !cfg!(target_os = "linux") {
         return Err(Error::Mount);
     }
-    let mut cmd = Command::new(std::env::current_exe().map_err(|_| Error::Mount)?);
+    // An in-place update can leave current_exe() pointing at a deleted file.
+    // On Linux start the very same executable as the running controller.
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/self/exe").is_file() {
+        return Ok(Command::new("/proc/self/exe"));
+    }
+    Ok(Command::new(
+        std::env::current_exe().map_err(|_| Error::MountHelper)?,
+    ))
+}
+
+fn local_command(mode: Mode) -> Result<Command> {
+    let mut cmd = local_helper()?;
     cmd.arg(if mode == Mode::SharedWrite {
         "__quark_shared_rw_v3"
     } else if mode == Mode::Write {
@@ -422,11 +476,17 @@ fn exchange(
         frame.extend_from_slice(bytes);
         peers[0].send.try_send(frame).map_err(|_| Error::Mount)?;
     }
+    let workspace = matches!(item, Root::Workspace(_));
     let handshake = |expected: &[u8; 4]| {
         let deadline = Instant::now() + Duration::from_secs(30);
         for p in &peers {
-            if receive(&p.handshake, stop, Some(deadline)).as_ref() != Ok(expected) {
-                return Err(Error::Mount);
+            let word = receive(&p.handshake, stop, Some(deadline));
+            if word.as_ref() != Ok(expected) {
+                return Err(if workspace {
+                    startup_error(word.ok().as_ref(), expected == READY)
+                } else {
+                    Error::Mount
+                });
             }
         }
         Ok(())

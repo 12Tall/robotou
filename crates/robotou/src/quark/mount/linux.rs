@@ -122,9 +122,11 @@ fn prepare(parent: &Path, path: &Path) -> io::Result<MountGuard> {
     };
 
     let meta = fs::symlink_metadata(path)?;
+    if meta.dev() != parent_meta.dev() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
     if !meta.is_dir()
         || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.dev() != parent_meta.dev()
         || meta.mode() & 0o022 != 0
     {
         return Err(invalid());
@@ -139,8 +141,8 @@ fn prepare(parent: &Path, path: &Path) -> io::Result<MountGuard> {
         return Err(invalid());
     }
     guard.try_lock()?;
-    if fs::read_dir(path)?.next().is_some() {
-        return Err(invalid());
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(io::ErrorKind::DirectoryNotEmpty.into());
     }
     Ok(MountGuard {
         file: guard,
@@ -165,13 +167,20 @@ pub(super) fn run(writable: bool, shared: bool) -> io::Result<()> {
     )
 }
 
+fn startup_failure(code: &[u8; 4], error: io::Error) -> io::Error {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(code).and_then(|_| out.flush());
+    error
+}
+
 pub(super) fn workspace() -> io::Result<()> {
-    let root = read_workspace_root(io::stdin().lock())?;
+    let root =
+        read_workspace_root(io::stdin().lock()).map_err(|e| startup_failure(super::BAD_ROOT, e))?;
     if root.parent().is_none()
-        || fs::canonicalize(&root)? != root
-        || fs::metadata(&root)?.mode() & 0o002 != 0
+        || !fs::canonicalize(&root).is_ok_and(|p| p == root)
+        || !fs::metadata(&root).is_ok_and(|m| m.is_dir() && m.mode() & 0o002 == 0)
     {
-        return Err(invalid());
+        return Err(startup_failure(super::BAD_ROOT, invalid()));
     }
     let path = root.join(".drive");
     serve_at(
@@ -205,11 +214,39 @@ fn serve_at(
     limit: usize,
     bytes: u64,
 ) -> io::Result<()> {
+    let workspace = path.file_name() == Some(OsStr::new(".drive"));
+    let report = |code, e| {
+        if workspace {
+            startup_failure(code, e)
+        } else {
+            e
+        }
+    };
     fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open("/dev/fuse")?;
-    let _guard = prepare(parent, path)?;
+        .open("/dev/fuse")
+        .map_err(|e| report(super::DEVICE, e))?;
+    // The previous session may still be unmounting after a workspace switch.
+    // Wait here, before the greeting and before any cloud operation.
+    let mut attempts = if workspace { 15 } else { 0 };
+    let _guard = loop {
+        match prepare(parent, path) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempts > 0 => {
+                attempts -= 1;
+                std::thread::sleep(super::POLL);
+            }
+            result => break result,
+        }
+    }
+    .map_err(|e| {
+        let code = match e.kind() {
+            io::ErrorKind::WouldBlock => super::OCCUPIED,
+            io::ErrorKind::DirectoryNotEmpty => super::NOT_EMPTY,
+            _ => super::BAD_PATH,
+        };
+        report(code, e)
+    })?;
     let mut stdout = io::stdout();
     stdout.write_all(greeting)?;
     stdout.flush()?;
@@ -226,7 +263,7 @@ fn serve_at(
     if writable {
         options[0] = MountOption::RW;
     }
-    let mut session = Session::new(fs, path, &options)?;
+    let mut session = Session::new(fs, path, &options).map_err(|e| report(super::SESSION, e))?;
     let mut unmount = session.unmount_callable();
     // Watch stdin even while the kernel is idle. Closing the controlling pipe
     // releases a pending read and detaches this mount, including on SSH EOF.

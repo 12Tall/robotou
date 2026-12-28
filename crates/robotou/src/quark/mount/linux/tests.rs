@@ -642,12 +642,22 @@ fn exercise_workspace_plugin(root: &Path) {
 #[test]
 #[ignore = "requires Linux FUSE and a local SSH test server"]
 fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
+    exercise_workspace_mount(false);
+}
+
+#[test]
+#[ignore = "requires Linux FUSE and a local SSH test server"]
+fn quark_real_workspace_drive_legacy_ssh_uses_private_mount_and_removes_link() {
+    exercise_workspace_mount(true);
+}
+
+fn exercise_workspace_mount(legacy: bool) {
     use super::super::store::tests::Memory;
     use super::super::{run_helpers, workspace_command, Event, Root};
     let project = "工作区 $demo 'one'";
     let cloud = Arc::new(Memory::default());
     let tmp = tempfile::tempdir().unwrap();
-    let exercise = |cmd, base: &Path, first| {
+    let exercise = |cmd, base: &Path, first: bool| {
         let workspace = base.join(project);
         fs::create_dir(&workspace).unwrap();
         let point = workspace.join(".drive");
@@ -670,6 +680,7 @@ fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
             )
         });
         rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(point.is_symlink(), legacy && !first);
         let folder = point.join("notes");
         if first {
             fs::create_dir(point.join("inbox")).unwrap();
@@ -682,6 +693,9 @@ fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
             assert_eq!(fs::read(folder.join("readme")).unwrap(), b"shared");
             fs::create_dir(point.join("empty")).unwrap();
             fs::remove_dir(point.join("empty")).unwrap();
+            if legacy {
+                exercise_workspace_plugin(point.parent().unwrap());
+            }
         }
         assert_eq!(
             robotou_core::workspace_fs::read_local(&folder.join("plugin.txt"), 128).unwrap(),
@@ -689,17 +703,58 @@ fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
         );
         stop.store(true, Ordering::Release);
         let _ = task.join().unwrap();
-        assert!(!point.exists(), "created mount point left behind");
+        assert!(
+            fs::symlink_metadata(&point).is_err(),
+            "created mount point left behind"
+        );
+        assert_eq!(fs::read_dir(point.parent().unwrap()).unwrap().count(), 0);
     };
     let mut local = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
     local.env("HOME", tmp.path()).arg("__quark_workspace_v1");
     exercise(local, tmp.path(), true);
     crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        if legacy {
+            // Modify only this test server's private copy. In CI the current
+            // binary still implements the unchanged RQW2 folder protocol.
+            let installed = home.join(".robotou/bin/robotou");
+            if let Some(old) = std::env::var_os("ROBOTOU_TEST_QUARK_LEGACY") {
+                fs::copy(old, &installed).unwrap();
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                fs::rename(&installed, installed.with_extension("real")).unwrap();
+                fs::write(
+                    &installed,
+                    r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'robotou 0.10.5-linux.10 (abcdef0)'; exit; fi
+exec "$0.real" "$@"
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         exercise(
             workspace_command(Some((&ssh, "outage-host"))).unwrap(),
             home,
             false,
         );
+        if legacy {
+            let workspace = home.join(project);
+            let point = workspace.join(".drive");
+            std::os::unix::fs::symlink("absent", &point).unwrap();
+            assert_eq!(
+                run_helpers(
+                    vec![workspace_command(Some((&ssh, "outage-host"))).unwrap()],
+                    &Fake::default(),
+                    Root::Workspace(workspace),
+                    &Arc::default(),
+                    true,
+                    |_| panic!("unexpected mount")
+                ),
+                Err(Error::MountLegacyPath)
+            );
+            assert_eq!(fs::read_link(point).unwrap(), Path::new("absent"));
+        }
     });
 }
 
@@ -714,18 +769,37 @@ fn quark_real_workspace_drive_never_covers_existing_folder() {
     let mut cmd = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
     cmd.env("HOME", tmp.path()).arg("__quark_workspace_v1");
     let cloud = super::super::store::tests::Memory::default();
-    assert!(run_helpers(
-        vec![cmd],
-        &cloud,
-        Root::Workspace(tmp.path().to_owned()),
-        &Arc::default(),
-        true,
-        |_| panic!("unexpected mount")
-    )
-    .is_err());
+    assert_eq!(
+        run_helpers(
+            vec![cmd],
+            &cloud,
+            Root::Workspace(tmp.path().to_owned()),
+            &Arc::default(),
+            true,
+            |_| panic!("unexpected mount")
+        ),
+        Err(Error::MountData)
+    );
     assert_eq!(fs::read(point.join("keep")).unwrap(), b"original");
     assert!(cloud
         .browse("0", &AtomicBool::default(), Instant::now())
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn quark_workspace_handshake_rejects_unknown_banners_and_reports_the_stage() {
+    use super::super::{startup_error, BAD_PATH, BAD_ROOT, DEVICE, NOT_EMPTY, OCCUPIED, SESSION};
+    for (word, error) in [
+        (DEVICE, Error::MountDevice),
+        (BAD_ROOT, Error::MountRoot),
+        (BAD_PATH, Error::MountPath),
+        (OCCUPIED, Error::MountBusy),
+        (NOT_EMPTY, Error::MountData),
+        (SESSION, Error::MountSession),
+    ] {
+        assert_eq!(startup_error(Some(word), false), error);
+    }
+    assert_eq!(startup_error(Some(b"MOTD"), false), Error::MountHelper);
+    assert_eq!(startup_error(None, true), Error::MountSession);
 }

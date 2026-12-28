@@ -42,6 +42,17 @@ enum Error {
     Interrupted,
     Destination,
     Mount,
+    MountHelper,
+    MountVersion,
+    MountLegacyPath,
+    MountLegacyPython,
+    MountDevice,
+    MountRoot,
+    MountPath,
+    MountData,
+    MountBusy,
+    MountSession,
+    MountDisconnected,
     Folder,
     Write,
     RecoveryFolder,
@@ -81,6 +92,17 @@ impl Error {
             }
             Self::MoveTarget => tr("Choose a different folder outside the item being moved."),
             Self::Mount => tr("Mount failed. Check Linux FUSE, SSH and the helper version."),
+            Self::MountHelper => tr("No workspace helper response. Check the connection and Robotou version on the mount host."),
+            Self::MountVersion => tr("Install a matching Robotou with .drive support on the SSH host (linux.13 or later)."),
+            Self::MountLegacyPath => tr("The older SSH helper needs an unused .drive name. Existing paths were left untouched."),
+            Self::MountLegacyPython => tr("The older SSH helper needs /usr/bin/python3. Alternatively, update Robotou on the host."),
+            Self::MountDevice => tr("Cannot open /dev/fuse. Check FUSE access on the mount host."),
+            Self::MountRoot => tr("Open the real workspace path. Its root must be a directory without write access for everyone."),
+            Self::MountPath => tr("Check workspace write access. Use an empty .drive owned by you, mode 0700, without symlinks."),
+            Self::MountData => tr(".drive is not empty. Your files were left untouched."),
+            Self::MountBusy => tr(".drive is already mounted or in use. Close the other mount first."),
+            Self::MountSession => tr("FUSE did not start. Check fusermount3 and mount permissions on the host."),
+            Self::MountDisconnected => tr("The workspace mount disconnected."),
             Self::Destination => {
                 tr("Workspace or destination changed. Select a folder and try again.")
             }
@@ -927,6 +949,7 @@ impl Picker {
         {
             *self = Self::open(app.quark_mount.as_ref());
         } else if key.code == KeyCode::F(5) && once && self.confirm.is_none() {
+            app.quark_workspace.retry_failed();
             self.start(Task::List(self.folder.clone()));
         } else if self.error.is_none() {
             match key.code {

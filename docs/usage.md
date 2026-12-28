@@ -1355,13 +1355,22 @@ the mount is on the host. **Workspaces with the same directory name share files*
 Connect only to trusted hosts. The Linux FUSE and SSH requirements below apply.
 
 Apps and plugins can access `.drive` with ordinary workspace file permissions.
-To keep mounted files out of Git, add `/.drive/` to the project's root `.gitignore`.
+To keep the mount and compatibility link out of Git, add `/.drive` and
+`/.robotou-quark-*/` to the project's root `.gitignore`.
+
+SSH hosts with Robotou 0.10.5-linux.10 through linux.12 use their existing
+read-write helper and `/usr/bin/python3`. The client mounts in a private
+directory inside the workspace and creates a temporary `.drive` symlink only
+after FUSE starts. The link and private directory are removed on normal
+disconnect. This requires an unused `.drive` name. Existing paths are left
+alone. Newer hosts and local workspaces mount directly at `.drive`.
 
 Disable **Settings → Add-ons → Mount Quark Drive at .drive** or set
 `auto_mount = false` under `[addons.quark]` to use only the in-app drive.
 Changing workspaces or disabling the plugin detaches the automatic mount.
 Robotou leaves a nonempty directory or symlink alone. If mounting fails,
-fix the path or helper and toggle the setting off and on. This also refreshes
+fix the reported issue and press **F5** in the Quark file list to retry.
+F5 leaves a healthy mount alone. Toggle the setting off and on to refresh
 the snapshot after changes from outside the mount. Turn off the setting
 before moving, renaming or removing the mounted root or its parent.
 

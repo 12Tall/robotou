@@ -50,6 +50,23 @@ pub(crate) struct WorkspaceDrive {
 }
 
 impl App {
+    fn workspace_mount_failed(&mut self, error: Error) {
+        let target = Target::workspace(self);
+        let host = if target.remote.is_some() {
+            "SSH"
+        } else {
+            tr("Local")
+        };
+        self.quark_workspace.failed = Some(target);
+        self.notify(format!(
+            "{} · {} {} {}",
+            host,
+            tr("Could not mount .drive."),
+            error.text(),
+            tr("Press F5 in Quark Drive to retry.")
+        ));
+    }
+
     fn refresh_workspace_drive(&mut self) {
         if let Some(pane) = self
             .panes
@@ -83,13 +100,12 @@ impl App {
             }
             let event = active.poll(self);
             if let Err(error) = event {
-                self.quark_workspace.failed = Some(Target::workspace(self));
                 self.refresh_workspace_drive();
-                self.notify(format!(
-                    "{} {}",
-                    tr("Could not mount .drive."),
-                    error.text()
-                ));
+                self.workspace_mount_failed(if active.ready && error == Error::Mount {
+                    Error::MountDisconnected
+                } else {
+                    error
+                });
                 return true;
             }
             self.quark_workspace.active = Some(active);
@@ -121,20 +137,19 @@ impl App {
         self.quark_workspace.failed = None;
         match mount::Mount::workspace(self, target) {
             Ok(active) => self.quark_workspace.active = Some(active),
-            Err(error) => {
-                self.quark_workspace.failed = Some(Target::workspace(self));
-                self.notify(format!(
-                    "{} {}",
-                    tr("Could not mount .drive."),
-                    error.text()
-                ));
-            }
+            Err(error) => self.workspace_mount_failed(error),
         }
         true
     }
 }
 
 impl WorkspaceDrive {
+    pub(super) fn retry_failed(&mut self) {
+        if self.failed.take().is_some() {
+            self.next_check = None;
+        }
+    }
+
     pub(super) fn protects(&self, folder: &Folder, item: &Entry) -> bool {
         let Some(active) = &self.active else {
             return false;
@@ -151,5 +166,29 @@ impl WorkspaceDrive {
                 .is_some_and(|v| v == item.name.as_str()),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quark_refresh_retries_a_failed_mount_once() {
+        let mut app = App::new_default();
+        let mut picker = Picker::default();
+        app.workspace_mount_failed(Error::MountDevice);
+        app.quark_workspace.next_check = Some(Instant::now() + Duration::from_secs(30));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::F(5), KeyModifiers::NONE, KeyEventKind::Repeat);
+        picker.key(repeat, &mut app);
+        assert!(app.quark_workspace.failed.is_some());
+        picker.key(KeyCode::F(5).into(), &mut app);
+        assert!(app.quark_workspace.failed.is_none());
+        assert!(app.quark_workspace.next_check.is_none());
+        let pending = Some(Instant::now());
+        app.quark_workspace.next_check = pending;
+        app.quark_workspace.retry_failed();
+        assert_eq!(app.quark_workspace.next_check, pending);
     }
 }
