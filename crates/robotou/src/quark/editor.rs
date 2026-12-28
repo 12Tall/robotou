@@ -232,7 +232,6 @@ impl Picker {
 fn quark_draft_survives_failed_save_and_double_click_on_back() {
     use ratatui::{backend::TestBackend, Terminal};
     let mut picker = Picker {
-        webapi: true,
         naming: Some(Naming {
             old: None,
             folder: false,

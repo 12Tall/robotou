@@ -182,11 +182,6 @@ pub(crate) fn submit(op: robotou_core::quark_files::Operation) {
     if !crate::addons::is_enabled("quark") {
         return op.finish(Err(tr("Quark Drive is disabled.").into()));
     }
-    let webapi = match backend(&crate::persist::user_config_text()) {
-        Ok(Backend::Native) => false,
-        Ok(Backend::WebApi) => true,
-        _ => return op.finish(Err(Error::Backend.text().into())),
-    };
     let count = ACTIVE.fetch_add(1, Ordering::AcqRel);
     let slot = Slot;
     if count >= 8 {
@@ -200,7 +195,7 @@ pub(crate) fn submit(op: robotou_core::quark_files::Operation) {
             if op.cancel.load(Ordering::Acquire) {
                 return;
             }
-            let result = drive::connect(webapi).and_then(|d| perform(d.as_ref(), &op));
+            let result = drive::connect().and_then(|d| perform(d.as_ref(), &op));
             op.finish(result.map_err(|e| e.text().to_owned()));
         });
 }

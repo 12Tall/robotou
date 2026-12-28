@@ -123,7 +123,7 @@ pub struct Plugins {
     mcp_problem: Option<String>,
     /// The MCP server `mcp test` is trying, and its tools or what went wrong.
     testing: Option<(String, Receiver<McpTools>)>,
-    /// Drive operations handled on the client in all workspaces.
+    /// File requests running on the local Quark plugin.
     quark: Vec<QuarkRequest>,
     /// Plugins' requests made with the agent's tools, by their chat id.
     pub(crate) waiting: HashMap<u64, crate::plugin_requests::Waiting>,

@@ -1,21 +1,15 @@
-//! Shared drive contract and native Quark Web API client.
-mod native;
+//! Shared drive contract and Quark plugin adapter.
 pub(super) mod webapi;
 use super::{Entry, Error, Result};
-pub(super) use native::{configured_id, enroll, login_qr, uses_qr};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub(super) fn connect(webapi: bool) -> Result<Box<dyn Drive>> {
-    if webapi {
-        Ok(Box::new(webapi::WebApi::local()?))
-    } else {
-        native::connect()
-    }
+pub(super) fn connect() -> Result<Box<dyn Drive>> {
+    Ok(Box::new(robotou_quark_addon::Client::local()?))
 }
 
 const MAX_ROWS: usize = 20_000;
@@ -127,9 +121,6 @@ pub(super) enum Change<'a> {
 }
 
 pub(super) trait Drive {
-    fn login(&mut self, _cancel: &AtomicBool, _open: &dyn Fn(&str) -> bool) -> Result<()> {
-        Err(Error::Command)
-    }
     fn change(
         &self,
         _parent: &str,

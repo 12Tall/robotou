@@ -9,7 +9,6 @@ const FILES: &[&str] = &[
     robotou_sql::connections::FILE_NAME,
     "terminal-connections.json",
     "outlook-client-id",
-    "quark-client-id",
 ];
 
 fn archive(dir: &Path) -> Result<PathBuf> {

@@ -81,10 +81,6 @@ fn settings() -> &'static [Setting] {
             "Space-separated IDs, e.g. db mail otp calendar todo. Settings stays last.",
         ));
         for addon in crate::addons::descriptors() {
-            // Both opt-ins live in Advanced features, outside the general add-on index.
-            if addon.id.as_str() == "quark" {
-                continue;
-            }
             fields.push(Setting::new(
                 format!("addons.{}.enabled", addon.id),
                 "Add-ons",

@@ -44,7 +44,8 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - Run `remote server install` to upgrade without stopping active terminals. The host downloads the verified release first. If that fails, the client uploads changed blocks or the full binary.
 - [SSH workspaces](docs/usage.md#workspace-ipv6) learn a remote IPv6 address on login and try it first on reconnect. Network failures fall back to the original SSH destination.
 - On Linux, **Sessions → Connection center** shows [automatic SSH routing](docs/usage.md#automatic-ssh-routing-on-linux). Open **Advanced network settings** for host addresses and interface overrides.
-- Enable **Quark Drive** or **USB mapping** separately in **Settings → Advanced features**. Both are hidden by default.
+- Enable the bundled [Quark Drive plugin](docs/usage.md#quark-drive) in **Settings → Add-ons**. Open **File → Quark Drive** and scan with the Quark app.
+- Enable **USB mapping** in **Settings → Advanced features**.
 - On Linux, USB mapping shares a serial port or a mounted drive with a trusted Linux SSH host. Drive access is read-only.
 - Use **Tab / Shift+Tab** to follow the on-screen field order. In fields with suggestions,
   **Ctrl+Space** shows matches, **↑↓** selects, **Tab** completes and **Esc** closes the list.

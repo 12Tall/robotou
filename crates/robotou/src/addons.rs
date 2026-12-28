@@ -404,7 +404,6 @@ pub fn configure(text: &str) -> Result<(), String> {
         registry.remember_enablement(&saved);
         sync_vault_registrations(&registry);
     }
-    crate::quark::configure(text);
     Ok(())
 }
 

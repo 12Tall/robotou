@@ -52,7 +52,6 @@ pub(crate) struct Mount {
     events: Receiver<Result<Event>>,
     pub ready: bool,
     pub(super) mode: Mode,
-    pub webapi: bool,
     pub label: String,
 }
 
@@ -114,13 +113,7 @@ fn local_command(mode: Mode) -> Result<Command> {
 }
 
 impl Mount {
-    pub(super) fn start(
-        app: &App,
-        item: Entry,
-        target: Target,
-        mode: Mode,
-        webapi: bool,
-    ) -> Result<Self> {
+    pub(super) fn start(app: &App, item: Entry, target: Target, mode: Mode) -> Result<Self> {
         if !Mode::choices(target.can_share()).contains(&mode) {
             return Err(Error::Mount);
         }
@@ -144,7 +137,7 @@ impl Mount {
             .name("quark-mount".into())
             .spawn(move || {
                 let run = || {
-                    let client = drive::connect(webapi)?;
+                    let client = drive::connect()?;
                     run_helpers(
                         commands,
                         client.as_ref(),
@@ -165,7 +158,6 @@ impl Mount {
             events,
             ready: false,
             mode,
-            webapi,
             label,
         })
     }

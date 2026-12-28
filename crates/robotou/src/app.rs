@@ -3940,7 +3940,6 @@ impl App {
                             }
                             crate::addons::set_runtime_enabled(&id, false)
                                 .map_err(anyhow::Error::msg)?;
-                            crate::quark::configure(text);
                         }
                     } else if enabled
                         && matches!(id.as_str(), "todo" | "calendar" | "memo" | "contacts")

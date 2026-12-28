@@ -1283,29 +1283,19 @@ Resting the pointer on an entry shows its path from the top and its git state.
 
 ### Quark Drive
 
-Quark Drive is hidden by default. Turn it on in **Settings → Advanced features** or
-set `enabled = true` under `[addons.quark]` and restart. Explicit choices survive upgrades.
-Unmount before switching it off.
+Enable **Quark Drive** in `plugin builtin` or **Settings → Add-ons**.
+Open **File → Quark Drive** or run `quark`. Scan the code with the Quark app and
+confirm on your phone. The drive opens automatically. Esc cancels sign-in.
+If space is limited, enlarge the terminal to the dimensions shown.
+The plugin replaces expired codes while waiting for confirmation.
 
-**Optional yapp WebAPI backend (experimental, read-write).** Use a trusted local copy of
-`yapp/quark-webapi` with the dependencies in its `requirements.txt` installed.
-Set `enabled = true` and `backend = "webapi"` under `[addons.quark]` in your user config.
-From the robotou source root, sign in locally with the Quark app, then launch robotou.
+The bundled plugin uses an unofficial web API. The Linux client needs Python 3 and
+requests (the `python3-requests` package on Debian and Ubuntu).
+The session stays in the local profile's data directory. Only the client signs in.
+The plugin checks an idle session every five minutes. Unmount before disabling.
+Disabling the plugin or exiting stops keepalive. A valid session skips the scan next time.
 
-```sh
-export ROBOTOU_QUARK_WEBAPI="$(realpath ../yapp/quark-webapi)"
-export ROBOTOU_QUARK_PYTHON="$(command -v python3)"
-(cd "$ROBOTOU_QUARK_WEBAPI" && "$ROBOTOU_QUARK_PYTHON" -m quarkpan login)
-./target/debug/robotou
-```
-
-Keep these variables set when launching robotou. The interpreter defaults to `python3`.
-To use a virtual environment, specify its interpreter's absolute path.
-The unofficial Python client manages sign-in locally. Never copy its login files to the SSH host.
-While enabled, the client checks membership after five idle minutes. Disabling the add-on
-or exiting stops keepalive. If authorization expires, repeat the local login and press F5.
-
-**In-app access with WebAPI.** Local and SSH workspaces use the same drive on the client.
+**In-app access.** Local and SSH workspaces use the same drive on the client.
 Open **File → Quark Drive** or run `open quark:/docs/note.txt`. No system mount is required.
 Enter opens folders and UTF-8 files up to 2 MiB. In the editor, Ctrl+S saves to Quark and
 Esc goes back, asking before discarding changes. Saving checks the original revision and
@@ -1315,50 +1305,10 @@ a file and a folder, Enter to confirm, F2 to rename and F5 to refresh. Ctrl+S in
 copies the selection to the workspace. Delete and Ctrl+R use recovery as described below.
 Plugins can also use [Quark paths](#quark-plugin-files).
 
-**Sign in by QR code (experimental).** Choose **File → Quark Drive → Register a QR app**.
-This requires an application approved by Quark for agent authorization. An administrator
-can choose **Register a QR app** to enter the application's ID, signing key and registered
-agent ID locally. This preview has no bundled registration and has only been tested offline.
-
-When Quark returns an authorization page, scan the terminal code and confirm on your phone.
-Press R to request another code, Ctrl+C to copy the current authorization URL or Esc to cancel.
-Small terminals show the required size. Keep the code and URL private.
-
-Signing in on the Quark website does not grant robotou access. Choose **Sign in with saved settings** or press Ctrl+L to retry your configured authorization method.
-
-**Try the local simulator.** Build with `cargo build -p robotou --features quark-sandbox`
-and set `backend = "sandbox"` under `[addons.quark]` in your user config. Unmount
-any active drive first. Open **File → Quark Drive** and select either simulation.
-The device flow uses a virtual clock. The browser flow runs on IPv4 loopback.
-Both use generated samples and leave your real account untouched. Try losing an
-upload reply and reconciling it, or queue a sample offline and reconnect.
-Closing the picker ends simulated access. Samples and the write journal persist
-under `quark-sandbox` in the data directory. Remove the setting to restore the
-normal picker. A build without this feature rejects the sandbox setting.
-
-**Copy or mount files in robotou (experimental).** Choose **Set up browser authorization**.
-You need a registered application with the callback `http://127.0.0.1:43867/quark/callback`.
-Enter the application ID, signing key and OAuth client secret locally. Esc discards the
-form and returns to the welcome screen. Click **Save and sign in** or
-press Ctrl+S to open browser authorization. With an existing browser registration the browser
-opens automatically when sign-in is needed. Ctrl+L starts another sign-in.
-
-While authorization is pending, press Ctrl+C to copy the current authorization
-URL. Open it within three minutes on the computer running robotou. If the page
-shows a QR code, scan that code with the Quark app. Opening the authorization URL
-on a phone sends the loopback callback to the phone. Esc cancels the attempt.
-The native Rust client uses your registered application. No Node.js runtime or
-Quark Skill installation is needed.
-
-After authorization the OS keyring stores the signing key, secret and access token under
-service `robotou-quark`, accounts `<app-id>:sign`, `<app-id>:secret` and `<app-id>:access`.
-The public ID is saved in the profile's `quark-client-id` unless `ROBOTOU_QUARK_CLIENT_ID` is set.
-
-Select a destination folder in Files, then choose **File → Quark Drive** or run `quark`.
-With a file selected, its parent is the destination. Press Ctrl+L to sign in through the
-browser if needed. Type to filter, Enter to enter a folder, Backspace to clear one character
-or go up, and F5 to refresh. Press Ctrl+S on a file or folder, check the destination and
-press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
+**Copy to a workspace.** Select a destination folder in Files, then open Quark Drive.
+With a file selected, its parent is the destination. Type to filter and use Backspace
+to remove a character or go up. Press Ctrl+S on a file or folder, check the destination
+and press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
 
 **Delete from the browser.** Unmount first. Press Delete on a row or right-click it.
 Check the name. Cancel is selected initially. Press Down then Enter to move the file
@@ -2053,7 +2003,7 @@ are refused; the editor accepts UTF-8 files up to 1 MiB.
 
 Use **Export settings** in the Settings header or run `settings export`.
 The ZIP appears under `exports/` in the configuration directory. It contains the saved
-config and keymap, SQL and terminal connections, Outlook and Quark application IDs,
+config and keymap, SQL and terminal connections, the Outlook application ID,
 and plugin manifests. Unsaved drafts, key files, vaults, plugin programs and session
 data are excluded. The ZIP is unencrypted. Inline values and paths remain intact.
 Inspect the files before transfer. On the new client, close robotou, copy the contents

@@ -4,7 +4,8 @@ import resource
 import sys
 from pathlib import Path
 
-sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, str(Path.cwd()))
+profile = Path(sys.argv[1]) / "session.json"
 try:
     from quarkpan import NotLoggedIn, QuarkClient
 except ImportError:
@@ -77,15 +78,49 @@ class Changed(Exception):
     pass
 
 
+def show(url):
+    print(json.dumps({"qr": url}), flush=True)
+
+
+class SignIn(QuarkClient):
+    """Let the active picker accept the login before it becomes persistent."""
+    pending = True
+
+    def save(self):
+        if self.pending:
+            print('{"approved":true}', flush=True)
+            if sys.stdin.buffer.readline() != b"accept\n":
+                sys.exit(0)
+            self.pending = False
+            self.cookie_file = profile
+        super().save()
+
+
 client = None
 for line in sys.stdin.buffer:
     try:
-        if client is None:
-            client = QuarkClient()
-        result = run(client, json.loads(line))
+        request = json.loads(line)
+        if request["op"] == "login":
+            # A fresh login uses no browser profile or previously issued session.
+            fresh = SignIn(cookie_file=Path.cwd() / "unused")
+            fresh.login(show, timeout=300)
+            client = fresh
+            result = None
+        elif client is None and not profile.exists():
+            print('{"error":3}', flush=True)
+            continue
+        else:
+            if client is None:
+                try:
+                    client = QuarkClient(cookie_file=profile)
+                except (ValueError, KeyError, TypeError):
+                    # A damaged profile must still allow a fresh scan.
+                    print('{"error":3}', flush=True)
+                    continue
+            result = run(client, request)
         reply = json.dumps({"ok": result}, ensure_ascii=True)
     except NotLoggedIn:
-        # Wait for the user to authorize again outside robotou.
+        # The picker starts a new scan for interactive reads only.
         client = None
         reply = '{"error":3}'
     except OverflowError:

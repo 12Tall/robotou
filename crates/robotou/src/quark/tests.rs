@@ -113,7 +113,7 @@ fn picker_filters_and_confirms_without_starting_a_transfer_on_first_enter() {
     assert_eq!(picker.rows().len(), 1);
     assert!(picker.rows()[0].contains("two.txt"));
     app.mode = Mode::Quark(Box::new(picker));
-    app.handle_quark_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_quark_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     let Mode::Quark(p) = &app.mode else { panic!() };
     assert!(p.confirm.is_some() && p.worker.is_none());
     for _ in 0..3 {
@@ -310,283 +310,6 @@ fn quark_delete_defaults_to_cancel_and_rejects_repeat_in_a_narrow_picker() {
 }
 
 #[test]
-fn opening_drive_only_requests_browser_for_missing_authorization() {
-    struct Offline(Error);
-    impl Drive for Offline {
-        fn browse(&self, parent: &str, _: &AtomicBool, _: Instant) -> Result<Vec<Entry>> {
-            assert_eq!(parent, "0");
-            Err(self.0)
-        }
-        fn download(&self, _: &Entry, _: &Path, _: &AtomicBool, _: Instant) -> Result<()> {
-            unreachable!()
-        }
-    }
-    let stop = AtomicBool::new(false);
-    assert!(matches!(
-        open_drive(&Offline(Error::SignIn), &stop),
-        Ok(Response::NeedsLogin)
-    ));
-    assert!(matches!(
-        open_drive(&Offline(Error::Command), &stop),
-        Err(Error::Command)
-    ));
-    assert!(matches!(
-        open_drive(&Fake(Vec::new()), &stop),
-        Ok(Response::Listed(_, _))
-    ));
-    stop.store(true, Ordering::Release);
-    assert!(open_drive(&Offline(Error::SignIn), &stop).is_err());
-}
-
-#[test]
-fn quark_welcome_never_opens_or_copies_the_public_website() {
-    use setup::Action;
-    let mut page = setup::Welcome::default();
-    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    assert!(matches!(page.key(enter), Some(Action::Advanced)));
-    page.choose(1);
-    assert!(matches!(page.key(enter), Some(Action::RegisterQr)));
-    page.choose(2);
-    assert!(matches!(page.key(enter), Some(Action::Login)));
-    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-    assert!(matches!(page.key(ctrl('l')), Some(Action::Login)));
-    assert!(page.key(ctrl('c')).is_none());
-    assert!(!page.rows().join(" ").contains("https://"));
-    for key in [enter, ctrl('l'), ctrl('c')] {
-        let mut repeated = key;
-        repeated.kind = KeyEventKind::Repeat;
-        assert!(page.key(repeated).is_none());
-    }
-}
-
-#[test]
-fn quark_welcome_hides_fields_and_returns_from_advanced_setup() {
-    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    use ratatui::{backend::TestBackend, Terminal};
-    let mut app = App::new_default();
-    let (tx, rx) = mpsc::channel();
-    tx.send(Ok(Response::Setup(Error::Missing))).unwrap();
-    app.mode = Mode::Quark(Box::new(Picker {
-        worker: Some(Worker {
-            cancel: Arc::default(),
-            rx,
-            title: "test",
-            restore_count: 0,
-        }),
-        ..Default::default()
-    }));
-    assert!(app.poll_quark());
-    let Mode::Quark(state) = &mut app.mode else {
-        panic!()
-    };
-    assert!(state.welcome.is_some() && state.setup.is_none());
-    state.paste("ignored-paste");
-    assert!(state.query.is_empty() && !state.can_delete(0));
-    assert_eq!(state.setup_click(2, 2), Some(false));
-    assert_eq!(state.setup_click(4, 1), Some(false));
-    assert_eq!(state.cursor(), 0);
-    let mut term = Terminal::new(TestBackend::new(34, 11)).unwrap();
-    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
-        term.draw(|frame| crate::ui::render(frame, &mut app))
-            .unwrap();
-        let screen = term.backend().to_string();
-        assert!(screen.contains("配置浏览器授权"));
-        assert!(screen.contains("扫码应用设置"));
-        assert!(!screen.contains("https://pan.quark.cn/"));
-        assert!(screen.contains("官网登录无法连接"));
-        assert!(!screen.contains("签名密钥"));
-    });
-    app.handle_mouse_at(
-        MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 4,
-            row: 2,
-            modifiers: KeyModifiers::NONE,
-        },
-        Instant::now(),
-    );
-    let Mode::Quark(state) = &mut app.mode else {
-        panic!()
-    };
-    let form = state
-        .setup
-        .as_mut()
-        .expect("single click opens advanced setup");
-    form.choose(1);
-    state.paste("fixture-signing");
-    app.handle_quark_key(KeyCode::Esc.into());
-    let Mode::Quark(state) = &app.mode else {
-        panic!()
-    };
-    assert!(state.setup.is_none() && state.worker.is_none());
-    assert_eq!(state.cursor(), 0);
-    app.handle_quark_key(KeyCode::Enter.into());
-    let Mode::Quark(state) = &app.mode else {
-        panic!()
-    };
-    assert!(state.setup.as_ref().unwrap().signing.is_empty());
-    app.handle_quark_key(KeyCode::Esc.into());
-    app.handle_quark_key(KeyCode::Esc.into());
-    assert!(matches!(app.mode, Mode::Normal));
-}
-
-#[test]
-fn setup_validates_masks_and_discards_input_without_saving() {
-    let mut picker = Picker {
-        setup: Some(setup::Setup::default()),
-        ..Default::default()
-    };
-    let mut app = App::new_default();
-    let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-    picker.paste("fixture-id");
-    assert!(!picker.key(save, &mut app));
-    assert_eq!(picker.cursor(), 1);
-    picker.paste("fixture-signing");
-    picker.key(KeyCode::Tab.into(), &mut app);
-    picker.paste("fixture-secret");
-    let display = format!("{picker:?} {} {:?}", picker.header(), picker.rows());
-    assert!(display.contains("fixture-id"));
-    assert!(!display.contains("fixture-signing") && !display.contains("fixture-secret"));
-    let mut repeated = save;
-    repeated.kind = KeyEventKind::Repeat;
-    picker.key(repeated, &mut app);
-    assert!(picker.worker.is_none());
-    picker.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT), &mut app);
-    assert_eq!(picker.cursor(), 1);
-    assert!(picker.key(KeyCode::Esc.into(), &mut app));
-}
-
-#[test]
-fn quark_backend_selection_fails_closed() {
-    assert_eq!(backend(""), Ok(Backend::Native));
-    assert_eq!(
-        backend("[addons.quark]\nbackend='native'"),
-        Ok(Backend::Native)
-    );
-    assert_eq!(
-        backend("[addons.quark]\nbackend='sandbox'"),
-        Ok(Backend::Sandbox)
-    );
-    let mut app = App::new_default();
-    for config in [
-        "[addons.quark]\nbackend='unknown'",
-        "[addons.quark]\nbackend=false",
-        "[addons]\nquark='sandbox'",
-        "[malformed",
-    ] {
-        let mut picker = Picker::configured(config);
-        assert_eq!(picker.error, Some(Error::Backend));
-        assert!(!picker.key(KeyCode::F(5).into(), &mut app));
-        assert!(!picker.key(
-            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
-            &mut app
-        ));
-        assert!(picker.worker.is_none());
-        assert!(picker.key(KeyCode::Esc.into(), &mut app));
-    }
-    let picker = Picker::configured("[addons.quark]\nbackend='sandbox'");
-    assert!(picker.worker.is_none());
-    #[cfg(not(feature = "quark-sandbox"))]
-    assert_eq!(picker.error, Some(Error::Backend));
-    #[cfg(feature = "quark-sandbox")]
-    assert!(picker.demo.is_some());
-}
-
-#[cfg(feature = "quark-sandbox")]
-#[test]
-fn quark_sandbox_never_routes_to_native_and_clears_cached_listing_on_revoke() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new_default();
-    let mut picker = Picker {
-        demo: Some(Box::new(sandbox::Screen::new(dir.path().to_owned()))),
-        ..Default::default()
-    };
-    picker.paste("ignored");
-    assert!(picker.query.is_empty());
-    assert_eq!(picker.setup_click(2, 1), Some(false));
-    assert_eq!(picker.setup_click(1, 2), Some(false));
-    assert!(!picker.key(
-        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
-        &mut app
-    ));
-    assert!(!picker.key(KeyCode::F(5).into(), &mut app));
-    assert!(picker.worker.is_none());
-    app.mode = Mode::Quark(Box::new(picker));
-    let mut select = |row| {
-        let Mode::Quark(state) = &mut app.mode else {
-            panic!()
-        };
-        assert_eq!(state.setup_click(row, 1), Some(true));
-        app.handle_quark_key(KeyCode::Enter.into());
-        let limit = Instant::now() + Duration::from_secs(5);
-        while !app.poll_quark() {
-            assert!(Instant::now() < limit);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let Mode::Quark(state) = &app.mode else {
-            panic!()
-        };
-        assert!(state.worker.is_none() && !state.can_delete(0));
-        state.rows().join("\n")
-    };
-    assert!(select(0).contains("welcome.txt"));
-    assert!(select(0).contains(tr("Verified welcome.txt and removed the temporary copy")));
-    assert!(select(2).contains(&format!("{} 1", tr("Unconfirmed"))));
-    assert!(select(3).contains(&format!("{} 0", tr("Unconfirmed"))));
-    assert!(select(4).contains("welcome.txt"));
-    assert!(select(0).contains(&format!("{} 1", tr("Queued uploads"))));
-    assert!(!select(2).contains("welcome.txt"));
-    assert!(select(0).contains(tr("Simulated access revoked")));
-    app.handle_quark_key(KeyCode::Esc.into());
-    assert!(!matches!(app.mode, Mode::Quark(_)));
-}
-
-#[test]
-fn quark_authorization_link_only_lives_while_the_login_worker_waits() {
-    let mut app = App::new_default();
-    let url = "https://pan.quark.cn/open/v1/oauth/authorize?client_id=example&state=sample";
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    app.mode = Mode::Quark(Box::new(Picker {
-        worker: Some(Worker {
-            cancel: cancel.clone(),
-            rx,
-            title: "login",
-            restore_count: 0,
-        }),
-        ..Default::default()
-    }));
-    let send_link = || {
-        tx.send(Ok(Response::LoginLink(Some(setup::LoginLink::new(
-            url, false,
-        )))))
-        .unwrap()
-    };
-    send_link();
-    assert!(app.poll_quark());
-    let Mode::Quark(picker) = &mut app.mode else {
-        panic!()
-    };
-    assert!(picker.worker.is_some());
-    assert!(picker.keys().contains(&("Ctrl+C", "copy URL")));
-    assert!(!picker.rows().join("").contains("sample"));
-    let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
-    picker.link.as_mut().unwrap().copy(&mut clipboard);
-    assert_eq!(clipboard.get().as_deref(), Some(url));
-    tx.send(Ok(Response::LoginLink(None))).unwrap();
-    assert!(app.poll_quark());
-    let Mode::Quark(picker) = &app.mode else {
-        panic!()
-    };
-    assert!(picker.link.is_none() && picker.worker.is_some());
-    send_link();
-    assert!(app.poll_quark());
-    app.handle_quark_key(KeyCode::Esc.into());
-    assert!(cancel.load(Ordering::Acquire));
-    assert!(!matches!(app.mode, Mode::Quark(_)));
-}
-
-#[test]
 fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
     use ratatui::{
         backend::TestBackend,
@@ -599,13 +322,13 @@ fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
             80,
             35,
             Color::Black,
-            "https://pan.quark.cn/approve?ticket=first",
+            "https://su.quark.cn/4_eMHBJ?token=first",
         ),
         (
             110,
             48,
             Color::White,
-            "https://pan.quark.cn/approve?ticket=second",
+            "https://su.quark.cn/4_eMHBJ?token=second",
         ),
     ] {
         let mut app = App::new_default();
@@ -613,7 +336,6 @@ fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
         let cancel = Arc::new(AtomicBool::new(false));
         app.mode = Mode::Quark(Box::new(Picker {
             qr: Some(web_qr::Login {
-                app: None,
                 page: None,
                 error: None,
             }),
@@ -635,16 +357,17 @@ fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
             panic!()
         };
         let page = state.qr.as_mut().unwrap().page.as_mut().unwrap();
-        let mut clipboard = robotou_core::clipboard::Clipboard::internal_only();
-        page.copy(&mut clipboard);
-        assert_eq!(clipboard.get().as_deref(), Some(url));
         let qr = page
             .area(ratatui::layout::Rect::new(0, 0, width, height))
             .unwrap();
         assert!(page
             .area(ratatui::layout::Rect::new(0, 0, 20, 10))
             .is_none());
-        assert!(!state.rows().join("").contains("ticket"));
+        assert!(!state.rows().join("").contains("token"));
+        assert_eq!(state.keys(), vec![("Esc", "cancel")]);
+        assert!(!state.qr_key(KeyCode::Char('r').into()));
+        assert!(!state.qr_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!cancel.load(Ordering::Acquire));
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|frame| {
             frame.render_widget(
@@ -658,7 +381,7 @@ fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
         let scale = 6;
         let mut image = rqrr::PreparedImage::prepare_from_greyscale(
             usize::from(qr.width - 2) * scale,
-            usize::from(qr.height - 3) * 2 * scale,
+            usize::from(qr.height - 2) * 2 * scale,
             |x, y| {
                 let cell = &cells[(
                     qr.x + 1 + (x / scale) as u16,
@@ -689,25 +412,18 @@ fn quark_terminal_qr_encodes_the_live_link_and_cancels_on_escape() {
         assert!(tx
             .send(Ok(Response::QrApproved(mpsc::channel().0)))
             .is_err());
-        let Mode::Quark(state) = &app.mode else {
-            panic!()
-        };
-        assert!(state.welcome.is_some() && !state.qr_active());
+        assert!(matches!(app.mode, Mode::Normal));
     }
 }
 
 #[test]
-fn quark_qr_refresh_retires_the_old_worker_and_expired_code() {
+fn quark_retired_code_rejects_late_approval() {
     let mut app = App::new_default();
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let page = web_qr::Page::new(
-        "https://pan.quark.cn/approve?ticket=expired",
-        Instant::now(),
-    );
+    let page = web_qr::Page::new("https://su.quark.cn/4_eMHBJ?token=expired", Instant::now());
     app.mode = Mode::Quark(Box::new(Picker {
         qr: Some(web_qr::Login {
-            app: None,
             page: Some(page),
             error: None,
         }),
@@ -728,7 +444,7 @@ fn quark_qr_refresh_retires_the_old_worker_and_expired_code() {
     };
     assert!(p.qr.as_ref().unwrap().page.is_none());
     assert_eq!(p.qr.as_ref().unwrap().error, Some(Error::QrExpired));
-    assert!(p.wants_qr_refresh(KeyCode::Char('r').into()));
+    assert_eq!(p.keys(), vec![("Esc", "cancel")]);
     assert!(p.worker.is_none());
     assert!(cancel.load(Ordering::Acquire));
     assert!(tx
@@ -736,52 +452,17 @@ fn quark_qr_refresh_retires_the_old_worker_and_expired_code() {
         .is_err());
 }
 
-#[test]
-fn quark_no_registration_has_no_misleading_login_code() {
-    let mut app = App::new_default();
-    let (tx, rx) = mpsc::channel();
-    tx.send(Err(Error::Missing)).unwrap();
-    app.mode = Mode::Quark(Box::new(Picker {
-        qr: Some(web_qr::Login {
-            app: None,
-            page: None,
-            error: None,
-        }),
-        worker: Some(Worker {
-            cancel: Arc::default(),
-            rx,
-            title: "qr",
-            restore_count: 0,
-        }),
-        ..Default::default()
-    }));
-    assert!(app.poll_quark());
-    let Mode::Quark(p) = &app.mode else { panic!() };
-    assert!(p.qr.is_none());
-    assert!(p.rows().contains(&Error::QrUnavailable.text().to_string()));
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn quark_webapi_picker_has_optional_shared_writes_and_rechecks_ssh() {
     use ratatui::{backend::TestBackend, Terminal};
-    assert_eq!(
-        backend("[addons.quark]\nbackend='webapi'"),
-        Ok(Backend::WebApi)
-    );
     let mut app = crate::remote_tests::quark_workspace();
     let mut picker = Picker {
         entries: vec![entry("共享", "folder", true)],
-        webapi: true,
         ..Picker::default()
     };
     picker.filter();
     assert!(picker.can_delete(0));
-    picker.key(
-        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
-        &mut app,
-    );
-    assert!(picker.worker.is_none());
     assert_eq!(
         mount::Mode::choices(false),
         [mount::Mode::Read, mount::Mode::Write]

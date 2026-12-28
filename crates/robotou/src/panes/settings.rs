@@ -753,7 +753,12 @@ impl Pane for SettingsPane {
         // The app's: what Settings' buttons open elsewhere.
         if matches!(
             id,
-            "plugins.list" | "plugins.test_mcp" | "sync.now" | "sync.retry" | "sync.history"
+            "plugins.list"
+                | "plugins.builtin"
+                | "plugins.test_mcp"
+                | "sync.now"
+                | "sync.retry"
+                | "sync.history"
         ) {
             ctx.run(id, args.to_vec());
             return true;

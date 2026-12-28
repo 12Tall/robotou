@@ -1,19 +1,42 @@
 //! Bundled Quark Drive add-on. Only the local client talks to Quark.
 use robotou_addon_api::{
     AddonDescriptor, AddonId, AddonLifecycle, AddonRegistration, CommandDescriptor, CommandTarget,
-    Registry, RegistryError,
+    DataRootDescriptor, DataRootId, Registry, RegistryError,
 };
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
-mod native;
-pub use native::{Client, Failure, QrApp, REDIRECT};
-#[cfg(feature = "sandbox")]
-pub mod sandbox;
+mod client;
+pub use client::{Client, Failure};
 
-struct Lifecycle;
+#[derive(Default)]
+struct Lifecycle(Mutex<Option<PathBuf>>);
+
 impl AddonLifecycle for Lifecycle {
-    fn start(&self) -> Result<(), String> {
+    fn set_data_root(&self, _: &DataRootId, path: &Path) -> Result<(), String> {
+        *self
+            .0
+            .lock()
+            .map_err(|_| "Quark data directory unavailable")? = Some(path.into());
         Ok(())
+    }
+
+    fn start(&self) -> Result<(), String> {
+        let root = self
+            .0
+            .lock()
+            .map_err(|_| "Quark data directory unavailable")?
+            .clone();
+        if let Some(root) = root {
+            client::start(root).map_err(|_| "Quark plugin could not start")?;
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        client::shutdown();
     }
 }
 
@@ -37,8 +60,12 @@ pub fn register(registry: &mut Registry) -> Result<(), RegistryError> {
             launchers: vec![],
             keys: vec![],
             settings: vec![],
-            data_roots: vec![],
+            data_roots: vec![DataRootDescriptor {
+                id: DataRootId::new("profile").unwrap(),
+                directory: "quark",
+                vault_file: None,
+            }],
         },
-        lifecycle: Arc::new(Lifecycle),
+        lifecycle: Arc::new(Lifecycle::default()),
     })
 }

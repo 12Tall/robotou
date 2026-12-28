@@ -1926,16 +1926,17 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
         on: false,
     }));
     for descriptor in crate::addons::descriptors() {
-        if descriptor.id.as_str() == "quark" {
-            continue;
-        }
         let enabled_path = path(&["addons", descriptor.id.as_str(), "enabled"]);
         let enabled = lookup(table, &enabled_path);
         let default = crate::addons::default_enabled(descriptor.id.as_str());
         out.push(Row::Field(Field {
             path: enabled_path,
-            label: descriptor.title.to_string(),
-            help: "Bundled add-on enabled for this profile",
+            label: tr(descriptor.title).to_string(),
+            help: if descriptor.id.as_str() == "quark" {
+                "Open Quark Drive in File and scan with the Quark app. Unmount before disabling."
+            } else {
+                "Bundled add-on enabled for this profile"
+            },
             control: Control::Toggle,
             default: default.to_string(),
             value: enabled.map(shown),
@@ -1955,31 +1956,24 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
 
     out.push(Row::Heading("Advanced features"));
     let usb_enabled = crate::addons::usb_configured(table);
-    for (at, label, help) in [
-        (
-            path(&["addons", "quark", "enabled"]),
-            "Quark Drive",
-            "Show Quark Drive in File. Unmount before disabling.",
-        ),
-        (
-            path(&["advanced", "usb_mapping"]),
-            "USB mapping",
-            "Show USB devices in File and remote host settings. Turning off stops sharing.",
-        ),
-    ] {
-        let value = lookup(table, &at);
-        out.push(Row::Field(Field {
-            path: at,
-            label: tr(label).to_string(),
-            help,
-            control: Control::Toggle,
-            default: "false".into(),
-            value: value.map(shown),
-            on: value.and_then(toml::Value::as_bool).unwrap_or(false),
-        }));
-    }
+    let at = path(&["advanced", "usb_mapping"]);
+    let value = lookup(table, &at);
+    out.push(Row::Field(Field {
+        path: at,
+        label: tr("USB mapping").to_string(),
+        help: "Show USB devices in File and remote host settings. Turning off stops sharing.",
+        control: Control::Toggle,
+        default: "false".into(),
+        value: value.map(shown),
+        on: value.and_then(toml::Value::as_bool).unwrap_or(false),
+    }));
 
     out.push(Row::Heading("Plugins"));
+    out.push(Row::Button(
+        "Built-in plugins",
+        String::new(),
+        Button::Command("plugins.builtin"),
+    ));
     out.push(Row::Button(
         "Plugins: list, enable, disable…",
         String::new(),
@@ -2500,6 +2494,10 @@ mod tests {
             .rows
             .iter()
             .any(|row| matches!(row, Row::Button(_, _, Button::Command("plugins.list")))));
+        assert!(form
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Button(_, _, Button::Command("plugins.builtin")))));
     }
 
     #[test]

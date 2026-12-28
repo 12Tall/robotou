@@ -167,10 +167,19 @@ fn advanced_commands_stay_hidden_in_search_and_custom_shortcuts_until_enabled() 
         app.keymap
             .merge_toml(&format!("[[bind]]\nkey='alt+s'\ncommand='{id}'"))
             .unwrap();
-        assert!(!search(&mut app, query).rows.iter().any(
-            |row| matches!(&row.action,Action::Command{id: name,..} if name==id)
-                || matches!(&row.action,Action::Setting(path) if path.contains(query))
-        ));
+        let results = search(&mut app, query);
+        assert!(!results
+            .rows
+            .iter()
+            .any(|row| matches!(&row.action,Action::Command{id: name,..} if name==id)));
+        // A disabled bundled plugin can still be found and enabled in Settings.
+        assert_eq!(
+            results
+                .rows
+                .iter()
+                .any(|row| matches!(&row.action,Action::Setting(path) if path.contains(query))),
+            query == "quark"
+        );
         for (text, expected) in [("", false), (config, true), ("", false)] {
             app.execute("addons.configure", vec![text.into()]).unwrap();
             assert_eq!(

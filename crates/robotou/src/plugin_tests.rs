@@ -202,6 +202,27 @@ pub(crate) fn fake_plugins(home: &std::path::Path, name: &str, more_config: &str
 }
 
 #[test]
+fn quark_is_managed_as_a_bundled_plugin() {
+    let mut app = App::new_default();
+    for enabled in [false, true, false] {
+        crate::addons::set_runtime_enabled("quark", enabled).unwrap();
+        app.execute("plugins.builtin", Vec::new()).unwrap();
+        let crate::modes::Mode::Context(menu) = &app.mode else {
+            panic!("expected a built-in plugin picker");
+        };
+        let item = menu
+            .items
+            .iter()
+            .find(|item| item.command.as_str() == "settings.show addons.quark.enabled")
+            .unwrap();
+        assert!(item
+            .label
+            .contains(if enabled { "enabled" } else { "disabled" }));
+        assert_eq!(app.command_visible("drive.quark"), enabled);
+    }
+}
+
+#[test]
 fn builtin_plugin_menu_keeps_otp_separate_from_external_grants() {
     let mut app = App::new_default();
     for enabled in [false, true] {

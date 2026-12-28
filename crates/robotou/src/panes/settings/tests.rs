@@ -1098,7 +1098,8 @@ fn settings_export_button_creates_a_portable_private_profile_without_keys_or_bin
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
     }
     let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
-    assert_eq!(zip.len(), 8);
+    assert_eq!(zip.len(), 7);
+    assert!(zip.by_name("config/quark-client-id").is_err());
     assert!(zip.by_name("config/plugins/example/plugin.toml").is_ok());
     assert!(zip.by_name("config/keys/test.key").is_err());
     let mut text = String::new();

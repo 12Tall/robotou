@@ -9,7 +9,6 @@ publish = false
 default = ["mail", "desktop"]
 desktop = ["dep:libloading", "dep:wry", "dep:gtk", "dep:webkit2gtk", "dep:flate2", "dep:javascriptcore-rs", "dep:hayro", "dep:objc2-web-kit", "dep:objc2-app-kit", "dep:block2", "robotou-core/wayland-clipboard", "robotou-core/image-clipboard", "dep:winit", "dep:unicode-segmentation", "dep:softbuffer", "dep:cosmic-text", "dep:tiny-skia", "dep:ksni", "dep:tray-icon", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:objc2", "dep:objc2-foundation"]
 mail = ["dep:robotou-mail-addon"]
-quark-sandbox = ["robotou-quark-addon/sandbox"]
 
 [[bin]]
 name = "robotou"
