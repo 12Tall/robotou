@@ -447,6 +447,7 @@ pub struct App {
     pub(crate) transfers: crate::transfer::app::TransferCoordinator,
     #[cfg(target_os = "linux")]
     pub(crate) usb_share: Option<crate::usb::share::Mapping>,
+    pub(crate) quark_workspace: crate::quark::workspace::WorkspaceDrive,
     pub(crate) quark_mount: Option<crate::quark::mount::Mount>,
     /// Synchronizes editor dirty transitions with every local publication.
     pub(crate) local_publication_gate: crate::publication_gate::PublicationGate,
@@ -739,6 +740,7 @@ impl App {
             transfers: crate::transfer::app::TransferCoordinator::default(),
             #[cfg(target_os = "linux")]
             usb_share: None,
+            quark_workspace: Default::default(),
             quark_mount: None,
             local_publication_gate,
             jobs_frame: 0,
@@ -1685,6 +1687,7 @@ impl App {
         {
             dirty |= self.poll_route_monitor();
         }
+        dirty |= self.poll_workspace_drive();
         dirty |= self.poll_quark_mount();
         #[cfg(target_os = "linux")]
         {
@@ -3344,6 +3347,7 @@ impl App {
         });
         let in_place = id.starts_with("settings.")
             || id.starts_with("debug.")
+            || id.starts_with("notebook.")
             || id.starts_with("sessions.")
             || id.starts_with("preview.")
             || addon_in_place
@@ -5293,6 +5297,20 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("project.replace", "Replace in files")
             .slash("project replace")
             .args("[--regex] <text> --with <new text>"),
+        CommandSpec::new("notebook.kernel", "Choose notebook kernel").slash("notebook kernel"),
+        CommandSpec::new("notebook.jx", "Use JX kernel").slash("notebook jx"),
+        CommandSpec::new("notebook.python", "Use Python kernel").slash("notebook python"),
+        CommandSpec::new("notebook.node", "Use Node.js kernel").slash("notebook node"),
+        CommandSpec::new("notebook.run", "Run cell").slash("notebook run"),
+        CommandSpec::new("notebook.all", "Run all cells").slash("notebook all"),
+        CommandSpec::new("notebook.stop", "Stop and reset kernel").slash("notebook stop"),
+        CommandSpec::new("notebook.edit", "Edit cell").slash("notebook edit"),
+        CommandSpec::new("notebook.code", "Insert code cell").slash("notebook code"),
+        CommandSpec::new("notebook.markdown", "Insert Markdown cell").slash("notebook markdown"),
+        CommandSpec::new("notebook.delete", "Delete cell").slash("notebook delete"),
+        CommandSpec::new("notebook.clear", "Clear cell output").slash("notebook clear"),
+        CommandSpec::new("notebook.source", "Notebook JSON").slash("notebook source"),
+        CommandSpec::new("notebook.next", "Run cell and advance").slash("notebook next"),
         CommandSpec::new("editor.save", "Save file").slash("editor save"),
         CommandSpec::new("editor.save_new", "Save untitled file…")
             .slash("editor save-new")

@@ -8,7 +8,7 @@ from .auth import ACCOUNT_URL, QRLogin
 from .download import Downloader
 from .errors import NotLoggedIn, QuarkError
 from .names import decode_name
-from .session import default_cookie_file, load_cookies, new_session, save_cookies
+from .session import default_cookie_file, dump_cookies, load_cookies, new_session, save_cookies
 from .upload import Uploader
 
 API = "https://drive-pc.quark.cn/1/clouddrive"
@@ -32,6 +32,7 @@ class QuarkClient:
         self.cookie_file = Path(cookie_file) if cookie_file else default_cookie_file()
         self.session = session or new_session()
         load_cookies(self.session.cookies, self.cookie_file)
+        self._saved_cookies = dump_cookies(self.session.cookies)
 
     # ---- 登录 ----
 
@@ -48,14 +49,15 @@ class QuarkClient:
         """只清除本地 Cookie。"""
         self.session.cookies.clear()
         self.cookie_file.unlink(missing_ok=True)
+        self._saved_cookies = []
 
     def save(self):
         save_cookies(self.session.cookies, self.cookie_file)
+        self._saved_cookies = dump_cookies(self.session.cookies)
 
     # ---- 基础请求 ----
 
     def request(self, method, path, params=None, body=None, full=False):
-        before = self.session.cookies.get("__puus")
         r = self.session.request(method, API + path, params={**COMMON, **(params or {})},
                                  json=body, timeout=30)
         try:
@@ -69,8 +71,8 @@ class QuarkClient:
             raise QuarkError(code, "目标位置已存在同名文件或目录")
         if code != 0:
             raise QuarkError(code, j.get("message") or f"HTTP {r.status_code}")
-        # 服务端会滚动更新 __puus。仅在已有登录文件时回写
-        if self.session.cookies.get("__puus") != before and self.cookie_file.exists():
+        # 保活也可能更新其他 Cookie 或只延长有效期。首次保存仍由扫码确认触发。
+        if dump_cookies(self.session.cookies) != self._saved_cookies and self.cookie_file.exists():
             self.save()
         return j if full else j.get("data")
 

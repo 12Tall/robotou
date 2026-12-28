@@ -211,6 +211,30 @@ pub fn organize(
     }
 }
 
+pub(in crate::quark) fn relocate(
+    drive: &dyn Drive,
+    stop: &AtomicBool,
+    from: &Folder,
+    item: &Entry,
+    to: &Folder,
+) -> Result<Entry> {
+    crate::quark::organize::check(from, item, to)?;
+    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let cloud = Cloud {
+        drive,
+        stop,
+        end: Instant::now() + Duration::from_secs(180),
+    };
+    verify_path(&cloud, from)?;
+    verify_path(&cloud, to)?;
+    let source = destination(from)?;
+    let target = destination(to)?;
+    if cloud.find(target, &item.name)?.is_some() {
+        return Err(Error::Exists);
+    }
+    cloud.transfer(source, item, target, &item.name)
+}
+
 fn verify_path<'a>(cloud: &Cloud<'_>, path: &'a Path) -> Result<HashSet<&'a str>> {
     let mut parent = "0";
     let mut ids = HashSet::from([parent]);

@@ -571,3 +571,161 @@ fn quark_real_shared_writes_are_visible_on_both_hosts_and_exclude_other_writers(
         }
     });
 }
+
+#[test]
+fn workspace_mount_path_and_cleanup_preserve_user_data() {
+    let decode = |path: &[u8]| {
+        let mut frame = (path.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(path);
+        read_workspace_root(&frame[..])
+    };
+    for invalid in [
+        b"".as_slice(),
+        b"project",
+        b"/x/../y",
+        b"/a/.drive/b",
+        b"/a\0b",
+        &[b'/'; 4097],
+    ] {
+        assert!(decode(invalid).is_err());
+    }
+    let home = tempfile::tempdir().unwrap();
+    let point = home.path().join(".drive");
+    let guard = prepare(home.path(), &point).unwrap();
+    assert!(point.is_dir());
+    drop(guard);
+    assert!(!point.exists());
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(&point).unwrap();
+    fs::set_permissions(&point, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(prepare(home.path(), &point).is_err());
+    fs::set_permissions(&point, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(prepare(home.path(), &point).unwrap());
+    assert!(point.is_dir());
+    fs::write(point.join("keep"), b"mine").unwrap();
+    assert!(prepare(home.path(), &point).is_err());
+    assert_eq!(fs::read(point.join("keep")).unwrap(), b"mine");
+}
+
+fn exercise_workspace_plugin(root: &Path) {
+    use crate::plugin_tests::{ask, fake_plugins, wait_status};
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let (_run, link) = crate::agent_remote::server_for_tests();
+    let mut app = crate::app::App::new_with_root(root);
+    app.local_link = Some(link);
+    app.load_plugins(fake_plugins(home.path(), "works", ""));
+    let manifest = home.path().join("config/plugins/works/plugin.toml");
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("[\"read-files\"]", "[\"read-files\", \"write-files\"]");
+    fs::write(&manifest, text).unwrap();
+    app.execute("plugins.reload", vec!["works".into()]).unwrap();
+    app.execute("plugins.enable", vec!["works".into()]).unwrap();
+    app.answer_confirm(true);
+    ask(
+        &mut app,
+        "works",
+        "files/read",
+        json!({"path": ".drive/notes/readme"}),
+    );
+    wait_status(&mut app, &json!({"text": "shared"}).to_string());
+    ask(
+        &mut app,
+        "works",
+        "files/write",
+        json!({"path": ".drive/notes/plugin.txt", "text": "from plugin"}),
+    );
+    wait_status(&mut app, "ok 102 {}");
+}
+
+#[test]
+#[ignore = "requires Linux FUSE and a local SSH test server"]
+fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
+    use super::super::store::tests::Memory;
+    use super::super::{run_helpers, workspace_command, Event, Root};
+    let project = "工作区 $demo 'one'";
+    let cloud = Arc::new(Memory::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let exercise = |cmd, base: &Path, first| {
+        let workspace = base.join(project);
+        fs::create_dir(&workspace).unwrap();
+        let point = workspace.join(".drive");
+        let drive = cloud.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let task = std::thread::spawn(move || {
+            run_helpers(
+                vec![cmd],
+                &*drive,
+                Root::Workspace(workspace),
+                &cancel,
+                true,
+                |e| {
+                    if matches!(e, Event::Ready) {
+                        tx.send(()).unwrap();
+                    }
+                },
+            )
+        });
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let folder = point.join("notes");
+        if first {
+            fs::create_dir(point.join("inbox")).unwrap();
+            fs::rename(point.join("inbox"), &folder).unwrap();
+            fs::write(folder.join("readme"), b"initial").unwrap();
+            robotou_core::workspace_fs::write_local(&folder.join("readme"), b"shared", true)
+                .unwrap();
+            exercise_workspace_plugin(point.parent().unwrap());
+        } else {
+            assert_eq!(fs::read(folder.join("readme")).unwrap(), b"shared");
+            fs::create_dir(point.join("empty")).unwrap();
+            fs::remove_dir(point.join("empty")).unwrap();
+        }
+        assert_eq!(
+            robotou_core::workspace_fs::read_local(&folder.join("plugin.txt"), 128).unwrap(),
+            b"from plugin"
+        );
+        stop.store(true, Ordering::Release);
+        let _ = task.join().unwrap();
+        assert!(!point.exists(), "created mount point left behind");
+    };
+    let mut local = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
+    local.env("HOME", tmp.path()).arg("__quark_workspace_v1");
+    exercise(local, tmp.path(), true);
+    crate::remote_tests::with_quark_ssh_fixture(|ssh, home| {
+        exercise(
+            workspace_command(Some((&ssh, "outage-host"))).unwrap(),
+            home,
+            false,
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires Linux FUSE"]
+fn quark_real_workspace_drive_never_covers_existing_folder() {
+    use super::super::{run_helpers, Root};
+    let tmp = tempfile::tempdir().unwrap();
+    let point = tmp.path().join(".drive");
+    fs::DirBuilder::new().mode(0o700).create(&point).unwrap();
+    fs::write(point.join("keep"), b"original").unwrap();
+    let mut cmd = std::process::Command::new(std::env::var_os("ROBOTOU_TEST_EXE").unwrap());
+    cmd.env("HOME", tmp.path()).arg("__quark_workspace_v1");
+    let cloud = super::super::store::tests::Memory::default();
+    assert!(run_helpers(
+        vec![cmd],
+        &cloud,
+        Root::Workspace(tmp.path().to_owned()),
+        &Arc::default(),
+        true,
+        |_| panic!("unexpected mount")
+    )
+    .is_err());
+    assert_eq!(fs::read(point.join("keep")).unwrap(), b"original");
+    assert!(cloud
+        .browse("0", &AtomicBool::default(), Instant::now())
+        .unwrap()
+        .is_empty());
+}

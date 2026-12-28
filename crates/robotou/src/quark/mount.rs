@@ -4,6 +4,7 @@ use super::{drive, App, Drive, Entry, Error, Result, Staged, Target};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -20,6 +21,40 @@ const BUSY_FRAME: u32 = u32::MAX - 1;
 const SHARED_HELLO: &[u8; 4] = b"RQW3";
 #[cfg(target_os = "linux")]
 pub(crate) use linux::usb_drive;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn workspace_helper() -> std::io::Result<()> {
+    linux::workspace()
+}
+
+// Never pass workspace paths via a remote shell. A workspace helper validates
+// the length-prefixed root before sending its greeting. Only then create folders.
+enum Root {
+    Selected(Entry),
+    Workspace(PathBuf),
+}
+
+impl From<Entry> for Root {
+    fn from(value: Entry) -> Self {
+        Self::Selected(value)
+    }
+}
+
+fn workspace_command(ssh: Option<(&robotou_remote::OpenSsh, &str)>) -> Result<Command> {
+    if let Some((ssh, destination)) = ssh {
+        robotou_remote::ssh::check_destination(destination).map_err(|_| Error::Destination)?;
+        let mut cmd = Command::new(&ssh.options.program);
+        cmd.args(ssh.args(
+            destination,
+            r#"exec "$HOME/.robotou/bin/robotou" __quark_workspace_v1"#,
+        ));
+        Ok(cmd)
+    } else {
+        let mut cmd = Command::new(std::env::current_exe().map_err(|_| Error::Mount)?);
+        cmd.arg("__quark_workspace_v1");
+        Ok(cmd)
+    }
+}
 
 const HELLO: &[u8; 4] = b"RQD1";
 const READY: &[u8; 4] = b"OPEN";
@@ -47,7 +82,7 @@ pub(super) enum Event {
 }
 
 pub(crate) struct Mount {
-    target: Target,
+    pub(super) target: Target,
     stop: Arc<AtomicBool>,
     events: Receiver<Result<Event>>,
     pub ready: bool,
@@ -117,7 +152,6 @@ impl Mount {
         if !Mode::choices(target.can_share()).contains(&mode) {
             return Err(Error::Mount);
         }
-        let writable = matches!(mode, Mode::Write | Mode::SharedWrite);
         let mut commands = Vec::new();
         if let Some(host) = &target.remote {
             if host.windows {
@@ -130,6 +164,38 @@ impl Mount {
             commands.push(local_command(mode)?);
         }
         let label = format!("{} → {}", item.name, target.mount_label(mode.shared()));
+        Self::launch(commands, target, Root::Selected(item), mode, label)
+    }
+
+    pub(super) fn workspace(app: &App, target: Target) -> Result<Self> {
+        let ssh = match &target.remote {
+            Some(host) if host.windows => return Err(Error::Mount),
+            Some(host) => Some((
+                app.remote.transport.open_ssh().ok_or(Error::Mount)?,
+                host.destination.as_str(),
+            )),
+            None => None,
+        };
+        let path = target.workspace_root().to_owned();
+        let name = super::workspace::name(&path)?;
+        let label = format!("Robotou/{name} → .drive");
+        Self::launch(
+            vec![workspace_command(ssh)?],
+            target,
+            Root::Workspace(path),
+            Mode::Write,
+            label,
+        )
+    }
+
+    fn launch(
+        commands: Vec<Command>,
+        target: Target,
+        item: Root,
+        mode: Mode,
+        label: String,
+    ) -> Result<Self> {
+        let writable = matches!(mode, Mode::Write | Mode::SharedWrite);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let (tx, events) = mpsc::sync_channel(8);
@@ -184,7 +250,7 @@ impl Mount {
 fn run_helpers(
     commands: Vec<Command>,
     drive: &dyn Drive,
-    item: Entry,
+    item: impl Into<Root>,
     stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
@@ -221,7 +287,7 @@ fn run_helpers(
 fn serve(
     children: &mut [Child],
     drive: &dyn Drive,
-    item: Entry,
+    item: impl Into<Root>,
     stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
@@ -327,11 +393,12 @@ fn receive<T>(rx: &Receiver<T>, stop: &AtomicBool, deadline: Option<Instant>) ->
 fn exchange(
     streams: Vec<(impl Read + Send + 'static, impl Write + Send + 'static)>,
     drive: &dyn Drive,
-    item: Entry,
+    item: impl Into<Root>,
     stop: &Arc<AtomicBool>,
     writable: bool,
     report: impl Fn(Event),
 ) -> Result<()> {
+    let item = item.into();
     let paired_write = writable && streams.len() == 2;
     if !(1..=2).contains(&streams.len()) {
         return Err(Error::Mount);
@@ -346,6 +413,15 @@ fn exchange(
         })
         .collect::<Result<Vec<_>>>()?;
     drop(tx);
+    if let Root::Workspace(path) = &item {
+        let bytes = path.to_str().ok_or(Error::Destination)?.as_bytes();
+        if !writable || peers.len() != 1 || !(1..=4096).contains(&bytes.len()) {
+            return Err(Error::Destination);
+        }
+        let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(bytes);
+        peers[0].send.try_send(frame).map_err(|_| Error::Mount)?;
+    }
     let handshake = |expected: &[u8; 4]| {
         let deadline = Instant::now() + Duration::from_secs(30);
         for p in &peers {
@@ -362,6 +438,12 @@ fn exchange(
     } else {
         HELLO
     })?;
+    let item = match item {
+        Root::Selected(item) => item,
+        Root::Workspace(path) => {
+            store::workspace_folder(drive, stop, super::workspace::name(&path)?)?
+        }
+    };
     let (mut source, nodes) = Source::inventory(drive, item, stop)?;
     let mut manifest = serde_json::to_vec(&nodes).map_err(|_| Error::Protocol)?;
     manifest.push(b'\n');

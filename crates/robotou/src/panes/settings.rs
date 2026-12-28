@@ -199,6 +199,7 @@ impl SettingsPane {
                 && !change.autostart()
                 && !change.calendar_display()
                 && !change.launcher_order()
+                && !change.quark_mount()
                 && !change.usb_mapping()
                 && !change.sync()
                 && change.addon().is_none())
@@ -216,7 +217,7 @@ impl SettingsPane {
             self.help = true;
         }
         self.form.reload(&updated);
-        if change.addon().is_some() || change.usb_mapping() {
+        if change.addon().is_some() || change.usb_mapping() || change.quark_mount() {
             ctx.run("addons.configure", vec![updated.clone()]);
         }
         let display_name = if change.addon().is_some() {
@@ -226,7 +227,7 @@ impl SettingsPane {
         };
         self.message = match &change {
             form::Change::Usb(..) => t!("Saved {name}.", name),
-            _ if change.autostart() || change.calendar_display() || change.sync() || change.launcher_order() || change.usb_mapping() => t!("Saved {name}.", name=tr(name)),
+            _ if change.autostart() || change.calendar_display() || change.sync() || change.launcher_order() || change.usb_mapping() || change.quark_mount() => t!("Saved {name}.", name=tr(name)),
             _ if change.addon() == Some("otp") && change.addon_enabled() == Some(false) => t!("OTP disabled. The vault is unchanged."),
             _ if matches!(change.addon(),Some("todo"|"calendar"|"memo"|"contacts"|"quark")) => t!("Saved {name}.", name = display_name),
             _ if change.addon_enabled() == Some(false) => t!(

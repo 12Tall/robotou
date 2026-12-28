@@ -271,7 +271,6 @@ impl App {
                     }
                 }
                 MouseEventKind::Down(MouseButton::Right) if matches!(self.mode, Mode::Quark(_)) => {
-                    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
                     if let Mode::Quark(state) = &mut self.mode {
                         if let Some(i) = ui::popup_row_at(
                             ui::popup_area(self.screen),
@@ -279,14 +278,8 @@ impl App {
                             state.rows().len(),
                             ev.column,
                             ev.row,
-                        )
-                        .filter(|&i| state.can_delete(i))
-                        {
-                            state.choose(i);
-                            self.handle_quark_key(KeyEvent::new(
-                                KeyCode::Delete,
-                                KeyModifiers::NONE,
-                            ));
+                        ) {
+                            state.open_actions(i);
                         }
                     }
                 }

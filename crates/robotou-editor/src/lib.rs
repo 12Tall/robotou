@@ -6,6 +6,7 @@ mod complete;
 mod find;
 pub mod highlight;
 mod lsp;
+mod notebook;
 pub mod search;
 mod snippet;
 mod tabs;
@@ -1566,6 +1567,16 @@ impl Pane for EditorPane {
             preview.render(area, screen, focused, scrollbars);
             return;
         }
+        if self.buffers[self.active].with_book(|b, _| {
+            if b.raw {
+                return false;
+            }
+            b.render(area, screen, focused, scrollbars);
+            true
+        }) == Some(true)
+        {
+            return;
+        }
         let wanted_bar = self.bar_rows();
         let bar = if wanted_bar > area.height.saturating_sub(1) {
             // In a short pane, do not preserve a text row at the cost of hiding the active
@@ -1702,6 +1713,15 @@ impl Pane for EditorPane {
                 ctx,
             );
         }
+        if self.notebook_mouse(
+            MouseEvent {
+                row: ev.row.saturating_sub(rows),
+                ..ev
+            },
+            ctx,
+        ) {
+            return Handled::Yes;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if u32::from(ev.row) < u32::from(self.head_rows()) {
@@ -1810,6 +1830,9 @@ impl Pane for EditorPane {
         if self.buffers.is_empty() {
             return Handled::No;
         }
+        if let Some(result) = self.notebook_key(key, ctx) {
+            return result;
+        }
         self.hover = None;
         self.key(key, ctx)
     }
@@ -1821,6 +1844,12 @@ impl Pane for EditorPane {
         if let Some(preview) = self.preview_mut() {
             return preview.popup_key(key, ctx);
         }
+        if self.book().is_some_and(|b| b.editor.is_some()) {
+            let mut handled = Handled::No;
+            self.buffers[self.active]
+                .with_book(|b, buf| b.edit(buf, ctx, |ed, ctx| handled = ed.popup_key(key, ctx)));
+            return handled;
+        }
         self.priority_key(key, ctx)
     }
 
@@ -1830,6 +1859,10 @@ impl Pane for EditorPane {
         }
         if let Some(preview) = self.preview_mut() {
             preview.popup_paste(text, ctx);
+            return Handled::Yes;
+        }
+        if self.book().is_some_and(|b| !b.raw) {
+            self.notebook_command("editor.insert_text", &[text.to_owned()], ctx);
             return Handled::Yes;
         }
         self.priority_paste(text)
@@ -1875,8 +1908,12 @@ impl Pane for EditorPane {
     }
 
     fn tick_ctx(&mut self, ctx: &mut Ctx) -> bool {
+        let mut changed = false;
+        for buf in &mut self.buffers {
+            changed |= buf.with_book(|b, buf| b.tick(buf, ctx)).unwrap_or(false);
+        }
         self.flush_lsp(ctx);
-        self.tick()
+        self.tick() || changed
     }
 
     fn tick(&mut self) -> bool {
@@ -1898,6 +1935,9 @@ impl Pane for EditorPane {
     fn menu(&self) -> Vec<MenuItem> {
         if let Some(p) = self.preview() {
             return p.menu();
+        }
+        if let Some(menu) = self.notebook_menu() {
+            return menu;
         }
         [
             ("b", "save", "editor.save"),
@@ -1925,6 +1965,9 @@ impl Pane for EditorPane {
     fn context_menu(&self) -> Vec<MenuItem> {
         if self.buffers.is_empty() {
             return Vec::new();
+        }
+        if let Some(menu) = self.notebook_menu() {
+            return menu;
         }
         if self.is_diff_tab() {
             let action = if self.active_buffer().is_some_and(Buffer::has_selection) {
@@ -1986,6 +2029,9 @@ impl Pane for EditorPane {
     fn hints(&self) -> Vec<(String, String)> {
         if let Some(p) = self.preview() {
             return p.hints();
+        }
+        if let Some(hints) = self.notebook_hints() {
+            return hints;
         }
         let mut out: Vec<(String, String)> = Vec::new();
         fn add(out: &mut Vec<(String, String)>, key: &str, label: &str) {
@@ -2482,6 +2528,9 @@ impl Pane for EditorPane {
             {
                 return true;
             }
+        }
+        if self.notebook_command(id, args, ctx) {
+            return true;
         }
         if find::run_find_command(self, id, args, ctx) {
             return true;

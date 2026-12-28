@@ -352,7 +352,12 @@ pub fn default_enabled(id: &str) -> bool {
 
 // All workspaces in one UI share the profile. USB is a host feature, not a plug-in.
 thread_local! {
+    static QUARK_WORKSPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     static USB_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn quark_workspace_enabled() -> bool {
+    QUARK_WORKSPACE.get()
 }
 
 pub(crate) fn usb_enabled() -> bool {
@@ -372,6 +377,17 @@ pub(crate) fn usb_configured(table: &toml::Table) -> bool {
 pub fn configure(text: &str) -> Result<(), String> {
     let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
     let mut saved = enablement(&table)?;
+    let auto = table
+        .get("addons")
+        .and_then(|v| v.get("quark"))
+        .and_then(|v| v.get("auto_mount"))
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| "addons.quark.auto_mount must be a boolean".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(true);
+    QUARK_WORKSPACE.set(auto);
     USB_ENABLED.set(usb_configured(&table));
     let ids: Vec<AddonId> = registry()
         .lock()

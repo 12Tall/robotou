@@ -10,6 +10,9 @@ robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
 robotou-server = { path = "../robotou-server" }
 ratatui.workspace = true
+base64 = "0.22"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 ropey.workspace = true
 similar = "2"
 serde.workspace = true
@@ -40,3 +43,6 @@ nucleo-matcher.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 insta.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["term", "poll", "fs"] }

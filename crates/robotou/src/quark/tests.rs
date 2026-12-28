@@ -285,7 +285,17 @@ fn quark_delete_defaults_to_cancel_and_rejects_repeat_in_a_narrow_picker() {
         panic!()
     };
     assert_eq!(state.header(), "two");
-    assert!(state.confirming_delete());
+    assert!(state.actions.is_some());
+    let delete_row = state
+        .rows()
+        .iter()
+        .position(|s| s == "Move to Robotou-Recovery")
+        .unwrap();
+    for _ in 0..delete_row {
+        app.handle_quark_key(press(KeyCode::Down));
+    }
+    app.handle_quark_key(press(KeyCode::Enter));
+    assert!(matches!(&app.mode, Mode::Quark(p) if p.confirming_delete()));
     robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
         term.draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
@@ -499,4 +509,75 @@ fn quark_webapi_picker_has_optional_shared_writes_and_rechecks_ssh() {
     assert!(app.quark_mount.is_none());
     let Mode::Quark(p) = &app.mode else { panic!() };
     assert_eq!(p.error, Some(Error::Destination));
+}
+
+#[test]
+fn workspace_drive_policy_and_safe_names() {
+    let mut app = App::new_default();
+    for (text, on) in [
+        ("", true),
+        ("[addons.quark]\nauto_mount=false", false),
+        ("[addons.quark]\nauto_mount=true", true),
+    ] {
+        app.execute("addons.configure", vec![text.into()]).unwrap();
+        assert_eq!(crate::addons::quark_workspace_enabled(), on);
+    }
+    assert_eq!(
+        workspace::name(Path::new("/home/用户/项目")).unwrap(),
+        "项目"
+    );
+    for root in [
+        "/",
+        "relative",
+        "/project/.drive/dir",
+        "/x/../sample",
+        "/x/.git",
+        "/x/Robotou-Recovery",
+    ] {
+        assert!(workspace::name(Path::new(root)).is_err());
+    }
+}
+
+#[test]
+fn folder_actions_create_cut_preview_cancel_and_reject_descendants() {
+    let mut app = App::new_default();
+    let mut p = Picker {
+        entries: vec![entry("source", "a", true)],
+        ..Default::default()
+    };
+    p.filter();
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    p.key(KeyCode::F(7).into(), &mut app);
+    assert!(p.naming.as_ref().unwrap().folder);
+    p.key(KeyCode::Esc.into(), &mut app);
+    p.key(KeyCode::F(2).into(), &mut app);
+    assert!(p.naming.as_ref().unwrap().old.as_ref().unwrap().dir);
+    p.key(KeyCode::Esc.into(), &mut app);
+    app.mode = Mode::Quark(Box::new(p));
+    app.handle_key(ctrl('x'));
+    let Mode::Quark(mut p) = std::mem::take(&mut app.mode) else {
+        panic!("unexpected cut dispatch")
+    };
+    assert!(p.clip.is_some());
+    p.folder = vec![("a".to_owned(), "source".to_owned())];
+    app.mode = Mode::Quark(p);
+    app.handle_key(ctrl('v'));
+    let Mode::Quark(mut p) = std::mem::take(&mut app.mode) else {
+        panic!("unexpected paste dispatch")
+    };
+    assert_eq!(p.error, Some(Error::MoveTarget));
+    p.key(KeyCode::Esc.into(), &mut app);
+    p.folder = vec![("b".to_owned(), "target".to_owned())];
+    p.entries.clear();
+    p.filter();
+    p.open_actions(0);
+    let at = p.rows().iter().position(|row| row == "Move here").unwrap();
+    assert_eq!(p.setup_click(at, 1), Some(true));
+    p.key(KeyCode::Enter.into(), &mut app);
+    assert!(p.move_to.is_some());
+    assert!(p.rows().join(" ").contains("/target/source/"));
+    p.key(KeyCode::Esc.into(), &mut app);
+    assert!(p.worker.is_none() && p.clip.is_some() && p.move_to.is_none());
+    p.key(KeyCode::Esc.into(), &mut app);
+    assert!(p.clip.is_none());
 }

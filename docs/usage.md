@@ -1281,6 +1281,57 @@ has unsent text of an earlier file with the new name, it keeps it as `<name>.rob
 computer.
 Resting the pointer on an entry shows its path from the top and its git state.
 
+### Jupyter notebooks
+
+Open an nbformat 4 `.ipynb` file in Files to see its cells. Opening a file never
+runs it. Markdown, code, execution counts, text, tracebacks and PNG/JPEG previews
+appear in the editor. Rich HTML and JavaScript outputs stay inactive. Invalid or
+older notebooks open as ordinary source files.
+
+Try an example below, or open an empty `.ipynb` file and press **n** to create
+its first code cell. The notebook metadata selects a local runtime. Press **l**
+(lowercase L) or click the kernel name. Use the arrow keys, Enter to choose and
+Esc to cancel. Switching ends the current process and keeps cell contents and
+previous results. Save with Ctrl+S to persist the new kernel.
+
+| Example | Local runtime | Palette command |
+| --- | --- | --- |
+| [JX](../examples/jx.ipynb) | `jx repl` on Linux, tested with JX 0.14.0 | `notebook jx` |
+| [JavaScript](../examples/node.ipynb) | `node` with CommonJS and Promise results | `notebook node` |
+| [Python](../examples/notebook.ipynb) | `python3` or `python` on Windows | `notebook python` |
+
+Put the executable on PATH or set `ROBOTOU_JX` to the absolute path of your JX
+binary. JX runs one REPL submission at a time. Finish multiline definitions in
+the same cell. Incomplete input resets the session. JX uses JavaScript syntax
+colors for editing. The actual program runs in JX.
+
+| Task | Keys in cell view |
+| --- | --- |
+| Select a cell or scroll long output | Up / Down or PgUp / PgDn |
+| Edit the cell, then return to cell view | Enter or double-click, then Esc |
+| Insert code or Markdown below the selection | n or m |
+| Run a cell, or run and advance | r or Shift+Enter |
+| Run all code cells in order, stopping on error | a |
+| Stop the interpreter and discard its variables | x |
+| Clear the selected output or delete the cell | c or Delete |
+| Edit the underlying JSON and return | s then Esc |
+| Save changes including results | Ctrl+S |
+
+The toolbar and context menu also offer notebook actions. Use `notebook run`
+or `notebook all` from the command palette. Review the confirmation before
+running code. Each tab uses a local process in the notebook directory with your
+account's permissions. Run only trusted code. Variables and functions persist
+until the kernel stops. Press **x** before rerunning declarations to start fresh.
+A cell has 120 seconds to finish. Results appear after each cell.
+The Python and Node.js adapters limit captured output to 512 Ki characters per
+cell. The JX adapter stops on excessive output (512 KiB per stream).
+
+Robotou invokes these interpreters directly. It does not start a Jupyter server
+or execute arbitrary kernelspec commands. The Python adapter supports
+`print()`, `display()`, final expressions and Matplotlib when installed.
+IPython magics, widgets and interactive input are unsupported. SSH notebooks
+can be viewed, edited and saved. Only local notebooks can run.
+
 ### Quark Drive
 
 Enable **Quark Drive** in `plugin builtin` or **Settings → Add-ons**.
@@ -1291,9 +1342,28 @@ The plugin replaces expired codes while waiting for confirmation.
 
 The bundled plugin uses an unofficial web API. The Linux client needs Python 3 and
 requests (the `python3-requests` package on Debian and Ubuntu).
-The session stays in the local profile's data directory. Only the client signs in.
-The plugin checks an idle session every five minutes. Unmount before disabling.
+The client saves the session after confirmation and updates it when Quark renews it.
+Keep the local profile's `quark/session.json` private. It is unencrypted, with file
+mode `0600`. Robotou does not send it to SSH hosts.
+The plugin checks an idle session every five minutes. Unmount any manual F6 mount before disabling.
 Disabling the plugin or exiting stops keepalive. A valid session skips the scan next time.
+
+**Workspace mount.** On Linux, after sign-in, the plugin creates or reuses
+`Robotou/<workspace name>` in Quark and mounts it read-write at `.drive` in the
+active workspace. The rest of your workspace stays local. In SSH workspaces
+the mount is on the host. **Workspaces with the same directory name share files**.
+Connect only to trusted hosts. The Linux FUSE and SSH requirements below apply.
+
+Apps and plugins can access `.drive` with ordinary workspace file permissions.
+To keep mounted files out of Git, add `/.drive/` to the project's root `.gitignore`.
+
+Disable **Settings → Add-ons → Mount Quark Drive at .drive** or set
+`auto_mount = false` under `[addons.quark]` to use only the in-app drive.
+Changing workspaces or disabling the plugin detaches the automatic mount.
+Robotou leaves a nonempty directory or symlink alone. If mounting fails,
+fix the path or helper and toggle the setting off and on. This also refreshes
+the snapshot after changes from outside the mount. Turn off the setting
+before moving, renaming or removing the mounted root or its parent.
 
 **In-app access.** Local and SSH workspaces use the same drive on the client.
 Open **File → Quark Drive** or run `open quark:/docs/note.txt`. No system mount is required.
@@ -1305,12 +1375,19 @@ a file and a folder, Enter to confirm, F2 to rename and F5 to refresh. Ctrl+S in
 copies the selection to the workspace. Delete and Ctrl+R use recovery as described below.
 Plugins can also use [Quark paths](#quark-plugin-files).
 
+**Manage folders.** Press F7 to create a folder. Use F2 to rename it.
+To move a folder and its contents, press Ctrl+X, open the destination, and
+press Ctrl+V. Check the source and destination before pressing Enter. Esc cancels.
+The pending move stays inside Quark Drive. Existing names are never overwritten.
+Right-click or press Shift+F10 for the folder actions menu.
+
 **Copy to a workspace.** Select a destination folder in Files, then open Quark Drive.
 With a file selected, its parent is the destination. Type to filter and use Backspace
 to remove a character or go up. Press Ctrl+S on a file or folder, check the destination
 and press Enter to copy. Esc cancels. File collisions use the usual transfer prompt.
 
-**Delete from the browser.** Unmount first. Press Delete on a row or right-click it.
+**Delete from the browser.** Unmount any manual F6 mount first. Press Delete
+or right-click and select **Move to Robotou-Recovery**.
 Check the name. Cancel is selected initially. Press Down then Enter to move the file
 or the folder and all its contents to `Robotou-Recovery`. Esc cancels.
 This still uses cloud space. Return to the same directory, including the drive root,

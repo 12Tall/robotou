@@ -117,6 +117,24 @@ pub(crate) fn common_lines() -> Vec<String> {
             ][..],
         ),
         (
+            tr("Jupyter notebooks"),
+            &[
+                ("↑↓", tr("Select cell")),
+                ("Enter", tr("Edit cell")),
+                ("Esc", tr("Finish cell")),
+                ("r", tr("Run cell")),
+                ("Shift+Enter", tr("Run cell and advance")),
+                ("a", tr("Run all cells")),
+                ("l", tr("Choose notebook kernel")),
+                ("x", tr("Stop and reset kernel")),
+                ("n", tr("Insert code cell")),
+                ("m", tr("Insert Markdown cell")),
+                ("Delete", tr("Delete cell")),
+                ("c", tr("Clear cell output")),
+                ("s", tr("Notebook JSON")),
+            ][..],
+        ),
+        (
             tr("Sync center"),
             &[
                 ("Enter", tr("open")),
@@ -296,6 +314,11 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Quark Drive"),
             &[
+                ("F7", tr("New folder…")),
+                ("F2", tr("Rename")),
+                ("Ctrl+X", tr("Cut for move")),
+                ("Ctrl+V", tr("Move here")),
+                (tr("Shift+F10 / Right-click"), tr("Folder actions")),
                 ("Ctrl+S", tr("Copy selection or save edits")),
                 ("F6", tr("Mount or unmount")),
             ][..],
@@ -303,7 +326,7 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Quark recovery"),
             &[
-                (tr("Delete / Right-click"), tr("Move to Robotou-Recovery")),
+                ("Delete", tr("Move to Robotou-Recovery")),
                 ("Ctrl+R", tr("Quark recovery")),
                 (
                     "Space / Ctrl+click",

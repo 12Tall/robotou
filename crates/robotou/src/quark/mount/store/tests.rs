@@ -600,3 +600,57 @@ fn pane_quark_requests_read_and_write_without_a_workspace_path() {
     };
     assert!(op.cancel.load(Ordering::Acquire));
 }
+
+#[test]
+fn workspace_folders_and_picker_organize_without_duplicates_or_overwrite() {
+    let d = Memory::default();
+    let stop = AtomicBool::default();
+    let project = workspace_folder(&d, &stop, "项目").unwrap();
+    assert_eq!(workspace_folder(&d, &stop, "项目").unwrap().id, project.id);
+    assert_ne!(workspace_folder(&d, &stop, "other").unwrap().id, project.id);
+    let root = d.browse("0", &stop, Instant::now()).unwrap();
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].name, "Robotou");
+    let base = vec![(root[0].id.clone(), root[0].name.clone())];
+    let mut path = base.clone();
+    path.push((project.id.clone(), project.name.clone()));
+    let src = recovery::organize(&d, &stop, &path, None, "新文件夹").unwrap();
+    let renamed = recovery::organize(&d, &stop, &path, Some(&src), "new").unwrap();
+    assert!(renamed.dir);
+    assert_eq!(renamed.id, src.id);
+    assert!(matches!(
+        recovery::relocate(&d, &stop, &path, &src, &base),
+        Err(Error::Changed)
+    ));
+    let mut nested = path.clone();
+    nested.push((src.id.clone(), renamed.name.clone()));
+    assert!(matches!(
+        recovery::relocate(&d, &stop, &path, &renamed, &nested),
+        Err(Error::MoveTarget)
+    ));
+    let other = recovery::organize(&d, &stop, &base, None, "new").unwrap();
+    assert!(matches!(
+        recovery::relocate(&d, &stop, &path, &renamed, &base),
+        Err(Error::Exists)
+    ));
+    recovery::remove(&d, &stop, &base, &other).unwrap();
+    d.lost_move_reply.store(true, Ordering::SeqCst);
+    let moved = recovery::relocate(&d, &stop, &path, &renamed, &base).unwrap();
+    assert_eq!(moved.id, src.id);
+    assert!(d
+        .browse(&project.id, &stop, Instant::now())
+        .unwrap()
+        .is_empty());
+    recovery::remove(&d, &stop, &base, &moved).unwrap();
+    assert!(d
+        .browse(&root[0].id, &stop, Instant::now())
+        .unwrap()
+        .iter()
+        .all(|e| e.id != moved.id));
+    assert!(d
+        .items
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.entry.id == moved.id));
+}

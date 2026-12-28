@@ -267,6 +267,7 @@ impl Drop for DirtyTransition {
 /// One open file and its editing state.
 #[derive(Debug)]
 pub struct Buffer {
+    pub(crate) notebook: Option<Box<crate::notebook::Notebook>>,
     /// Stable identity of this in-memory buffer, independent of its path or tab position.
     identity: u64,
     /// File on disk; `None` for an untitled buffer.
@@ -457,6 +458,7 @@ impl Buffer {
     /// A buffer holding `text`, not dirty, cursor at the start.
     pub fn from_text(path: Option<PathBuf>, text: &str) -> Buffer {
         Buffer {
+            notebook: crate::notebook::Notebook::open(path.as_deref(), text),
             identity: NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed),
             language: path.as_deref().and_then(Language::from_path),
             path,

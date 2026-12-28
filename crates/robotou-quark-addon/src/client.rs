@@ -67,6 +67,7 @@ static SESSION: Mutex<Option<Client>> = Mutex::new(None);
 pub struct Client {
     jobs: mpsc::SyncSender<Option<Job>>,
     disabled: Arc<AtomicBool>,
+    session_available: Arc<AtomicBool>,
     // Keep requests made during a scan from running on a different account.
     signing_in: Arc<Mutex<usize>>,
 }
@@ -244,6 +245,11 @@ pub(crate) fn shutdown() {
 }
 
 impl Client {
+    /// A saved session can be tried. The provider still validates every request.
+    pub fn session_available(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire) && self.session_available.load(Ordering::Acquire)
+    }
+
     fn stop(&self) {
         self.disabled.store(true, Ordering::Release);
         let _ = self.jobs.try_send(None);
@@ -260,12 +266,14 @@ impl Client {
     fn worker(root: PathBuf, python: PathBuf, idle: Duration) -> Result<Self> {
         let disabled = Arc::new(AtomicBool::new(false));
         let stopped = disabled.clone();
+        let session_available = Arc::new(AtomicBool::new(root.join("session.json").is_file()));
+        let available = session_available.clone();
         let (send, jobs) = mpsc::sync_channel::<Option<Job>>(16);
         std::thread::Builder::new()
             .name("quark-webapi".into())
             .spawn(move || {
                 let mut process = None;
-                let mut expired = !root.join("session.json").is_file();
+                let mut expired = !available.load(Ordering::Acquire);
                 let mut ping_after = idle;
                 while !stopped.load(Ordering::Acquire) {
                     let job = match jobs.recv_timeout(ping_after) {
@@ -300,6 +308,9 @@ impl Client {
                         }
                     })();
                     expired = matches!(result, Err(Error::WebLogin | Error::WebSetup));
+                    if expired || result.is_ok() {
+                        available.store(!expired, Ordering::Release);
+                    }
                     ping_after = if ping && result.is_err() {
                         (ping_after * 2).min(Duration::from_secs(1800))
                     } else {
@@ -311,6 +322,7 @@ impl Client {
             .map_err(|_| Error::Local)?;
         Ok(Self {
             jobs: send,
+            session_available,
             disabled,
             signing_in: Arc::default(),
         })

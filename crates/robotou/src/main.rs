@@ -659,6 +659,10 @@ fn main() -> Result<()> {
         _ => {}
     }
     #[cfg(target_os = "linux")]
+    if args.len() == 1 && args[0] == "__quark_workspace_v1" {
+        return quark::mount::workspace_helper().map_err(Into::into);
+    }
+    #[cfg(target_os = "linux")]
     if args.len() == 1 && args[0] == "__ssh_route_v1" {
         if robotou_remote::route::helper().is_err() {
             eprintln!("robotou-route-unreachable");

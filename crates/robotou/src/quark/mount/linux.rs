@@ -65,26 +65,88 @@ fn read_nodes(mut reader: impl BufRead, limit: usize, mut remaining: u64) -> io:
 }
 
 // Refuse to hide existing data, follow links, or stack two mounts.
-fn prepare(home: &Path, path: &Path) -> io::Result<File> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e),
+struct MountGuard {
+    file: File,
+    remove_on_drop: Option<std::path::PathBuf>,
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.remove_on_drop {
+            // Only clean up the empty mount point we created, never a replacement.
+            if let (Ok(open), Ok(now)) = (self.file.metadata(), fs::symlink_metadata(path)) {
+                if open.dev() == now.dev() && open.ino() == now.ino() {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+        }
     }
+}
+
+fn read_workspace_root(mut input: impl Read) -> io::Result<std::path::PathBuf> {
+    let mut len_buf = [0u8; 4];
+    input.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if !(1..=4096).contains(&len) {
+        return Err(invalid());
+    }
+    let mut buf = vec![0u8; len];
+    input.read_exact(&mut buf)?;
+    if buf.contains(&0) {
+        return Err(invalid());
+    }
+    let path = std::path::PathBuf::from(
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buf),
+    );
+    if !path.is_absolute()
+        || path.components().any(|c| {
+            matches!(c, std::path::Component::ParentDir)
+                || matches!(c, std::path::Component::Normal(s) if s == OsStr::new(".drive"))
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+// Refuse to hide existing data, follow links, or stack two mounts.
+fn prepare(parent: &Path, path: &Path) -> io::Result<MountGuard> {
+    let parent_meta = fs::metadata(parent)?;
+    if !parent_meta.is_dir() {
+        return Err(invalid());
+    }
+    let created = match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir()
         || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.dev() != fs::metadata(home)?.dev()
+        || meta.dev() != parent_meta.dev()
         || meta.mode() & 0o022 != 0
     {
         return Err(invalid());
     }
-    let guard = File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let guard = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let fd_meta = guard.metadata()?;
+    if !fd_meta.is_dir() || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+        return Err(invalid());
+    }
     guard.try_lock()?;
     if fs::read_dir(path)?.next().is_some() {
         return Err(invalid());
     }
-    Ok(guard)
+    Ok(MountGuard {
+        file: guard,
+        remove_on_drop: (created && path.file_name() == Some(OsStr::new(".drive")))
+            .then(|| path.to_path_buf()),
+    })
 }
 
 pub(super) fn run(writable: bool, shared: bool) -> io::Result<()> {
@@ -103,6 +165,25 @@ pub(super) fn run(writable: bool, shared: bool) -> io::Result<()> {
     )
 }
 
+pub(super) fn workspace() -> io::Result<()> {
+    let root = read_workspace_root(io::stdin().lock())?;
+    if root.parent().is_none()
+        || fs::canonicalize(&root)? != root
+        || fs::metadata(&root)?.mode() & 0o002 != 0
+    {
+        return Err(invalid());
+    }
+    let path = root.join(".drive");
+    serve_at(
+        &root,
+        &path,
+        true,
+        RW_HELLO,
+        drive::MAX_ITEMS,
+        drive::MAX_COPY,
+    )
+}
+
 pub(crate) fn usb_drive() -> io::Result<()> {
     serve("Robotou-USB", false, b"RUD1", 8192, u64::MAX)
 }
@@ -113,11 +194,22 @@ fn serve(name: &str, writable: bool, greeting: &[u8], limit: usize, bytes: u64) 
         .home_dir()
         .to_owned();
     let path = home.join(name);
+    serve_at(&home, &path, writable, greeting, limit, bytes)
+}
+
+fn serve_at(
+    parent: &Path,
+    path: &Path,
+    writable: bool,
+    greeting: &[u8],
+    limit: usize,
+    bytes: u64,
+) -> io::Result<()> {
     fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/fuse")?;
-    let _guard = prepare(&home, &path)?;
+    let _guard = prepare(parent, path)?;
     let mut stdout = io::stdout();
     stdout.write_all(greeting)?;
     stdout.flush()?;
@@ -134,7 +226,7 @@ fn serve(name: &str, writable: bool, greeting: &[u8], limit: usize, bytes: u64) 
     if writable {
         options[0] = MountOption::RW;
     }
-    let mut session = Session::new(fs, &path, &options)?;
+    let mut session = Session::new(fs, path, &options)?;
     let mut unmount = session.unmount_callable();
     // Watch stdin even while the kernel is idle. Closing the controlling pipe
     // releases a pending read and detaches this mount, including on SSH EOF.

@@ -28,6 +28,26 @@ pub(in crate::quark) fn writable_name(name: &str) -> bool {
         && !name.contains(['*', '?', '"', '|', '<', '>'])
 }
 
+// Never replace a file, accept ambiguous case variants or replay a failed mkdir.
+pub(super) fn workspace_folder(drive: &dyn Drive, stop: &AtomicBool, name: &str) -> Result<Entry> {
+    if !writable_name(name) {
+        return Err(Error::Name);
+    }
+    let _guard = WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let cloud = Cloud {
+        drive,
+        stop,
+        end: Instant::now() + Duration::from_secs(90),
+    };
+    let ensure = |parent: &str, label: &str| match cloud.find(parent, label)? {
+        Some(entry) if entry.dir && entry.id != parent && entry.id != "0" => Ok(entry),
+        Some(_) => Err(Error::Changed),
+        None => cloud.folder(parent, label),
+    };
+    let root = ensure("0", "Robotou")?;
+    ensure(&root.id, name)
+}
+
 enum Replacement<'a> {
     Delete,
     Upload(&'a Staged, u64),

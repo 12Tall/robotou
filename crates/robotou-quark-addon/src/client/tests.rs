@@ -7,10 +7,17 @@ const FIXTURE: &str = r#"#!/usr/bin/python3 -I
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
-from quarkpan import auth, QuarkClient
+from quarkpan import auth, QuarkClient, NotLoggedIn
 import requests
-def offline(*args, **kw):
-    raise AssertionError("unexpected network request")
+class Response:
+    status_code = 200
+    def json(self):
+        return {"code": 0, "data": {}}
+def offline(self, method, url, **kw):
+    assert method == "GET" and url.endswith("/member")
+    # A successful idle check can refresh a cookie other than __puus.
+    self.cookies.set("fixture_login", "renewed", domain="example.invalid", secure=True)
+    return Response()
 requests.Session.request = offline
 class Clock:
     monotonic = auth.time.monotonic
@@ -23,20 +30,33 @@ def get(self, url, params):
     if url == auth.TICKET_URL:
         return dict(status=next(sequence), data=dict(members=dict(service_ticket="fixture")))
     assert url == auth.ACCOUNT_URL
+    self.session.cookies.set("fixture_login", "initial", domain="example.invalid", secure=True)
     return dict(success=True)
 auth.QRLogin._get = get
-def config(self, method, path):
-    assert method == "GET" and path == "/config"
+provider_request = QuarkClient.request
+def config(self, method, path, *args, **kwargs):
+    if path != "/config":
+        return provider_request(self, method, path, *args, **kwargs)
+    assert method == "GET"
     # Account validation can trigger a save before login calls save again.
     self.save()
     return {}
 QuarkClient.request = config
 row = dict(fid="1", file_name="note", size=2, updated_at=123)
-QuarkClient.list = lambda self,fid: [row]
+def listing(self, fid):
+    expected = "renewed" if (self.cookie_file.parent / "ping").exists() else "initial"
+    if self.session.cookies.get("fixture_login", domain="example.invalid") != expected:
+        raise NotLoggedIn(31001, "invalid test session")
+    return [row]
+QuarkClient.list = listing
 QuarkClient.info = lambda self,fid: row
 QuarkClient.download = lambda self,fid,path: path.write_bytes(b"ok")
 QuarkClient.upload = lambda self,path,fid: {"fid": "2"} if path.read_bytes()==b"ok" else {}
-QuarkClient.member = lambda self: (self.cookie_file.parent / "ping").touch()
+member = QuarkClient.member
+def keepalive(self):
+    member(self)
+    (self.cookie_file.parent / "ping").touch()
+QuarkClient.member = keepalive
 sys.argv = sys.argv[5:]
 exec(compile(sys.argv[0], "worker.py", "exec"))
 "#;
@@ -63,6 +83,7 @@ fn scan_refresh_confirm_read_write_keepalive_and_reopen() {
     let client = fixture(root);
     let list = json!({"op":"list","fid":"0","limit":5});
     assert_eq!(call(&client, list.clone()), Err(Error::WebLogin));
+    assert!(!client.session_available());
     let pages = Arc::new(AtomicUsize::new(0));
     let shown = pages.clone();
     let profile = root.join("session.json");
@@ -78,6 +99,7 @@ fn scan_refresh_confirm_read_write_keepalive_and_reopen() {
         )
         .unwrap();
     assert_eq!(pages.load(Ordering::SeqCst), 2);
+    assert!(client.session_available());
     assert_eq!(
         fs::metadata(profile).unwrap().permissions().mode() & 0o777,
         0o600
@@ -99,8 +121,29 @@ fn scan_refresh_confirm_read_write_keepalive_and_reopen() {
         std::thread::sleep(POLL);
     }
     assert!(ping.is_file());
-    drop(client);
-    assert_eq!(call(&fixture(root), list).unwrap()[0]["fid"], "1");
+    client.stop();
+    let reopened = fixture(root);
+    assert!(reopened.session_available());
+    assert_eq!(call(&reopened, list).unwrap()[0]["fid"], "1");
+}
+
+#[test]
+fn cancelled_rescan_preserves_the_previous_sign_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = fixture(temp.path());
+    first
+        .login(&AtomicBool::default(), |_| true, || true)
+        .unwrap();
+    first.stop();
+    let second = fixture(temp.path());
+    assert_eq!(
+        second.login(&AtomicBool::default(), |_| true, || false),
+        Err(Error::Interrupted)
+    );
+    second.stop();
+    let reopened = fixture(temp.path());
+    let list = json!({"op":"list","fid":"0","limit":1});
+    assert_eq!(call(&reopened, list).unwrap()[0]["fid"], "1");
 }
 
 #[test]

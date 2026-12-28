@@ -128,6 +128,10 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn quark_mount(&self) -> bool {
+        matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["addons","quark","auto_mount"]))
+    }
+
     pub fn usb_mapping(&self) -> bool {
         matches!(self, Self::Set(at, _) | Self::Remove(at) if *at == path(&["advanced","usb_mapping"]))
     }
@@ -1942,6 +1946,19 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
             value: enabled.map(shown),
             on: enabled.and_then(toml::Value::as_bool).unwrap_or(default),
         }));
+        if descriptor.id.as_str() == "quark" {
+            let mount = path(&["addons", "quark", "auto_mount"]);
+            let value = lookup(table, &mount);
+            out.push(Row::Field(Field {
+                path: mount,
+                label: tr("Mount Quark Drive at .drive").to_owned(),
+                help: "After sign-in, mount Robotou/<workspace name> read-write. Same-name workspaces share files, including over SSH.",
+                control: Control::Toggle,
+                default: "true".into(),
+                value: value.map(shown),
+                on: value.and_then(toml::Value::as_bool).unwrap_or(true),
+            }));
+        }
         for contribution in descriptor.settings {
             out.push(Row::Button(
                 contribution.title,

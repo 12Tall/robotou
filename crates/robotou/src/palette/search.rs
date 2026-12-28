@@ -80,6 +80,12 @@ fn settings() -> &'static [Setting] {
             "Launcher order",
             "Space-separated IDs, e.g. db mail otp calendar todo. Settings stays last.",
         ));
+        fields.push(Setting::new(
+            "addons.quark.auto_mount".to_owned(),
+            "Add-ons",
+            "Mount Quark Drive at .drive",
+            "After sign-in, mount Robotou/<workspace name> read-write. Same-name workspaces share files, including over SSH.",
+        ));
         for addon in crate::addons::descriptors() {
             fields.push(Setting::new(
                 format!("addons.{}.enabled", addon.id),

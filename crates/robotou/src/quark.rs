@@ -4,7 +4,9 @@ mod drive;
 mod editor;
 pub(crate) mod files;
 mod history;
+mod organize;
 mod web_qr;
+pub(crate) mod workspace;
 use history::History;
 use mount::recovery;
 pub(crate) mod mount;
@@ -45,6 +47,9 @@ enum Error {
     RecoveryFolder,
     Mounted,
     DeleteMounted,
+    Exists,
+    MoveTarget,
+    WorkspaceMounted,
 }
 
 impl Error {
@@ -70,6 +75,11 @@ impl Error {
             Self::Mounted => tr("Unmount Quark Drive before restoring items."),
             Self::Write => tr("Quark write failed. Check cloud and recovery copies."),
             Self::Folder => tr("Select a folder to mount."),
+            Self::Exists => tr("The destination already has an item with this name."),
+            Self::WorkspaceMounted => {
+                tr("Turn off the .drive mount before changing its root folder.")
+            }
+            Self::MoveTarget => tr("Choose a different folder outside the item being moved."),
             Self::Mount => tr("Mount failed. Check Linux FUSE, SSH and the helper version."),
             Self::Destination => {
                 tr("Workspace or destination changed. Select a folder and try again.")
@@ -199,8 +209,10 @@ enum Task {
     Preview(Folder, Box<recovery::Backup>),
     Restore(Folder, Vec<recovery::Backup>),
     Copy(Entry, Target),
+    Move(organize::Clip, Folder),
 }
 enum Response {
+    Moved(organize::Clip, Folder, Entry),
     QrPage(web_qr::Page),
     QrApproved(mpsc::Sender<()>),
     NeedsLogin(Option<String>),
@@ -245,6 +257,9 @@ pub(crate) struct Picker {
     history: Option<History>,
     attached: Option<(String, bool, mount::Mode)>,
     worker: Option<Worker>,
+    actions: Option<usize>,
+    clip: Option<organize::Clip>,
+    move_to: Option<(Folder, usize)>,
 }
 
 impl std::fmt::Debug for Picker {
@@ -281,7 +296,7 @@ impl Picker {
         let (tx, rx) = mpsc::channel();
         let restore_count = match &task {
             Task::Restore(_, backups) => backups.len(),
-            Task::Delete(..) | Task::Save(..) | Task::Organize(..) => 1,
+            Task::Delete(..) | Task::Save(..) | Task::Organize(..) | Task::Move(..) => 1,
             _ => 0,
         };
         let title = match &task {
@@ -290,6 +305,7 @@ impl Picker {
             Task::Preview(..) => tr("Finding the original Quark folder…"),
             Task::Restore(..) => tr("Restoring in Quark Drive…"),
             Task::Delete(..) => tr("Moving to Robotou-Recovery…"),
+            Task::Move(..) => tr("Moving in Quark Drive…"),
             Task::List(_) => tr("Loading Quark Drive…"),
             Task::Save(..) | Task::Organize(..) => tr("Saving to Quark Drive…"),
             Task::Path(..) | Task::Edit(..) | Task::Copy(..) => tr("Downloading from Quark Drive…"),
@@ -370,6 +386,11 @@ impl Picker {
                                 recovery::organize(cli, &stop, &folder, old.as_ref(), &name)?;
                             return Ok(Response::Saved(old, item));
                         }
+                        Task::Move(clip, to) => {
+                            let item =
+                                recovery::relocate(cli, &stop, &clip.from, &clip.entry, &to)?;
+                            return Ok(Response::Moved(clip, to, item));
+                        }
                         Task::Delete(folder, item) => {
                             recovery::remove(cli, &stop, &folder, &item)?;
                             return Ok(Response::Deleted(item));
@@ -431,7 +452,7 @@ impl Picker {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.worker.is_some() || self.error.is_some() {
+        if self.worker.is_some() || self.error.is_some() || self.actions.is_some() {
             return;
         }
         if let Some(doc) = &mut self.document {
@@ -444,6 +465,7 @@ impl Picker {
             || self.attached.is_some()
             || self.worker.is_some()
             || self.deleting.is_some()
+            || self.move_to.is_some()
             || self.confirm.is_some()
             || self.error.is_some()
         {
@@ -457,6 +479,13 @@ impl Picker {
     }
 
     pub fn header(&self) -> String {
+        if let Some(previous) = self.actions {
+            return self
+                .matches
+                .get(previous)
+                .map(|i| self.entries[*i].name.clone())
+                .unwrap_or_else(|| tr("Quark Drive").to_owned());
+        }
         if self.qr_active() {
             return tr("Sign in with a Quark QR code").into();
         }
@@ -469,6 +498,9 @@ impl Picker {
         if let Some((item, _)) = &self.confirm {
             return item.name.clone();
         }
+        if let (Some(_), Some(clip)) = (&self.move_to, &self.clip) {
+            return format!("{}  {}", tr("Move"), clip.entry.name);
+        }
         if let Some(form) = &self.naming {
             return format!("{}  {}", tr("Name"), form.value);
         }
@@ -476,10 +508,21 @@ impl Picker {
         if let Some(history) = &self.history {
             return history.header(&folder);
         }
-        format!("/{folder}  {}", self.query)
+        match &self.clip {
+            Some(clip) => format!(
+                "/{folder}  {}  [{}: {}]",
+                self.query,
+                tr("Cut"),
+                clip.entry.name
+            ),
+            None => format!("/{folder}  {}", self.query),
+        }
     }
 
     pub fn rows(&self) -> Vec<String> {
+        if self.actions.is_some() {
+            return self.action_rows();
+        }
         if let Some(qr) = &self.qr {
             return qr.rows();
         }
@@ -513,6 +556,9 @@ impl Picker {
         }
         if let Some(err) = self.error {
             return vec![err.text().into()];
+        }
+        if let Some(rows) = self.move_rows() {
+            return rows;
         }
         if let Some(form) = &self.naming {
             return if form.old.is_some() {
@@ -575,6 +621,9 @@ impl Picker {
     }
 
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
+        if self.actions.is_some() {
+            return vec![("Enter", "confirm"), ("Esc", "cancel")];
+        }
         if self.qr_active() {
             return vec![("Esc", "cancel")];
         }
@@ -588,7 +637,7 @@ impl Picker {
                 _ => vec![("Esc", "stop after current")],
             };
         }
-        if self.confirm.is_some() || self.deleting.is_some() {
+        if self.confirm.is_some() || self.deleting.is_some() || self.move_to.is_some() {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.error.is_some() {
@@ -606,10 +655,18 @@ impl Picker {
         if self.naming.is_some() {
             return vec![("Tab", "choose"), ("Enter", "confirm"), ("Esc", "cancel")];
         }
-        vec![
+        let mut keys = vec![
             ("Enter", "open"),
             ("n", "New file…"),
+            ("F7", "New folder…"),
+            ("Shift+F10", "Folder actions"),
             ("F2", "Rename"),
+            ("Ctrl+X", "Cut for move"),
+        ];
+        if self.clip.is_some() {
+            keys.push(("Ctrl+V", "Move here"));
+        }
+        keys.extend([
             ("Ctrl+S", "copy selection"),
             ("F6", "mount folder"),
             ("Delete", "Move to Robotou-Recovery"),
@@ -617,8 +674,16 @@ impl Picker {
             ("Backspace", "parent"),
             ("F5", "refresh"),
             ("type", "filter"),
-            ("Esc", "close"),
-        ]
+            (
+                "Esc",
+                if self.clip.is_some() && self.query.is_empty() {
+                    "cancel move"
+                } else {
+                    "close"
+                },
+            ),
+        ]);
+        keys
     }
 
     pub fn restoring(&self) -> bool {
@@ -626,6 +691,9 @@ impl Picker {
     }
 
     pub fn cursor(&self) -> usize {
+        if self.actions.is_some() || self.move_to.is_some() {
+            return self.selected;
+        }
         if self.worker.is_some() || self.error.is_some() {
             0
         } else if let Some(history) = &self.history {
@@ -638,11 +706,15 @@ impl Picker {
     }
 
     pub fn choose(&mut self, at: usize) {
+        if self.actions.is_some() {
+            self.selected = at.min(self.actions().len().saturating_sub(1));
+            return;
+        }
         if self.worker.is_none() && self.error.is_none() {
             if let Some(history) = &mut self.history {
                 return history.choose(at);
             }
-            let len = if self.deleting.is_some() {
+            let len = if self.deleting.is_some() || self.move_to.is_some() {
                 2
             } else if let Some((_, target)) = &self.confirm {
                 if self.mounting {
@@ -657,7 +729,7 @@ impl Picker {
         }
     }
 
-    pub(crate) fn can_delete(&self, index: usize) -> bool {
+    fn can_delete(&self, index: usize) -> bool {
         self.document.is_none()
             && self.naming.is_none()
             && !self.qr_active()
@@ -666,6 +738,7 @@ impl Picker {
             && self.history.is_none()
             && self.confirm.is_none()
             && self.deleting.is_none()
+            && self.move_to.is_none()
             && self.error.is_none()
             && index < self.matches.len()
     }
@@ -676,6 +749,20 @@ impl Picker {
 
     // Some(true) activates a button; labels and help text never submit a form.
     pub(crate) fn setup_click(&mut self, row: usize, clicks: u8) -> Option<bool> {
+        if self.actions.is_some() {
+            if clicks != 1 || row >= self.actions().len() {
+                return Some(false);
+            }
+            self.choose(row);
+            return Some(true);
+        }
+        if self.move_to.is_some() && self.error.is_none() && self.worker.is_none() {
+            if clicks != 1 || row > 1 {
+                return Some(false);
+            }
+            self.choose(row);
+            return Some(true);
+        }
         if let Some((_, target)) = &self.confirm {
             let cancel = if self.mounting {
                 mount::Mode::choices(target.can_share()).len()
@@ -708,6 +795,12 @@ impl Picker {
             return false;
         }
         let once = key.kind == KeyEventKind::Press;
+        if self.actions.is_some() {
+            if let Some(action) = self.action_key(key) {
+                return self.key(action, app);
+            }
+            return false;
+        }
         if self.qr_active() {
             return self.qr_key(key);
         }
@@ -718,6 +811,14 @@ impl Picker {
                 }
             } else if self.document.is_some() {
                 self.document_key(key);
+            } else if self
+                .naming
+                .as_ref()
+                .and_then(|f| f.old.as_ref())
+                .is_some_and(|e| app.quark_workspace.protects(&self.folder, e))
+                && (key.code == KeyCode::Enter || robotou_core::keymap::control(&key, 's'))
+            {
+                self.error = Some(Error::WorkspaceMounted);
             } else {
                 self.name_key(key);
             }
@@ -751,8 +852,9 @@ impl Picker {
                     let confirm = key.code == KeyCode::Enter && self.selected == 1;
                     self.selected = previous;
                     if confirm {
-                        if app.quark_mount.is_some() {
-                            self.error = Some(Error::DeleteMounted);
+                        if let Some(error) = organize::mount_blocks(app, &self.folder, &entry, true)
+                        {
+                            self.error = Some(error);
                         } else {
                             self.start(Task::Delete(self.folder.clone(), entry));
                         }
@@ -760,6 +862,10 @@ impl Picker {
                 }
                 _ => (),
             }
+            return false;
+        }
+        if self.move_to.is_some() && self.worker.is_none() && self.error.is_none() {
+            self.move_key(key, app);
             return false;
         }
         if key.code == KeyCode::Esc && once {
@@ -787,7 +893,8 @@ impl Picker {
                 return false;
             }
             if self.query.is_empty() {
-                return true;
+                // First Esc drops a pending cut, the next one closes.
+                return self.clip.take().is_none();
             }
             self.query.clear();
             self.filter();
@@ -851,6 +958,12 @@ impl Picker {
                     self.selected = 0;
                 }
                 _ if self.confirm.is_some() => (),
+                KeyCode::F(10) if once && key.modifiers == KeyModifiers::SHIFT => {
+                    self.open_actions(self.selected)
+                }
+                KeyCode::F(7) if once && key.modifiers.is_empty() => self.new_folder(),
+                _ if once && robotou_core::keymap::control(&key, 'x') => self.cut(app),
+                _ if once && robotou_core::keymap::control(&key, 'v') => self.paste_move(),
                 KeyCode::Char('n') | KeyCode::F(2)
                     if once
                         && key.modifiers.is_empty()
@@ -860,7 +973,13 @@ impl Picker {
                         let Some(i) = self.matches.get(self.selected) else {
                             return false;
                         };
-                        Some(self.entries[*i].clone())
+                        let entry = &self.entries[*i];
+                        if let Some(error) = organize::mount_blocks(app, &self.folder, entry, false)
+                        {
+                            self.error = Some(error);
+                            return false;
+                        }
+                        Some(entry.clone())
                     } else {
                         None
                     };
@@ -874,8 +993,8 @@ impl Picker {
                     if once && key.modifiers.is_empty() && self.can_delete(self.selected) =>
                 {
                     let entry = &self.entries[self.matches[self.selected]];
-                    if app.quark_mount.is_some() {
-                        self.error = Some(Error::DeleteMounted);
+                    if let Some(error) = organize::mount_blocks(app, &self.folder, entry, true) {
+                        self.error = Some(error);
                     } else if !recovery::deletable(&self.folder, entry) {
                         self.error = Some(Error::RecoveryFolder);
                     } else {
@@ -1104,6 +1223,10 @@ impl App {
                 state
                     .entries
                     .retain(|v| !old.as_ref().is_some_and(|e| e.id == v.id) && v.id != item.id);
+                // Keep a pending cut valid across a rename of the cut item.
+                if let Some(clip) = state.clip.as_mut().filter(|c| c.entry.id == item.id) {
+                    clip.entry = item.clone();
+                }
                 state.entries.insert(0, item);
                 state.document = None;
                 state.naming = None;
@@ -1111,9 +1234,29 @@ impl App {
                 state.filter();
                 self.notify(tr("Saved to Quark Drive"));
             }
+            Ok(Response::Moved(clip, to, item)) => {
+                if state
+                    .clip
+                    .as_ref()
+                    .is_some_and(|c| c.entry.id == clip.entry.id)
+                {
+                    state.clip = None;
+                }
+                state.entries.retain(|v| v.id != item.id);
+                if state.folder == to {
+                    state.entries.insert(0, item);
+                }
+                state.query.clear();
+                state.filter();
+                let path = folder_path(&to);
+                self.notify(format!("{}  /{path}", tr("Moved in Quark Drive")));
+            }
             Ok(Response::Deleted(item)) => {
                 let cursor = state.selected;
                 state.entries.retain(|v| v.id != item.id);
+                if state.clip.as_ref().is_some_and(|c| c.entry.id == item.id) {
+                    state.clip = None;
+                }
                 state.filter();
                 state.choose(cursor);
                 self.notify(tr("Moved to Robotou-Recovery. Press Ctrl+R to restore."));

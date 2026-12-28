@@ -10872,3 +10872,70 @@ fn otp_from_isolated_image_clipboard() {
     assert_eq!(vault.entries.len(), 2);
     assert_eq!(vault.entries[1].label(), "ClipboardExample");
 }
+
+#[test]
+fn ipynb_open_confirm_run_and_save_through_the_editor() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("demo.ipynb");
+    let original = serde_json::json!({
+        "metadata":{"custom":"kept"}, "nbformat":4,"nbformat_minor":5,
+        "cells":[{"cell_type":"markdown","source":["# Notebook heading"],"id":"md","metadata":{}},
+        {"cell_type":"code","source":["x = 6\n","x * 7"],"id":"code","metadata":{},"execution_count":null,"outputs":[]}]
+    });
+    std::fs::write(&path, original.to_string()).unwrap();
+    let mut app = App::new_with_root(temp.path());
+    app.open_file(path.clone());
+    let initial = screen(&mut app);
+    assert!(
+        initial.contains("Notebook heading") && initial.contains("In [ ]"),
+        "{initial}"
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    app.answer_confirm(false);
+    assert!(screen(&mut app).contains("In [ ]"));
+    app.execute("notebook.all", vec![]).unwrap();
+    assert!(matches!(app.mode, Mode::Confirm(_)));
+    app.answer_confirm(true);
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.tick();
+        let rendered = screen(&mut app);
+        if rendered.contains("Out [1]") {
+            break;
+        }
+        assert!(Instant::now() < until, "{rendered}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original.to_string()
+    );
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["metadata"], original["metadata"]);
+    assert_eq!(saved["cells"][1]["outputs"][0]["data"]["text/plain"], "42");
+}
+
+#[test]
+fn ipynb_kernel_keyboard_and_palette_update_metadata_only_after_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("new.ipynb");
+    std::fs::write(&path, "").unwrap();
+    let mut app = App::new_with_root(temp.path());
+    app.open_file(path.clone());
+    press(&mut app, KeyCode::Char('l'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("[JX]"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.unsaved_paths().is_empty());
+    app.execute("notebook.jx", vec![]).unwrap();
+    assert!(screen(&mut app).contains("JX"));
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["metadata"]["kernelspec"]["language"], "jx");
+    app.execute("notebook.node", vec![]).unwrap();
+    assert!(screen(&mut app).contains("Node.js"));
+    assert!(matches!(app.mode, Mode::Normal));
+}
