@@ -107,6 +107,9 @@ The low leaves minimize the window. The whole carrot maximizes it or restores it
 The crossed-out hole closes it. Drag the title to move the window or double-click it to maximize or restore.
 Set `integrated_titlebar = false` under `[desktop]` and restart to use the system title bar.
 
+In a narrow window the plugin row first reduces spacing, then shows icons with unread counts.
+Use `…` to open the menu when more plugins are available. Alt+A opens the action list below the launcher row.
+
 The window uses the same seven menus, command bindings and session manager as the terminal.
 Alt+I opens Sessions. Alt+4 shows the terminal. Closing the window hides it if the tray is available.
 A red dot blinks on the tray icon for unseen notifications, including those from background sessions.

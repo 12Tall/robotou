@@ -25,4 +25,4 @@ Ctrl+F Search settings · [ ] Sections
                           │  show_pages             [x] on (default)              Show web pages the agent reads                           │
                           │    Set up an agent provider…                                                                                   │
                           │  Files                                                                                                         │
-Changes are saved to config.toml as you make them.  ·  Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys · p pr
+Changes are saved to config.toml as you make them.  ·  Space choose/toggle · Ctrl+S save · Esc back · Del default · c config · k keys

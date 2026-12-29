@@ -49,21 +49,25 @@ pub(super) fn render(
     area.height = area
         .height
         .saturating_add(2)
-        .min(screen.height.saturating_sub(4));
+        .min(crate::ui::regions(screen, true).body.height);
     frame.render_widget(Clear, area);
     let accent = Style::default().fg(Color::LightCyan);
     let muted = Style::default().fg(Color::Rgb(143, 166, 190));
-    let title = format!(" {}  ·  {} ", tr("Selected files"), paths.len());
+    let edge = usize::from(area.width.saturating_sub(2));
+    let title = format!("{}  ·  {}", tr("Selected files"), paths.len());
     let block = robotou_core::theme::window_block()
-        .title(title)
+        .title(format!(" {} ", cut(&title, edge.saturating_sub(2))))
         .title_bottom(if let Some(error) = state.review_message() {
-            Line::styled(format!(" {error} "), Style::default().fg(Color::LightRed))
+            Line::styled(
+                format!(" {} ", cut(error, edge.saturating_sub(2))),
+                Style::default().fg(Color::LightRed),
+            )
         } else {
             Line::styled(
-                format!(
-                    " Del {}  ·  Esc {} ",
-                    tr("Remove from selection"),
-                    tr("Back")
+                footer(
+                    &[("Del", tr("Remove from selection")), ("Esc", tr("Back"))],
+                    &[1, 0],
+                    edge,
                 ),
                 muted,
             )

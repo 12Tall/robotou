@@ -5643,14 +5643,20 @@ fn app_with_recording_mail_panel() -> (App, Arc<Mutex<Vec<String>>>) {
 #[test]
 fn launcher_badge_caps_the_full_and_compact_mail_labels() {
     let (mut app, commands) = app_with_recording_mail_panel();
-    for width in [200, 80] {
+    for width in [200, 80, 24] {
         let screen = screen_at(&mut app, width);
         let row = screen.lines().nth(1).unwrap();
         assert!(row.contains("99+") && !row.contains("134"), "{row}");
         if width == 200 {
             assert!(row.contains("Mail 99+"), "{row}");
+        } else if width == 24 {
+            assert!(!row.contains("Mail"), "{row}");
         }
     }
+    let tiny = draw_sized(&mut app, 16, 18);
+    let (x, y) = find_text(&tiny, "…").expect("overflow menu");
+    assert_eq!(y, 1);
+    assert_eq!(app.hitmap.hit(x, y), Some(&Hit::MainMenu));
     assert!(commands.lock().unwrap().is_empty());
 }
 
@@ -9355,6 +9361,63 @@ fn assert_all_clickable(app: &App, when: &str) {
 }
 
 #[test]
+fn crowded_title_keeps_hit_targets_clear_of_drag_and_window_buttons() {
+    let mut app = app_with_user_tabs();
+    app.ws.tabs[0].name = "长标签占用更多空间".repeat(3);
+    for height in [10, 16] {
+        for width in [21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 44, 55, 72, 100, 144] {
+            let mut title = ui::WindowTitle {
+                name: "工作区与远程主机的名字很长很长",
+                buttons: 21,
+                drag: 0..0,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|f| ui::render_window(f, &mut app, Some(&mut title)))
+                .unwrap();
+            let available = width - title.buttons;
+            assert!(
+                title.drag.end <= available,
+                "{width}x{height}: {:?}",
+                title.drag
+            );
+            let rows = ui::regions(app.screen, true).tabs;
+            for (rect, hit) in &app.hitmap.entries {
+                if rect.y >= rows.bottom() {
+                    continue;
+                }
+                assert!(
+                    !rect.is_empty() && rect.right() <= width,
+                    "{width}: {hit:?} {rect:?}"
+                );
+                if rect.y == 0 {
+                    assert!(rect.right() <= available, "{width}: {hit:?} {rect:?}");
+                    assert!(!(rect.x..rect.right()).any(|x| title.drag.contains(&x)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn palette_preserves_launcher_row_and_bottom_bars_when_resizing() {
+    let mut app = App::new_default();
+    open_actions(&mut app);
+    for (width, height) in [(44, 22), (25, 12), (50, 11), (95, 24)] {
+        draw_sized(&mut app, width, height);
+        let popup = app.palette_targets.0;
+        let body = ui::regions(app.screen, true).body;
+        assert!(!popup.is_empty());
+        assert_eq!(popup.intersection(body), popup);
+        assert!(app
+            .palette_targets
+            .1
+            .iter()
+            .all(|(r, _)| r.intersection(popup) == *r));
+    }
+}
+
+#[test]
 fn buttons_and_tabs_are_not_covered_by_dividers() {
     let mut app = App::new_default();
     app.execute("pane.split_down", Vec::new()).unwrap();
@@ -10791,6 +10854,16 @@ fn narrow_plugin_toolbar_scrolls_both_directions_and_opens_menu() {
     click(&mut app, prev.x, prev.y);
     draw_sized(&mut app, 42, 18);
     assert_eq!(app.addon_offset, 0);
+    let next = rect_of(&app, &Hit::AddonScroll(true));
+    click(&mut app, next.x, next.y);
+    draw_sized(&mut app, 220, 30);
+    assert_eq!(app.addon_offset, 0);
+    assert!(!app
+        .hitmap
+        .entries
+        .iter()
+        .any(|(_, hit)| matches!(hit, Hit::AddonScroll(_))));
+    draw_sized(&mut app, 42, 18);
     let first = rect_of(&app, &Hit::AddonAction("screen.otp_clipboard".into()));
     right_click(&mut app, first.x, first.y);
     assert!(

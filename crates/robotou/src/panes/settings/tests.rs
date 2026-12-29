@@ -1059,6 +1059,33 @@ fn sync_settings_save_live_and_reject_out_of_range_values() {
 }
 
 #[test]
+fn compact_settings_keeps_the_export_button_and_hints_whole() {
+    assert_eq!(fit_hints("保存 · Esc 取消", 12), "保存");
+    assert_eq!(fit_hints("保存 · Esc 取消", 15), "保存 · Esc 取消");
+    let tmp = TempDir::new().unwrap();
+    let mut pane = SettingsPane::with_dir(Some(tmp.path().into()));
+    for width in [16, 26, 36, 60] {
+        let area = Rect::new(7, 3, width, 14);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf, true, &mut Vec::new());
+        let line = |y| {
+            (area.x..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let heading = line(area.y);
+        assert!(heading.starts_with("Settings"));
+        if width == 16 {
+            assert!(pane.export_button.is_empty());
+        } else {
+            assert_eq!(pane.export_button.right(), width);
+            assert!(heading.ends_with(" ]"));
+        }
+        assert!(!line(area.bottom() - 1).contains(" · "));
+    }
+}
+
+#[test]
 fn settings_export_button_creates_a_portable_private_profile_without_keys_or_binaries() {
     use std::io::Read;
     let tmp = TempDir::new().unwrap();

@@ -114,38 +114,145 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
     use robotou_core::i18n::tr;
     use unicode_width::UnicodeWidthStr;
     let action = Style::default().fg(Color::Cyan);
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    // The mascot stands right of the actions, or below the keys of a narrow tall pane.
+    let mascot = robotou_core::branding::CARROT_ART.len();
+    let beside = width >= 29 && height >= mascot;
+    let below = !beside && width >= 9 && height >= mascot + 16;
+    let room = if beside { 32.min(width - 9) - 1 } else { width };
     let mut start = vec![
-        Line::raw(tr("Welcome to robotou.")),
+        Line::raw(cells::cut(tr("Welcome to robotou."), room)),
         Line::raw(""),
-        Line::styled(tr("Start"), Style::default().add_modifier(Modifier::BOLD)),
+        Line::styled(
+            cells::cut(tr("Start"), room),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
     ];
     start.extend(WELCOME_ACTIONS.iter().map(|(_, label, command)| {
-        let mut text = format!("  {}", tr(label));
+        let label = tr(label);
+        let mut text = format!("  {label}");
+        if text.width() > room {
+            text = cells::cut(label, room);
+        }
         if *command == "workspace.pick" {
-            let pad = 26usize.saturating_sub(text.width());
-            text.push_str(&" ".repeat(pad));
-            text.push_str("Alt+O");
+            // Its key keeps the usual column, moves closer, or is left out as a whole.
+            let used = text.width();
+            let column = used.max(26);
+            if column + 5 <= room {
+                text.push_str(&" ".repeat(column - used));
+                text.push_str("Alt+O");
+            } else if used + 7 <= room {
+                text.push_str("  Alt+O");
+            }
         }
         Line::styled(text, action)
     }));
     start.push(Line::raw(""));
-    start.extend(WELCOME_KEYS.iter().map(|(key, what)| {
-        let key = tr(key);
-        let pad = 15usize.saturating_sub(key.width());
-        Line::raw(format!("{key}{}{}", " ".repeat(pad), tr(what)))
-    }));
-    // Reserve space for the mascot without covering clickable labels.
-    if (29..42).contains(&area.width) && area.height >= 6 {
-        for line in start.iter_mut().take(6).skip(1) {
-            if line.width() > usize::from(area.width - 9) {
-                *line = Line::styled(
-                    robotou_core::cells::cut(&line.to_string(), usize::from(area.width - 10)),
-                    line.style,
-                );
+
+    let mut free = height.saturating_sub(start.len() + if below { mascot } else { 0 });
+    let mut keys: Vec<(usize, Vec<String>)> = WELCOME_KEYS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (key, what))| Some((i, welcome_key(tr(key), tr(what), width)?)))
+        .collect();
+    // When rows are short, the keys that need the fewest come first; the order shown stays.
+    keys.sort_by_key(|(_, rows)| rows.len());
+    keys.retain(|(_, rows)| {
+        let fits = rows.len() <= free;
+        if fits {
+            free -= rows.len();
+        }
+        fits
+    });
+    keys.sort_by_key(|(i, _)| *i);
+    start.extend(keys.into_iter().flat_map(|(_, rows)| rows).map(Line::raw));
+    Paragraph::new(start).render(area, screen);
+}
+
+/// The rows of one key of the welcome page in `width` cells: on one row when it fits, else with
+/// the description wrapped beside or below the key. `None` when it cannot be shown whole.
+fn welcome_key(key: &str, what: &str, width: usize) -> Option<Vec<String>> {
+    let column = if width >= 27 { 15 } else { 7 };
+    let used = cells::width(key);
+    if used < column {
+        let gap = " ".repeat(column - used);
+        let line = format!("{key}{gap}{what}");
+        if cells::width(&line) <= width {
+            return Some(vec![line]);
+        }
+        if let Some(rows) = wrap_words(what, width.saturating_sub(column)) {
+            let indent = " ".repeat(column);
+            return Some(
+                rows.iter()
+                    .enumerate()
+                    .map(|(n, row)| match n {
+                        0 => format!("{key}{gap}{row}"),
+                        _ => format!("{indent}{row}"),
+                    })
+                    .collect(),
+            );
+        }
+    } else {
+        for gap in ["  ", " "] {
+            let line = format!("{key}{gap}{what}");
+            if cells::width(&line) <= width {
+                return Some(vec![line]);
             }
         }
     }
-    Paragraph::new(start).render(area, screen);
+    if used > width {
+        return None;
+    }
+    let rows = wrap_words(what, width.saturating_sub(2))?;
+    let mut out = vec![key.to_string()];
+    out.extend(rows.iter().map(|row| format!("  {row}")));
+    Some(out)
+}
+
+/// `text` in rows of at most `width` cells, broken at spaces and between wide characters but
+/// never before closing punctuation. `None` when a word alone is wider than that.
+fn wrap_words(text: &str, width: usize) -> Option<Vec<String>> {
+    use unicode_width::UnicodeWidthChar;
+    // Each word, with whether a space comes before it.
+    let mut words: Vec<(bool, String)> = Vec::new();
+    // Prefer breaking a list after its punctuation over splitting a short item.
+    let keep_items = text.contains('、')
+        && text
+            .split_inclusive('、')
+            .all(|item| cells::width(item) <= width);
+    let (mut space, mut joins) = (false, false);
+    for c in text.chars() {
+        if c == ' ' {
+            (space, joins) = (true, false);
+            continue;
+        }
+        let cells = c.width().unwrap_or(0);
+        let attached = cells == 0 || "，。、；：）,.;:)".contains(c) || (joins && cells == 1);
+        match words.last_mut() {
+            Some((_, word)) if keep_items && !space && !word.ends_with('、') => word.push(c),
+            Some((_, word)) if attached && !space => word.push(c),
+            _ => words.push((space, c.to_string())),
+        }
+        (space, joins) = (false, cells < 2);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    for (space, word) in words {
+        let wide = cells::width(&word);
+        if wide > width {
+            return None;
+        }
+        match rows.last_mut() {
+            Some(row) if cells::width(row) + usize::from(space) + wide <= width => {
+                if space {
+                    row.push(' ');
+                }
+                row.push_str(&word);
+            }
+            _ => rows.push(word),
+        }
+    }
+    Some(rows)
 }
 
 /// A diagnostic range in text positions, with its severity.
@@ -569,6 +676,28 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_shortcuts_wrap_without_losing_words_or_wide_characters() {
+        assert_eq!(
+            wrap_words("显示文件、git、终端、智能体", 14).unwrap(),
+            ["显示文件、", "git、终端、", "智能体"]
+        );
+        for (key, caption) in [
+            ("Alt+N", "搜索文件和操作"),
+            ("top right", "show files, git, term, agent"),
+            ("Alt+PgUp/PgDn", "标签页"),
+        ] {
+            for width in 14..=47 {
+                let rows = welcome_key(key, caption, width).unwrap();
+                assert!(rows.iter().all(|line| cells::width(line) <= width));
+                assert_eq!(
+                    rows.concat().replace(' ', ""),
+                    format!("{key}{caption}").replace(' ', "")
+                );
+            }
+        }
+    }
 
     /// A popup with Chinese text is as wide as the text is drawn, its right border in one column.
     #[test]

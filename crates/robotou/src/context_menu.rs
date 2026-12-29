@@ -189,7 +189,17 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
         .skip(first)
         .take(shown)
         .map(|(i, (key, label, chord))| {
-            let start = format!(" {key:<key_width$}  {label}");
+            // Keep a shortcut intact only when the command is still identifiable.
+            let chord = if inner >= key_width + 8 + chord.width() {
+                chord
+            } else {
+                String::new()
+            };
+            let indent = " ".repeat(key_width.saturating_sub(key.width()));
+            let start = robotou_core::cells::cut(
+                &format!(" {key}{indent}  {label}"),
+                inner.saturating_sub(chord.width() + 1 + usize::from(!chord.is_empty())),
+            );
             let gap = inner.saturating_sub(start.width() + chord.width() + 1);
             let mut style = if menu.dimmed.get(i).copied().unwrap_or(false) {
                 Style::default().fg(Color::DarkGray)
@@ -211,6 +221,7 @@ pub fn render(frame: &mut Frame, screen: Rect, menu: &ContextMenu) {
         block = block.title(format!(" {} ", tr(crate::menubar::MENUS[index].0)));
     }
     if let Some(question) = &menu.question {
+        let question = robotou_core::cells::cut(question, inner.saturating_sub(2));
         block = block.title(format!(" {question} "));
     }
     if first > 0 {

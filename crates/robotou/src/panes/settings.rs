@@ -25,6 +25,24 @@ use storage::{Document, FileKind};
 use robotou_core::i18n::tr;
 use robotou_core::t;
 
+/// Keep each shortcut and its explanation together on one row.
+fn fit_hints(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    for hint in text.split(" · ") {
+        let separator = if out.is_empty() { "" } else { " · " };
+        if robotou_core::cells::width(&out)
+            + robotou_core::cells::width(hint)
+            + separator.chars().count()
+            > width
+        {
+            break;
+        }
+        out.push_str(separator);
+        out.push_str(hint);
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum Pending {
     Open(FileKind),
@@ -604,7 +622,7 @@ impl Pane for SettingsPane {
                 Style::default().fg(Color::Yellow),
             ));
         }
-        header.push(if self.showing_form() && self.form.sync_selected() {
+        let mut note = if self.showing_form() && self.form.sync_selected() {
             Span::styled(format!("   {}", tr("Sync settings apply immediately")), dim)
         } else if self.restart_required {
             Span::styled(
@@ -618,7 +636,7 @@ impl Pane for SettingsPane {
                 format!("   {}", tr("changes apply after restarting robotou")),
                 dim,
             )
-        });
+        };
         self.export_button = Rect::default();
         let mut header_width = area.width;
         if self.showing_form()
@@ -634,12 +652,27 @@ impl Pane for SettingsPane {
             };
             let button = format!("[ {label} ]");
             let width = robotou_core::cells::width(&button) as u16;
-            if area.width >= width + 2 {
+            if usize::from(area.width)
+                > usize::from(width) + header.iter().map(Span::width).sum::<usize>()
+            {
                 header_width -= width;
                 self.export_button = Rect::new(header_width, 0, width, 1);
                 buf.set_string(area.x + header_width, area.y, button, accent);
                 header_width -= 1;
             }
+        }
+        let room = usize::from(header_width).saturating_sub(header.iter().map(Span::width).sum());
+        if note.width() > room && self.restart_required {
+            note.content = note
+                .content
+                .split(" — ")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+                .into();
+        }
+        if note.width() <= room {
+            header.push(note);
         }
         Paragraph::new(Line::from(header)).render(
             Rect::new(area.x, area.y, header_width, area.height.min(1)),
@@ -647,7 +680,13 @@ impl Pane for SettingsPane {
         );
         // The open file's path; the overview lists both files itself.
         if self.showing_form() && area.height > 1 {
-            Paragraph::new(Span::styled(self.form.navigation_line(), accent))
+            let nav = self.form.navigation_line();
+            let nav = if self.form.searching() {
+                nav
+            } else {
+                fit_hints(&nav, area.width as usize)
+            };
+            Paragraph::new(Span::styled(nav, accent))
                 .render(Rect::new(area.x, area.y + 1, area.width, 1), buf);
         } else if let Some(doc) = &self.document {
             Paragraph::new(Span::styled(home_short(&doc.path), dim)).render(
@@ -714,11 +753,16 @@ impl Pane for SettingsPane {
             }
         }
         if area.height > 2 {
-            let message = if self.showing_form() && self.wizard.is_none() && self.error.is_none() {
-                format!("{}  ·  {}", tr(self.message.as_str()), self.form.keys())
-            } else {
-                tr(self.message.as_str()).to_string()
-            };
+            let mut message = robotou_core::cells::cut(tr(&self.message), area.width as usize);
+            if self.showing_form() && self.wizard.is_none() && self.error.is_none() {
+                let room =
+                    (area.width as usize).saturating_sub(robotou_core::cells::width(&message) + 5);
+                let hints = fit_hints(&self.form.keys(), room);
+                if !hints.is_empty() {
+                    message.push_str("  ·  ");
+                    message.push_str(&hints);
+                }
+            }
             Paragraph::new(Span::styled(message, dim))
                 .render(Rect::new(area.x, area.bottom() - 1, area.width, 1), buf);
         }

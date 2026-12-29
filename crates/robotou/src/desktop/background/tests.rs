@@ -167,6 +167,31 @@ fn panel_handles_repeat_confirmation_and_escape() {
 }
 
 #[test]
+fn blank_panel_row_cannot_confirm_cache_removal() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut bg = enabled();
+    bg.open();
+    let mut painter = paint::Painter::new();
+    let mut frame = vec![0; 800 * 600];
+    bg.draw_panel(&mut painter, &mut frame, 800, 10);
+    let click = |bg: &mut Background, x: usize, y: usize| {
+        let press = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(bg.input(&press, (320 + 10 * x, 190 + 20 * (y + 1))));
+    };
+    click(&mut bg, 8, 15);
+    assert!(bg.panel.confirming());
+    click(&mut bg, 30, 10);
+    assert!(bg.panel.confirming() && !bg.clear_pending);
+    click(&mut bg, 10, 9);
+    assert!(!bg.panel.confirming() && !bg.clear_pending);
+}
+
+#[test]
 fn dismissing_panel_consumes_the_whole_click() {
     use ratatui::crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind::*};
     let mut bg = Background::with_settings(Settings::default());

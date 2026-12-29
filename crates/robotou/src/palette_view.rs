@@ -45,16 +45,35 @@ pub fn area(screen: Rect, lines: usize, signature: bool) -> Rect {
     let width = (u32::from(screen.width) * 4 / 5).clamp(40, 100) as u16;
     let width = width.min(screen.width);
     let wanted = 3 + u16::from(signature) + lines.clamp(1, MAX_LINES) as u16;
-    // Below the tab bar, and never over the two-line status or optional hint row.
-    let top = screen.y + 1.min(screen.height);
-    let available = screen.height.saturating_sub(4);
-    let height = wanted.min(available).max(3.min(available));
+    // Below the tab bar, and never over the status or optional hint row.
+    let body = crate::ui::regions(screen, true).body;
     Rect {
         x: screen.x + (screen.width - width) / 2,
-        y: top,
+        y: body.y,
         width,
-        height,
+        height: wanted.min(body.height),
     }
+}
+
+/// The bottom hints that fit `room` cells, each whole: `priority` lists which to keep first,
+/// and they are shown in the order of `hints`.
+fn footer(hints: &[(&str, &str)], priority: &[usize], room: usize) -> String {
+    let mut kept: Vec<usize> = Vec::new();
+    let mut shown = String::new();
+    for &i in priority {
+        let mut next = kept.clone();
+        next.push(i);
+        next.sort_unstable();
+        let parts: Vec<String> = next
+            .iter()
+            .map(|&i| format!("{} {}", hints[i].0, hints[i].1))
+            .collect();
+        let text = format!(" {} ", parts.join(" · "));
+        if text.width() <= room {
+            (kept, shown) = (next, text);
+        }
+    }
+    shown
 }
 
 pub(crate) fn parent_button(area: Rect) -> Rect {
@@ -122,17 +141,12 @@ pub fn render(
             area.height
                 .max(needed)
                 .max(10)
-                .min(screen.height.saturating_sub(4)),
+                .min(crate::ui::regions(screen, true).body.height),
         );
     }
     frame.render_widget(Clear, area);
-    let keys = format!(
-        " Enter {} · Tab {} · ? {} · Esc {} ",
-        tr("run"),
-        tr("fill in"),
-        tr("help"),
-        tr("close")
-    );
+    // Between the corners.
+    let edge = usize::from(area.width.saturating_sub(2));
     let current = state
         .rows
         .get(state.selected)
@@ -143,10 +157,7 @@ pub fn render(
         .unwrap_or_default();
     let keys = if state.picker.is_some() {
         if area.width < 72 {
-            picker::abbreviate(
-                current.map_or(&typed_path, |r| &r.label),
-                usize::from(area.width.saturating_sub(2)),
-            )
+            picker::abbreviate(current.map_or(&typed_path, |r| &r.label), edge)
         } else {
             let enter = state.enter_label();
             let esc = if state.marked_len() > 0 {
@@ -154,16 +165,28 @@ pub fn render(
             } else {
                 "close"
             };
-            format!(
-                " ↑↓ {} · Tab {} · Enter {} · Esc {} ",
-                tr("choose"),
-                tr("fill in"),
-                tr(enter),
-                tr(esc)
+            footer(
+                &[
+                    ("↑↓", tr("choose")),
+                    ("Tab", tr("fill in")),
+                    ("Enter", tr(enter)),
+                    ("Esc", tr(esc)),
+                ],
+                &[3, 2, 1, 0],
+                edge,
             )
         }
     } else {
-        keys
+        footer(
+            &[
+                ("Enter", tr("run")),
+                ("Tab", tr("fill in")),
+                ("?", tr("help")),
+                ("Esc", tr("close")),
+            ],
+            &[3, 0, 1, 2],
+            edge,
+        )
     };
     let mut title = if state.marked_len() == 0 {
         tr(state.scope().title()).to_string()
@@ -183,10 +206,17 @@ pub fn render(
         let hidden = state.hidden_marks();
         title = format!("{}  ·  {count}", kind.title());
         if hidden > 0 {
-            title.push_str("  ·  ");
-            title.push_str(&tr("{n} hidden").replace("{n}", &hidden.to_string()));
+            let note = format!(
+                "  ·  {}",
+                tr("{n} hidden").replace("{n}", &hidden.to_string())
+            );
+            // Shown whole or not at all.
+            if title.width() + note.width() + 2 <= edge {
+                title.push_str(&note);
+            }
         }
     }
+    let title = cut(&title, edge.saturating_sub(2));
     let block = robotou_core::theme::window_block()
         .title(format!(" {title} "))
         .title_bottom(Line::styled(keys, Style::default().fg(Color::DarkGray)))
@@ -485,7 +515,7 @@ mod tests {
     fn palette_stays_above_status_and_optional_hint() {
         let screen = Rect::new(0, 0, 80, 24);
         let box_area = area(screen, MAX_LINES, true);
-        assert_eq!(box_area.y, 1);
+        assert_eq!(box_area.y, crate::ui::regions(screen, true).tabs.bottom());
         assert!(box_area.bottom() <= screen.bottom() - 3);
     }
 

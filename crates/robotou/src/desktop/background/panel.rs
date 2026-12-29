@@ -66,7 +66,11 @@ impl Panel {
     }
     fn at(&self, point: (usize, usize)) -> Option<(usize, usize)> {
         let x = point.0.checked_sub(self.pos.0)? / self.cell.max(1);
-        let y = point.1.checked_sub(self.pos.1)?.saturating_sub(self.cell) / (2 * self.cell.max(1));
+        let dy = point.1.checked_sub(self.pos.1)?;
+        if dy >= HEIGHT * 2 * self.cell {
+            return None;
+        }
+        let y = dy.saturating_sub(self.cell) / (2 * self.cell.max(1));
         (x < WIDTH && y < HEIGHT).then_some((x, y))
     }
     fn step(&mut self, delta: isize) {
@@ -292,23 +296,30 @@ impl Background {
             }
             return;
         };
+        let dy = point.1 - self.panel.pos.1;
+        if dy < self.panel.cell {
+            return;
+        }
         if self.panel.credits {
             self.panel.credits = false;
             return;
         }
         if self.panel.confirm {
             match (x, y) {
-                (6..=20, 9..=10) => self.confirm(false),
-                (25..=39, 9..=10) => self.confirm(true),
+                (6..=20, 9) => self.confirm(false),
+                (25..=39, 9) => self.confirm(true),
                 _ => (),
             }
             return;
         }
         let c = match (x, y) {
             (24..=32, 0) => Toggle,
-            (33..=40, 0) => Reset,
-            (41.., 0) => Close,
-            (1..=44, 1..=5) => {
+            (34..=40, 0) => Reset,
+            (42..=44, 0) => Close,
+            (1..=44, 1..=4) => {
+                if !(4 * self.panel.cell..10 * self.panel.cell).contains(&dy) {
+                    return;
+                }
                 if let Some(dx) = x.checked_sub(thumb_left(self.panel.indices.len())) {
                     if let Some(&i) = self
                         .panel
@@ -323,15 +334,15 @@ impl Background {
             }
             (12..=37, 7..=8) => Opacity,
             (12..=37, 9..=10) => Blur,
-            (1..=14, 11..=12) => Play,
-            (15..=27, 11..=12) => Interval,
-            (28..=35, 11..=12) => Previous,
-            (36..=44, 11..=12) => Next,
+            (2..=13, 11) => Play,
+            (15..=26, 11) => Interval,
+            (29..=35, 11) => Previous,
+            (37..=43, 11) => Next,
             (2..=16, 13) => Like,
             (18..=28, 13) => Dislike,
             (30..=43, 13) => Undo,
-            (1..=20, 15) => Clear,
-            (23..=44, 15) => Credits,
+            (2..=19, 15) => Clear,
+            (23..=43, 15) => Credits,
             _ => return,
         };
         if matches!(c, Opacity | Blur) {
@@ -416,11 +427,12 @@ impl Card<'_, '_> {
             2 * self.u,
             if selected { ACTIVE } else { 0x262e45 },
         );
-        let len = unicode_width::UnicodeWidthStr::width(label);
+        let label = robotou_core::cells::cut(label, w);
+        let len = robotou_core::cells::width(&label);
         self.text(
             x + w.saturating_sub(len) / 2,
             y,
-            label,
+            &label,
             if selected { 0xe1d4ff } else { FG },
         );
     }
@@ -655,14 +667,16 @@ impl Background {
             card.text(30, 5, label, MUTED);
             card.text(2, 6, catalog::SOURCES[group], MUTED);
             if let Some(status) = self.backup.status(pic.sha256, &self.likes) {
-                card.text(15, 6, status, FG);
+                card.text(15, 6, &robotou_core::cells::cut(status, 22), FG);
             }
             let count = if self.refreshing.is_some() {
                 tr("Sync…").to_string()
             } else {
                 format!("{}/{}", position.map_or(0, |p| p + 1), visible.len())
             };
-            card.text(39, 6, &count, MUTED);
+            // Three digits on both sides need one more cell than the column has.
+            let at = (WIDTH - 1).saturating_sub(robotou_core::cells::width(&count));
+            card.text(at.min(39), 6, &count, MUTED);
             card.slider(Opacity, 7, tr("Opacity"), s.opacity, 100, "%");
             card.slider(Blur, 9, tr("Blur"), s.blur, 12, "px");
             card.button(

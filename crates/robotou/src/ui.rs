@@ -112,7 +112,20 @@ fn addon_strip(frame: &mut Frame, app: &mut App, hits: &mut HitMap, r: Rect) {
     let style = Style::default().bg(Color::DarkGray).fg(Color::White);
     let arrow = style.fg(Color::Cyan);
     let mut x = r.x;
-    let first = app.addon_offset.min(menu.items.len().saturating_sub(1));
+    let mut first = app.addon_offset.min(menu.items.len().saturating_sub(1));
+    // A wider window takes scrolled-off actions back instead of leaving an empty end.
+    let mut tail: usize = menu.items[first..]
+        .iter()
+        .map(|item| tr(&item.label).width() + 3)
+        .sum();
+    while first > 0 {
+        tail += tr(&menu.items[first - 1].label).width() + 3;
+        // The last action has no gap after it.
+        if usize::from(first > 1) + tail > r.width as usize + 1 {
+            break;
+        }
+        first -= 1;
+    }
     app.addon_offset = first;
     let mut draw = |x: u16, width: u16, label: &str, hit: Hit, style: Style| {
         let area = Rect::new(x, r.y, width, 1);
@@ -183,10 +196,14 @@ fn render_modal(
         tr(launcher.word()).to_string()
     };
     let mut title = format!(" {} {heading} · {} ", launcher.symbol(), tr("Esc closes"));
-    if matches!(launcher, crate::app::Launcher::Addon(_))
-        && title.width() + 2 > outer.width as usize
-    {
-        title = format!(" {} {} ", launcher.symbol(), tr(launcher.word()));
+    // Drop the hint before the name, and cut the name rather than run into the corner.
+    let title_room = usize::from(outer.width.saturating_sub(2));
+    if title.width() > title_room {
+        let short = format!("{} {heading}", launcher.symbol());
+        title = format!(
+            " {} ",
+            robotou_core::cells::cut(&short, title_room.saturating_sub(2))
+        );
     }
     frame.render_widget(robotou_core::theme::window_block().title(title), outer);
     hits.push(outer, Hit::Pane(focused));
@@ -582,29 +599,37 @@ fn draw_pane(
 ) -> (Vec<(Rect, Hit)>, Vec<robotou_core::ScrollbarRegion>) {
     let parts = chrome(rect, body);
     let tools = pane.toolbar();
-    let title = pane.title();
-    let label = format!(" {title} ");
-    let mut tab_hits = Vec::new();
+    // The header's cells before the corner, which nothing in the row may cover.
+    let cells = usize::from(
+        parts
+            .header
+            .width
+            .saturating_sub(u16::from(parts.border.is_some())),
+    );
+    let mut tab_hits: Vec<(Rect, Hit)> = Vec::new();
     let line_style = if focused {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
     };
     let title_style = robotou_core::theme::header_style(focused);
-    let has_corner = parts.border.is_some();
     let buf = frame.buffer_mut();
     if parts.header.height > 0 {
         let (shown, tabs) = stack;
         let mut spans = Vec::new();
         let mut used: u16 = 0;
         if tabs.is_empty() {
+            let title = pane.title();
+            let label = format!(
+                " {} ",
+                robotou_core::cells::cut(&title, cells.saturating_sub(2))
+            );
             used = label.width() as u16;
             spans.push(Span::styled(label, title_style));
         } else {
             let other = robotou_core::theme::header_style(false);
-            let room = usize::from(parts.header.width.saturating_sub(u16::from(has_corner)));
             // A title too long for the row is cut, so that its `×` is there.
-            let most = room.saturating_sub(2 + 5).max(1);
+            let most = cells.saturating_sub(2 + 5).max(1);
             let titles: Vec<String> = tabs
                 .iter()
                 .map(|(_, title)| format!(" {} ", robotou_core::cells::cut(title, most)))
@@ -612,7 +637,7 @@ fn draw_pane(
             let close = "× ";
             let widths: Vec<usize> = titles.iter().map(|t| t.width() + close.width()).collect();
             let at = tabs.iter().position(|(id, _)| *id == shown).unwrap_or(0);
-            let range = tabs_shown(&widths, at, room);
+            let range = tabs_shown(&widths, at, cells);
             let mut put = |text: &str, style: Style, hit: Option<Hit>| {
                 let width = text.width() as u16;
                 if let Some(hit) = hit {
@@ -670,10 +695,21 @@ fn draw_pane(
                 spans.push(Span::styled(label, style));
             }
         }
-        if let Some(corner) = corner {
-            spans.push(Span::styled(corner, line_style));
+        // In a header too narrow for its tab, neither the row nor its clicks reach the corner.
+        let row = Rect {
+            width: cells as u16,
+            ..parts.header
+        };
+        Paragraph::new(Line::from(spans)).render(row, buf);
+        for (rect, _) in &mut tab_hits {
+            *rect = rect.intersection(row);
         }
-        Paragraph::new(Line::from(spans)).render(parts.header, buf);
+        tab_hits.retain(|(rect, _)| rect.width > 0);
+        if let Some(corner) = corner {
+            if let Some(cell) = buf.cell_mut((row.right(), row.y)) {
+                cell.set_symbol(corner).set_style(line_style);
+            }
+        }
     }
     if let Some(border) = parts.border {
         for y in border.top()..border.bottom() {
@@ -745,6 +781,33 @@ fn launcher_count(
         Some(n @ 1..=99) => format!(" {n}"),
         Some(100..) => " 99+".into(),
         _ => String::new(),
+    }
+}
+
+/// A launcher's symbol with its count, for a row too narrow for its name.
+fn launcher_symbol(app: &App, hit: &Hit) -> Option<String> {
+    match hit {
+        Hit::Launcher(name) => {
+            crate::app::Launcher::from_label(name).map(|launcher| launcher.symbol().to_string())
+        }
+        Hit::AddonLauncher { addon, launcher } => {
+            let icon = crate::addons::descriptors()
+                .into_iter()
+                .find(|descriptor| descriptor.id.as_str() == addon)
+                .filter(|descriptor| {
+                    descriptor
+                        .launchers
+                        .iter()
+                        .any(|item| item.id.as_str() == launcher)
+                })
+                .map(|descriptor| descriptor.icon)?;
+            let count = crate::addons::launcher(addon, launcher)
+                .filter(|_| crate::addons::is_enabled(addon))
+                .map(|l| launcher_count(app, addon, &l))
+                .unwrap_or_default();
+            Some(format!("{icon}{count}"))
+        }
+        _ => None,
     }
 }
 
@@ -829,7 +892,7 @@ fn render_tab_bar(
         }
     } else {
         tabs.push((
-            " ≡ ".to_string(),
+            if area.width < 3 { "≡" } else { " ≡ " }.to_string(),
             Style::default().add_modifier(Modifier::BOLD),
             Some(Hit::MainMenu),
         ));
@@ -979,6 +1042,21 @@ fn render_tab_bar(
             }
         }
     }
+    // Then a long name of the active tab gives way, before the buttons beside it do.
+    let over = width_of(&tabs, &docks).saturating_sub(area.width as usize);
+    if over > 0 {
+        if let Some((label, _, _)) = tabs
+            .iter_mut()
+            .find(|tab| matches!(tab.2, Some(Hit::Tab(index)) if index == app.ws.active))
+        {
+            let width = label.width();
+            let room = width.saturating_sub(over).max(width.min(14));
+            *label = format!(
+                " {} ",
+                robotou_core::cells::cut(label.trim(), room.saturating_sub(2))
+            );
+        }
+    }
     if width_of(&tabs, &docks) > area.width as usize {
         docks.last_mut().unwrap().0 = format!(" {} ", Launcher::Settings.symbol());
     }
@@ -988,39 +1066,22 @@ fn render_tab_bar(
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
         }
-        match &tabs[at].2 {
-            Some(Hit::Launcher(name)) => {
-                if let Some(launcher) = crate::app::Launcher::from_label(name) {
-                    tabs[at].0 = format!(" {} ", launcher.symbol());
-                }
-            }
-            Some(Hit::AddonLauncher { addon, launcher }) => {
-                if let Some(icon) = crate::addons::descriptors()
-                    .into_iter()
-                    .find(|descriptor| descriptor.id.as_str() == addon)
-                    .filter(|descriptor| {
-                        descriptor
-                            .launchers
-                            .iter()
-                            .any(|item| item.id.as_str() == launcher)
-                    })
-                    .map(|descriptor| descriptor.icon)
-                {
-                    let count = crate::addons::launcher(addon, launcher)
-                        .filter(|_| crate::addons::is_enabled(addon))
-                        .map(|l| launcher_count(app, addon, &l))
-                        .unwrap_or_default();
-                    tabs[at].0 = format!(" {icon}{count} ");
-                }
-            }
-            _ => {}
+        let symbol = tabs[at]
+            .2
+            .as_ref()
+            .and_then(|hit| launcher_symbol(app, hit));
+        if let Some(symbol) = symbol {
+            tabs[at].0 = format!(" {symbol} ");
         }
     }
-    // Still too wide: the panel words shrink to their first letter, from the right (their
-    // tooltips name them), and a word that does not fit even so is left out rather than cut.
+    // Prefer the desktop's own panel icons over a row of single letters.
     for at in (0..docks.len() - 1).rev() {
         if width_of(&tabs, &docks) <= area.width as usize {
             break;
+        }
+        if title.is_some() && matches!(docks[at].2, Some(Hit::DockToggle(_))) {
+            docks[at].0 = " ◇ ".into();
+            continue;
         }
         let first: String = docks[at]
             .0
@@ -1034,12 +1095,23 @@ fn render_tab_bar(
     while docks.len() > 1 && width_of(&tabs, &docks) > area.width as usize {
         docks.remove(docks.len() - 2);
     }
+    // The active tab is the last one to go.
     while tabs.len() > first_launcher && width_of(&tabs, &docks) > area.width as usize {
-        tabs.pop();
+        let at = (first_launcher..tabs.len())
+            .rev()
+            .find(|&at| !matches!(tabs[at].2, Some(Hit::Tab(index)) if index == app.ws.active))
+            .unwrap_or(first_launcher);
+        tabs.remove(at);
+    }
+    // Not even the menu and Settings fit: the menu alone, never under the window's buttons.
+    if width_of(&tabs, &docks) > area.width as usize {
+        docks.clear();
     }
     let used = width_of(&tabs, &docks);
     let mut pad = (area.width as usize).saturating_sub(used);
 
+    // The first row ends where the window's own buttons start.
+    let row = Rect::new(full.x, full.y, area.width + reserve, full.height.min(1));
     let mut spans = Vec::new();
     let mut x = area.x;
     let mut title = title;
@@ -1049,7 +1121,8 @@ fn render_tab_bar(
     }
     if let Some(title) = &mut title {
         // Leave the same gap in the drawn row and in the pointer hit map.
-        let width = reserve + pad as u16;
+        x = x.min(row.right());
+        let width = (reserve + pad as u16).min(row.right() - x);
         title.drag = x..x + width;
         spans.push(Span::raw(" ".repeat(width as usize)));
         x += width;
@@ -1083,23 +1156,22 @@ fn render_tab_bar(
     for (text, style, hit) in docks {
         x = push_label(&mut spans, &mut hits, x, area.y, text, style, hit);
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)),
-        Rect { height: 1, ..full },
-    );
+    frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    // A click counts only where its label is drawn.
+    for (rect, _) in &mut hits {
+        *rect = rect.intersection(if rect.y == row.y { row } else { full });
+    }
+    hits.retain(|(rect, _)| rect.width > 0 && rect.height > 0);
     if let Some(title) = title {
-        let name = Rect::new(
-            title.drag.start + 1,
-            area.y,
-            title.drag.len().saturating_sub(2) as u16,
-            1,
-        );
+        let name = Rect::new(title.drag.start, area.y, title.drag.len() as u16, 1);
         frame.render_widget(
-            Paragraph::new(title.name).centered().style(
-                Style::default()
-                    .fg(Color::Rgb(195, 215, 233))
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Paragraph::new(robotou_core::cells::cut(title.name, name.width as usize))
+                .centered()
+                .style(
+                    Style::default()
+                        .fg(Color::Rgb(195, 215, 233))
+                        .add_modifier(Modifier::BOLD),
+                ),
             name,
         );
     }
@@ -1145,24 +1217,9 @@ fn launcher_row(
 ) -> Rect {
     let y = full.y + 1;
     let need = usize::from(app.desk.strip_need());
-    let symbol = |text: &str| {
-        text.split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let width_of = |compact: bool| -> usize {
-        launchers
-            .iter()
-            .map(|(text, _, _)| {
-                1 + if compact {
-                    symbol(text).width()
-                } else {
-                    text.width()
-                }
-            })
-            .sum()
-    };
+    let mut launchers = launchers;
+    let width_of =
+        |labels: &[Label]| -> usize { labels.iter().map(|(text, _, _)| text.width() + 1).sum() };
     // Each label has a space after it; `│ ` follows the button and precedes the launchers, and
     // a gap follows the sessions.
     let fixed = |button: &str| button.width() + 1 + 2 + need + 1 + 2;
@@ -1171,15 +1228,32 @@ fn launcher_row(
         wide.push_str(&format!("•{} ", app.sessions.unseen));
     }
     let narrow = " ≡ ".to_owned();
-    let (button, compact) = [
-        (&wide, false),
-        (&narrow, false),
-        (&wide, true),
-        (&narrow, true),
-    ]
-    .into_iter()
-    .find(|(button, compact)| fixed(button) + width_of(*compact) <= usize::from(full.width))
-    .unwrap_or((&narrow, true));
+    let available = usize::from(full.width);
+    let room = available.saturating_sub(fixed(&narrow));
+    // Keep the active session intact. Trim padding before hiding names and
+    // retain unread counts even when the row only has room for icons.
+    if width_of(&launchers) > room {
+        for (text, _, _) in &mut launchers {
+            *text = text.trim().to_owned();
+        }
+    }
+    if width_of(&launchers) > room {
+        for (text, _, hit) in &mut launchers {
+            if let Some(icon) = hit.as_ref().and_then(|hit| launcher_symbol(app, hit)) {
+                *text = icon;
+            }
+        }
+        if width_of(&launchers) + 2 * launchers.len() <= room {
+            for (text, _, _) in &mut launchers {
+                *text = format!(" {text} ");
+            }
+        }
+    }
+    let button = if fixed(&wide) + width_of(&launchers) <= available {
+        wide
+    } else {
+        narrow
+    };
     let open = app.launcher_open(crate::app::Launcher::Sessions);
     let style = if open {
         robotou_core::theme::header_style(true)
@@ -1191,7 +1265,7 @@ fn launcher_row(
     let rule = Style::default().fg(Color::DarkGray);
     let mut spans = Vec::new();
     let hit = Some(Hit::Launcher("sessions"));
-    let mut x = push_label(&mut spans, hits, full.x, y, button.clone(), style, hit);
+    let mut x = push_label(&mut spans, hits, full.x, y, button, style, hit);
     if full.width >= 16 {
         x = push_label(&mut spans, hits, x, y, "│".into(), rule, None);
     }
@@ -1200,7 +1274,6 @@ fn launcher_row(
     let count = launchers.len();
     let (mut right, mut used) = (Vec::new(), 0);
     for (i, (text, style, hit)) in launchers.into_iter().enumerate() {
-        let text = if compact { symbol(&text) } else { text };
         // Keep access to the full menu when even the symbols overflow.
         let more = if i + 1 < count { 2 } else { 0 };
         if used + text.width() + 1 + more > room {
@@ -1331,7 +1404,7 @@ fn render_password(frame: &mut Frame, screen: Rect, state: &crate::ssh_password:
     );
 }
 
-/// The box of a popup (palette, go-to-file) centred on `screen`.
+/// Short screens need the entire height for list rows and their pointer targets.
 pub fn popup_area(screen: Rect) -> Rect {
     let width = screen.width.min(72);
     let height = screen.height.min(18);
@@ -1377,7 +1450,8 @@ fn render_popup(
 ) -> Option<robotou_core::Scrollbar> {
     let area = popup_area(screen);
     frame.render_widget(Clear, area);
-    let block = robotou_core::theme::window_block().title(format!(" {} ", tr(title.trim())));
+    let title = robotou_core::cells::cut(tr(title.trim()), area.width.saturating_sub(4) as usize);
+    let block = robotou_core::theme::window_block().title(format!(" {title} "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1411,7 +1485,8 @@ fn render_popup(
         } else {
             Style::default()
         };
-        lines.push(Line::styled(text.clone(), style));
+        let text = robotou_core::cells::cut(text, content.width as usize);
+        lines.push(Line::styled(text, style));
     }
     frame.render_widget(Paragraph::new(lines), content);
     if let Some(scrollbar) = bar {

@@ -471,6 +471,29 @@ pub(crate) fn cut_to(text: &str, room: usize) -> String {
     out
 }
 
+/// Fits `pieces` in `room` cells: the first one too wide is cut with `…`, or left out when only a
+/// stub of it would show, and the ones after it are left out with their separators.
+fn clip_pieces(pieces: &mut Vec<Piece>, room: usize) {
+    let mut used = 0;
+    for at in 0..pieces.len() {
+        let width = pieces[at].width();
+        if used + width > room {
+            let left = room - used;
+            if at == 0 || left >= 4 {
+                pieces[at].text = cut_to(&pieces[at].text, left);
+                pieces.truncate(at + 1);
+            } else {
+                pieces.truncate(at);
+            }
+            break;
+        }
+        used += width;
+    }
+    while pieces.last().is_some_and(|piece| piece.text == "│") {
+        pieces.pop();
+    }
+}
+
 /// High-contrast hover style applied immediately when the pointer rests over any clickable item.
 pub(crate) const HOVER_STYLE: Style = Style::new()
     .fg(Color::Black)
@@ -700,6 +723,16 @@ fn render_row1(
         right.pop();
         right.pop();
         room = total.saturating_sub(left.iter().chain(&right).map(Piece::width).sum::<usize>() + 1);
+    }
+    // Still too wide: the left side gives way to the job, unless nothing useful would remain.
+    let right_width: usize = right.iter().map(Piece::width).sum();
+    if left.iter().map(Piece::width).sum::<usize>() + right_width > total {
+        if total < right_width + 6 {
+            right.clear();
+            clip_pieces(&mut left, total);
+        } else {
+            clip_pieces(&mut left, total - right_width);
+        }
     }
     let middle = {
         let tab = match app.modal {

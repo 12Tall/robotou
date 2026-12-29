@@ -571,7 +571,9 @@ impl Painter {
                 }
             }
         }
-        if workspace {
+        // Full-height overlays can cover either launcher row. Keep their border and
+        // text intact instead of drawing an icon from the underlying pointer map.
+        if workspace && (plain || menu.is_some() || matches!(app.mode, Mode::Palette(_))) {
             for (r, hit) in &app.hitmap.entries {
                 // Narrow launchers trim their left padding. Replace the
                 // actual symbol, never the first letter of the caption.
