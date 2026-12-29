@@ -335,6 +335,10 @@ impl App {
                 }
                 return self.panes.get(id)?.tooltip(x - inner.x, y - inner.y);
             }
+            #[cfg(feature = "desktop")]
+            Hit::Launcher("background") => {
+                return Some(vec![tr("Workspace background").to_owned()])
+            }
             Hit::Launcher(name) => {
                 let launcher = crate::app::Launcher::from_label(name)?;
                 let open = self.launcher_open(launcher);

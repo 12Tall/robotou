@@ -70,6 +70,7 @@ pub(super) fn blend(a: u32, b: u32, alpha: u8) -> u32 {
 }
 pub(super) struct Canvas<'a> {
     pixels: &'a mut [u32],
+    background: Option<&'a [u32]>,
     width: usize,
     height: usize,
     cw: usize,
@@ -78,12 +79,17 @@ pub(super) struct Canvas<'a> {
 impl<'a> Canvas<'a> {
     pub(super) fn new(pixels: &'a mut [u32], width: usize, (cw, ch): (u16, u16)) -> Self {
         Self {
+            background: None,
             height: pixels.len() / width,
             pixels,
             width,
             cw: cw as usize,
             ch: ch as usize,
         }
+    }
+    pub(super) fn with_background(mut self, pixels: Option<&'a [u32]>) -> Self {
+        self.background = pixels.filter(|data| data.len() == self.pixels.len());
+        self
     }
     pub(super) fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, c: u32) {
         if x >= self.width {
@@ -606,6 +612,10 @@ impl Painter {
             decor.retain(|&(x, y), _| !rect.intersects(Rect::new(x, y, 2, 1)));
             nodes.retain(|&(x, y), _| !rect.contains((x, y).into()));
         }
+        // Keep popups, image viewers, and sensitive dialogs opaque.
+        if !plain || !workspace || modal.is_some() {
+            buf.background = None;
+        }
         self.draw_cells(&mut buf, grid, |x, y| {
             decor.contains_key(&(x, y)) || nodes.contains_key(&(x, y))
         });
@@ -718,7 +728,11 @@ impl Painter {
         let (cw, ch) = (buf.cw, buf.ch);
         self.set_cell(cw, ch);
         let area = grid.area;
-        buf.pixels.fill(BG);
+        if let Some(background) = buf.background {
+            buf.pixels.copy_from_slice(background);
+        } else {
+            buf.pixels.fill(BG);
+        }
         for row in 0..area.height {
             let y = row as usize * ch;
             let base = if row == 0 || row + 2 >= area.height {

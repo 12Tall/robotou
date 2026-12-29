@@ -503,6 +503,8 @@ pub struct App {
     pub scrollbar_drag: Option<(PaneId, robotou_core::scrollbar::ScrollDrag)>,
     #[cfg(feature = "desktop")]
     capture: crate::capture::Capture,
+    #[cfg(feature = "desktop")]
+    pub(crate) background_requested: bool,
     /// Raw pointer height for the duration of a desktop scrollbar press.
     #[cfg(feature = "desktop")]
     pub scrollbar_press: Option<(usize, u16)>,
@@ -771,6 +773,8 @@ impl App {
             scrollbar_drag: None,
             #[cfg(feature = "desktop")]
             capture: Default::default(),
+            #[cfg(feature = "desktop")]
+            background_requested: false,
             #[cfg(feature = "desktop")]
             scrollbar_press: None,
             scrollbars: true,
@@ -4301,6 +4305,13 @@ impl App {
                 self.quit = true;
             }
             #[cfg(feature = "desktop")]
+            "desktop.background" => {
+                if robotou_core::graphics::cell_size().is_none() {
+                    bail!(t!("Open workspace backgrounds in the desktop window."))
+                }
+                self.background_requested = true;
+            }
+            #[cfg(feature = "desktop")]
             "screen.capture" => self.capture.start(crate::capture::Source::Screen)?,
             #[cfg(feature = "desktop")]
             "screen.otp_clipboard" => self.capture.start(crate::capture::Source::Clipboard)?,
@@ -5036,6 +5047,8 @@ impl App {
                 "screen.capture",
                 t!("Screenshot, scrolling capture and OCR"),
             ),
+            #[cfg(feature = "desktop")]
+            ("desktop.background", t!("Workspace background")),
             ("keys.show", t!("Shortcuts")),
             ("sync.now", t!("Sync now")),
         ] {
@@ -5543,6 +5556,8 @@ fn build_registry() -> CommandRegistry {
             "Detach: quit, leaving its terminals running (robotou resumes them)",
         )
         .slash("detach"),
+        #[cfg(feature = "desktop")]
+        CommandSpec::new("desktop.background", "Workspace background"),
         #[cfg(feature = "desktop")]
         CommandSpec::new("screen.capture", "Screenshot, scrolling capture and OCR")
             .slash("screenshot"),

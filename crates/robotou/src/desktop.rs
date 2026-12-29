@@ -1,4 +1,5 @@
 //! A CPU-rendered, grid-aligned display. App, Desk and the terminal share one dispatch loop.
+mod background;
 mod calendar;
 mod grid;
 mod icons;
@@ -68,6 +69,8 @@ pub(super) fn run(app: &mut App, desk: &mut Desk) -> Result<()> {
     let mut state = Desktop {
         app,
         desk,
+        background: background::Background::new(),
+        point: (0, 0),
         window: None,
         tray: None,
         indicator: Default::default(),
@@ -166,7 +169,13 @@ impl View {
             bar: integrated.then(titlebar::Bar::default),
         })
     }
-    fn draw(&mut self, app: &mut App, compose: &ime::Preedit, zoom: f64) -> Result<()> {
+    fn draw(
+        &mut self,
+        app: &mut App,
+        compose: &ime::Preedit,
+        zoom: f64,
+        background: &mut background::Background,
+    ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if app.fullscreen_preview() != self.window.fullscreen().is_some() {
             self.window.set_fullscreen(
@@ -234,7 +243,8 @@ impl View {
                 &mut frame[padding * w.get() as usize..],
                 w.get() as usize,
                 cell,
-            ),
+            )
+            .with_background(background.pixels(w.get() as usize, h.get() as usize - padding)),
             grid,
             app,
             scene,
@@ -245,6 +255,12 @@ impl View {
         }
         #[cfg(target_os = "linux")]
         app.paint_markdown(&mut frame, w.get() as usize);
+        background.draw_panel(
+            &mut self.painter,
+            &mut frame[padding * w.get() as usize..],
+            w.get() as usize,
+            cw,
+        );
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))?;
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
@@ -257,6 +273,8 @@ struct Desktop<'a> {
     app: &'a mut App,
     desk: &'a mut Desk,
     window: Option<View>,
+    background: background::Background,
+    point: (usize, usize),
     tray: Option<tray::Tray>,
     indicator: tray::Indicator,
     tray_enabled: bool,
@@ -295,6 +313,7 @@ impl Desktop<'_> {
     }
 
     fn close(&mut self, events: &ActiveEventLoop) {
+        self.background.close();
         if !self.tray.as_mut().is_some_and(tray::Tray::available) {
             return self.quit(events);
         }
@@ -356,6 +375,13 @@ impl Desktop<'_> {
         }
     }
     fn send(&mut self, events: &ActiveEventLoop, event: Option<Event>) {
+        if event
+            .as_ref()
+            .is_some_and(|e| self.background.input(e, self.point))
+        {
+            self.invalidate();
+            return;
+        }
         #[cfg(target_os = "linux")]
         if event.as_ref().is_some_and(|e| self.app.markdown_input(e)) {
             self.invalidate();
@@ -371,6 +397,10 @@ impl Desktop<'_> {
             }
             Step::Tick(true) => self.invalidate(),
             Step::Tick(false) => {}
+        }
+        if std::mem::take(&mut self.app.background_requested) {
+            self.background.open();
+            self.invalidate();
         }
     }
     fn mouse(&mut self, events: &ActiveEventLoop, kind: Mouse) {
@@ -411,7 +441,7 @@ impl ApplicationHandler for Desktop<'_> {
             WindowEvent::CloseRequested => self.close(events),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.invalidate(),
             WindowEvent::RedrawRequested => {
-                if let Err(e) = v.draw(self.app, &self.compose, self.zoom) {
+                if let Err(e) = v.draw(self.app, &self.compose, self.zoom, &mut self.background) {
                     self.fail(events, e)
                 }
             }
@@ -525,6 +555,7 @@ impl ApplicationHandler for Desktop<'_> {
                     return;
                 };
                 let y = position.y - v.bar.as_ref().map_or(0, |bar| bar.padding) as f64;
+                self.point = (position.x.max(0.) as usize, y.max(0.) as usize);
                 let pos = ((position.x / cw as f64) as u16, (y / ch as f64) as u16);
                 if let Some(bar) = &mut v.bar {
                     // A full-width Git dock shares its last column with the resize
@@ -647,6 +678,17 @@ impl ApplicationHandler for Desktop<'_> {
                 if action == Some(tray::Action::Quit) && !events.exiting() {
                     self.quit(events);
                 }
+            }
+            let visible = !self.hidden
+                && self
+                    .window
+                    .as_ref()
+                    .is_some_and(|v| v.window.is_minimized() != Some(true));
+            if self
+                .background
+                .tick(visible, self.app.application_focused())
+            {
+                self.invalidate();
             }
             self.next = Instant::now() + TICK;
         }

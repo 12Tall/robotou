@@ -16,6 +16,8 @@ mkdir -p "$output" "$work/$name/assets/icon"
 cp "$binary" "$work/$name/robotou"
 cp "$root/README.md" "$root/README.zh-CN.md" "$work/$name/"
 cp "$root/assets/icon/robotou.png" "$work/$name/assets/icon/"
+mkdir -p "$work/$name/assets/workspace"
+cp "$root/assets/workspace/NOTICE.md" "$work/$name/assets/workspace/"
 mkdir -p "$work/$name/assets/support"
 cp "$root/assets/support/support_paypal.png" "$root/assets/support/support_alipay.jpg" "$work/$name/assets/support/"
 # Keep the README gallery usable after offline extraction.

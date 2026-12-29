@@ -15,6 +15,10 @@
 
 ## Linux 桌面效果
 
+从 **视图 → 工作区背景** 启用半透明背景，宽窗口也可点顶部的 **背景**。
+默认关闭。启用后按需缓存当前原图，默认每 30 秒轮播，支持暂停、切图和调节不透明度与模糊。
+[素材署名与许可](assets/workspace/NOTICE.md) · 图片仅限非商业用途。
+
 在编辑器里对照智能体建议的修改，逐个勾选要写入 SSH 主机的文件。
 
 [![左侧是文件树，中间展示 Rust 代码差异，右侧已勾选三个文件中的两个](docs/architecture/desktop-agent-ssh-review.png)](docs/architecture/desktop-agent-ssh-review.png)

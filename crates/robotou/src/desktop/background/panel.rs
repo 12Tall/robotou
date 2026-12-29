@@ -1,0 +1,559 @@
+//! Pixel panel on the desktop surface. Drawing and pointer handling use
+//! the same logical cells, independent of workspace zoom.
+use super::*;
+use paint::{Canvas, Painter};
+use ratatui::crossterm::event::{
+    Event, KeyCode as Key, KeyEventKind, MouseButton, MouseEventKind as Mouse,
+};
+use robotou_core::i18n::tr;
+use unicode_width::UnicodeWidthChar;
+
+const WIDTH: usize = 46;
+const HEIGHT: usize = 16;
+const FG: u32 = 0xe9eafa;
+const MUTED: u32 = 0xb1b9ce;
+const ACCENT: u32 = 0xc5acff;
+const BASE: u32 = 0x1a2032;
+const ACTIVE: u32 = 0x40345f;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum Control {
+    #[default]
+    Toggle,
+    Reset,
+    Close,
+    Picture,
+    Opacity,
+    Blur,
+    Play,
+    Interval,
+    Previous,
+    Next,
+    Clear,
+    Credits,
+}
+use Control::*;
+const ORDER: [Control; 12] = [
+    Toggle, Reset, Close, Picture, Opacity, Blur, Play, Interval, Previous, Next, Clear, Credits,
+];
+#[derive(Default)]
+pub(super) struct Panel {
+    open: bool,
+    focus: Control,
+    drag: Option<Control>,
+    captured: bool,
+    credits: bool,
+    confirm: bool,
+    yes: bool,
+    pos: (usize, usize),
+    cell: usize,
+    thumbs: Vec<Vec<u32>>,
+}
+impl Panel {
+    pub(super) fn confirming(&self) -> bool {
+        self.confirm || self.credits
+    }
+    fn at(&self, point: (usize, usize)) -> Option<(usize, usize)> {
+        let x = point.0.checked_sub(self.pos.0)? / self.cell.max(1);
+        let y = point.1.checked_sub(self.pos.1)? / (2 * self.cell.max(1));
+        (x < WIDTH && y < HEIGHT).then_some((x, y))
+    }
+    fn step(&mut self, delta: isize) {
+        let i = ORDER.iter().position(|v| *v == self.focus).unwrap_or(0);
+        self.focus = ORDER[(i as isize + delta).rem_euclid(ORDER.len() as isize) as usize];
+    }
+}
+
+impl Background {
+    pub(in crate::desktop) fn open(&mut self) {
+        self.panel.open = true;
+        self.panel.focus = if self.settings.enabled {
+            Picture
+        } else {
+            Toggle
+        };
+        self.panel.credits = false;
+        self.panel.confirm = false;
+        self.panel.drag = None;
+    }
+    pub(in crate::desktop) fn close(&mut self) {
+        self.panel.open = false;
+        self.panel.drag = None;
+        self.panel.confirm = false;
+        self.panel.credits = false;
+        self.persist();
+    }
+
+    fn activate(&mut self, control: Control, step: i32, absolute: Option<usize>) {
+        let s = &mut self.settings;
+        self.panel.focus = control;
+        match control {
+            Toggle => {
+                s.enabled = !s.enabled;
+                let i = s.index;
+                self.select(i);
+            }
+            Reset => {
+                *s = Settings {
+                    enabled: s.enabled,
+                    ..Settings::default()
+                };
+                self.select(0);
+            }
+            Close => return self.close(),
+            Picture | Next | Previous => {
+                let offset = match control {
+                    Previous => -1,
+                    Next => 1,
+                    _ => step,
+                };
+                let i = absolute.unwrap_or_else(|| {
+                    (s.index as i32 + offset).rem_euclid(PICTURES.len() as i32) as usize
+                });
+                s.enabled = true;
+                self.select(i);
+            }
+            Opacity => {
+                s.opacity = absolute.map_or_else(
+                    || (i32::from(s.opacity) + step * 2).clamp(0, 100) as u8,
+                    |v| v as u8,
+                )
+            }
+            Blur => {
+                s.blur = absolute.map_or_else(
+                    || (i32::from(s.blur) + step).clamp(0, 12) as u8,
+                    |v| v as u8,
+                )
+            }
+            Play => {
+                if !s.enabled {
+                    s.enabled = true;
+                    s.playing = true;
+                    let i = s.index;
+                    self.select(i)
+                } else {
+                    s.playing = !s.playing;
+                }
+            }
+            Interval => {
+                let i = INTERVALS.iter().position(|v| *v == s.seconds).unwrap_or(1);
+                s.seconds = INTERVALS[(i as i32 + if step < 0 { -1 } else { 1 })
+                    .rem_euclid(INTERVALS.len() as i32)
+                    as usize];
+                self.elapsed = Duration::ZERO;
+            }
+            Clear => {
+                self.panel.confirm = true;
+                self.panel.yes = false;
+                return;
+            }
+            Credits => {
+                self.panel.credits = true;
+                return;
+            }
+        }
+        self.changed();
+    }
+
+    fn confirm(&mut self, yes: bool) {
+        self.panel.confirm = false;
+        if yes {
+            self.clear_pending = true;
+            self.need_load = false;
+            self.clear_result = None;
+            self.image = None;
+            self.origin = Origin::Preview;
+            self.elapsed = Duration::ZERO;
+        }
+    }
+
+    fn key(&mut self, key: Key, repeat: bool) {
+        if repeat && !matches!(key, Key::Left | Key::Right) {
+            return;
+        }
+        if self.panel.credits {
+            if matches!(key, Key::Esc | Key::Enter | Key::Char(' ')) {
+                self.panel.credits = false
+            }
+            return;
+        }
+        if self.panel.confirm {
+            match key {
+                Key::Esc => self.confirm(false),
+                Key::Left | Key::Right | Key::Tab | Key::BackTab if !repeat => {
+                    self.panel.yes = !self.panel.yes
+                }
+                Key::Enter | Key::Char(' ') => self.confirm(self.panel.yes),
+                _ => (),
+            }
+            return;
+        }
+        match key {
+            Key::Esc => self.close(),
+            Key::Tab | Key::Down => self.panel.step(1),
+            Key::BackTab | Key::Up => self.panel.step(-1),
+            Key::Left | Key::Right => {
+                let delta = if key == Key::Left { -1 } else { 1 };
+                match self.panel.focus {
+                    Picture | Opacity | Blur | Interval => {
+                        self.activate(self.panel.focus, delta, None)
+                    }
+                    _ => self.panel.step(delta as isize),
+                }
+            }
+            Key::Enter | Key::Char(' ') => self.activate(self.panel.focus, 1, None),
+            Key::F(5) if self.settings.enabled => self.select(self.settings.index),
+            _ => (),
+        }
+    }
+
+    fn slide(&mut self, c: Control, x: usize) {
+        let u = self.panel.cell.max(1);
+        let span = 24 * u;
+        let dx = x.saturating_sub(self.panel.pos.0 + 13 * u).min(span);
+        let limit = if c == Opacity { 100 } else { 12 };
+        self.activate(c, 0, Some((dx * limit + span / 2) / span));
+    }
+    fn mouse(&mut self, kind: Mouse, point: (usize, usize)) {
+        match kind {
+            Mouse::Up(_) => {
+                self.panel.drag = None;
+                return;
+            }
+            Mouse::Drag(MouseButton::Left) => {
+                if let Some(c) = self.panel.drag {
+                    self.slide(c, point.0)
+                }
+                return;
+            }
+            Mouse::Down(MouseButton::Left) => self.panel.drag = None,
+            _ => return,
+        }
+        let Some((x, y)) = self.panel.at(point) else {
+            if self.panel.confirming() {
+                self.key(Key::Esc, false)
+            } else {
+                self.close()
+            }
+            return;
+        };
+        if self.panel.credits {
+            self.panel.credits = false;
+            return;
+        }
+        if self.panel.confirm {
+            match (x, y) {
+                (6..=20, 9..=10) => self.confirm(false),
+                (25..=39, 9..=10) => self.confirm(true),
+                _ => (),
+            }
+            return;
+        }
+        let c = match (x, y) {
+            (24..=32, 0..=1) => Toggle,
+            (33..=40, 0..=1) => Reset,
+            (41.., 0..=1) => Close,
+            (1..=44, 2..=5) => {
+                let i = ((x - 1) / 9).min(PICTURES.len() - 1);
+                return self.activate(Picture, 0, Some(i));
+            }
+            (12..=37, 7..=8) => Opacity,
+            (12..=37, 9..=10) => Blur,
+            (1..=14, 11..=12) => Play,
+            (15..=27, 11..=12) => Interval,
+            (28..=35, 11..=12) => Previous,
+            (36..=44, 11..=12) => Next,
+            (1..=20, 13..=14) => Clear,
+            (23..=44, 13..=14) => Credits,
+            _ => return,
+        };
+        if matches!(c, Opacity | Blur) {
+            self.panel.drag = Some(c);
+            self.slide(c, point.0)
+        } else {
+            self.activate(c, 1, None)
+        }
+    }
+
+    pub(in crate::desktop) fn input(&mut self, event: &Event, point: (usize, usize)) -> bool {
+        // A press can dismiss the panel. Keep its drag/release away from
+        // the editor and any terminal that forwards mouse input.
+        match event {
+            Event::FocusLost => {
+                self.panel.captured = false;
+                self.panel.drag = None;
+                return false;
+            }
+            Event::Mouse(m) => match m.kind {
+                Mouse::Down(_) => self.panel.captured = self.panel.open,
+                Mouse::Drag(_) if self.panel.captured && !self.panel.open => return true,
+                Mouse::Up(_) if std::mem::take(&mut self.panel.captured) && !self.panel.open => {
+                    return true
+                }
+                _ => (),
+            },
+            _ => (),
+        }
+        if !self.panel.open {
+            return false;
+        }
+        match event {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                self.key(k.code, k.kind == KeyEventKind::Repeat)
+            }
+            Event::Mouse(m) => self.mouse(m.kind, point),
+            Event::Paste(_) | Event::Key(_) => (),
+            _ => return false,
+        }
+        true
+    }
+}
+
+struct Card<'a, 'b> {
+    canvas: Canvas<'a>,
+    painter: &'b mut Painter,
+    u: usize,
+    left: usize,
+    top: usize,
+    focus: Control,
+}
+
+impl Card<'_, '_> {
+    fn rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        self.canvas.rect(self.left + x, self.top + y, w, h, color)
+    }
+    fn text(&mut self, x: usize, y: usize, value: &str, color: u32) {
+        let mut col = x;
+        for ch in value.chars() {
+            let width = ch.width().unwrap_or(1);
+            if col + width > WIDTH - 1 {
+                break;
+            }
+            self.painter.glyph(
+                &mut self.canvas,
+                ch.encode_utf8(&mut [0; 4]),
+                self.left + col * self.u,
+                self.top + (2 * y + 1) * self.u,
+                color,
+                false,
+            );
+            col += width;
+        }
+    }
+    fn button(&mut self, c: Control, x: usize, y: usize, w: usize, label: &str) {
+        let selected = self.focus == c;
+        self.rect(
+            x * self.u,
+            (2 * y + 1) * self.u,
+            w * self.u,
+            2 * self.u,
+            if selected { ACTIVE } else { 0x262e45 },
+        );
+        let len = unicode_width::UnicodeWidthStr::width(label);
+        self.text(
+            x + w.saturating_sub(len) / 2,
+            y,
+            label,
+            if selected { 0xe1d4ff } else { FG },
+        );
+    }
+    fn slider(&mut self, c: Control, y: usize, label: &str, value: u8, max: u8, unit: &str) {
+        self.text(2, y, label, if self.focus == c { ACCENT } else { FG });
+        let u = self.u;
+        let (x, h) = (13 * u, (2 * y + 2) * u);
+        let progress = 24 * u * value as usize / max as usize;
+        self.rect(x, h - 1, 24 * u, 3, 0x46516d);
+        self.rect(x, h - 1, progress, 3, ACCENT);
+        self.rect(
+            x + progress - u / 2,
+            h - u / 2,
+            u,
+            u,
+            if self.focus == c { 0xffffff } else { ACCENT },
+        );
+        self.text(39, y, &format!("{value:>3}{unit}"), FG);
+    }
+    fn credits(&mut self) {
+        self.text(2, 0, tr("Artwork credits"), ACCENT);
+        for (i, line) in [
+            "素材：Claude大小姐的日记本",
+            "github.com/opsCar/claude-daxiaojie-assets",
+            "角色设定：ZipZipPipe（胖次狐）",
+            "space.bilibili.com/4168597",
+            "设定图：lmy414/ai-chan-sheets",
+            "github.com/lmy414/ai-chan-sheets",
+            "CC BY-NC-SA 4.0",
+            "creativecommons.org/licenses/by-nc-sa/4.0/",
+            tr("Non-commercial use only"),
+            tr("Scaled, cropped and mirrored previews"),
+            tr("Originals load from GitHub on demand."),
+        ]
+        .iter()
+        .enumerate()
+        {
+            self.text(2, i + 2, line, if i == 6 { ACCENT } else { FG })
+        }
+        self.text(2, 14, &format!("Esc  {}", tr("Back")), MUTED);
+    }
+}
+
+impl Background {
+    pub(in crate::desktop) fn draw_panel(
+        &mut self,
+        painter: &mut Painter,
+        frame: &mut [u32],
+        width: usize,
+        cell: u16,
+    ) {
+        if !self.panel.open {
+            return;
+        }
+        let height = frame.len() / width;
+        let u = usize::from(cell)
+            .min(width / (WIDTH + 2))
+            .min(height / (2 * HEIGHT + 2))
+            .max(1);
+        let left = width.saturating_sub((WIDTH + 2) * u);
+        let top = height.saturating_sub((HEIGHT * 2 + 5) * u);
+        self.panel.pos = (left, top);
+        if self.panel.cell != u {
+            self.panel.cell = u;
+            self.panel.thumbs = PICTURES
+                .iter()
+                .map(|pic| render::thumbnail(pic, (8 * u) as u32, (6 * u) as u32))
+                .collect();
+        }
+        let mut paint = |painter: &mut Painter| {
+            painter.set_cell(u, u * 2);
+            let mut card = Card {
+                canvas: Canvas::new(frame, width, (u as u16, 2 * u as u16)),
+                painter,
+                u,
+                left,
+                top,
+                focus: self.panel.focus,
+            };
+            // Rounded corners without a second window or a web view.
+            for y in 0..HEIGHT * 2 * u {
+                let d = y.min(HEIGHT * 2 * u - 1 - y);
+                let inset = if d >= u {
+                    0
+                } else {
+                    u - ((u * u - (u - d) * (u - d)) as f32).sqrt() as usize
+                };
+                card.rect(inset, y, WIDTH * u - 2 * inset, 1, 0x586182);
+                if d > 0 {
+                    card.rect(inset + 1, y, WIDTH * u - 2 * inset - 2, 1, BASE)
+                }
+            }
+            if self.panel.credits {
+                return card.credits();
+            }
+            if self.panel.confirm {
+                card.text(3, 4, tr("Clear cached originals?"), FG);
+                card.text(3, 6, tr("All five previews will stay available."), MUTED);
+                card.focus = if self.panel.yes { Clear } else { Close };
+                card.button(Close, 6, 9, 15, tr("Cancel"));
+                card.button(Clear, 25, 9, 15, tr("Clear"));
+                return;
+            }
+            let s = self.settings;
+            card.text(2, 0, tr("Workspace background"), FG);
+            card.button(
+                Toggle,
+                24,
+                0,
+                9,
+                if s.enabled { tr("Hide") } else { tr("Enable") },
+            );
+            card.button(Reset, 34, 0, 7, tr("Reset"));
+            card.button(Close, 42, 0, 3, "×");
+            for (i, thumb) in self.panel.thumbs.iter().enumerate() {
+                let x = (1 + i * 9) * u;
+                let y = 4 * u;
+                if i == s.index {
+                    let border = if self.panel.focus == Picture {
+                        0xe0d5ff
+                    } else {
+                        ACCENT
+                    };
+                    card.rect(x.saturating_sub(2), y - 2, 8 * u + 4, 6 * u + 4, border);
+                }
+                for (row, pixels) in thumb.chunks_exact(8 * u).enumerate() {
+                    for (col, pixel) in pixels.iter().enumerate() {
+                        card.canvas
+                            .pixel(left + x + col, top + y + row, *pixel, 255);
+                    }
+                }
+            }
+            let pic = &PICTURES[s.index];
+            card.text(
+                2,
+                5,
+                &format!("{}  {}×{}", tr(pic.name), pic.size.0, pic.size.1),
+                FG,
+            );
+            let label = if self.save_failed {
+                tr("Save failed")
+            } else if self.clear_pending || matches!(self.work, Some(Work::Clear(_))) {
+                tr("Clearing…")
+            } else if let Some(ok) = self.clear_result {
+                if ok {
+                    tr("Cache cleared")
+                } else {
+                    tr("Clear failed")
+                }
+            } else if !s.enabled {
+                tr("Off")
+            } else if self.need_load || self.work.is_some() {
+                tr("Loading…")
+            } else {
+                match self.origin {
+                    Origin::Preview => tr("Preview · F5"),
+                    Origin::Disk | Origin::Download => tr("Cached"),
+                    Origin::Memory => tr("In memory"),
+                }
+            };
+            card.text(30, 5, label, MUTED);
+            card.slider(Opacity, 7, tr("Opacity"), s.opacity, 100, "%");
+            card.slider(Blur, 9, tr("Blur"), s.blur, 12, "px");
+            card.button(
+                Play,
+                2,
+                11,
+                12,
+                if s.enabled && s.playing {
+                    tr("Pause")
+                } else {
+                    tr("Slideshow")
+                },
+            );
+            let time = if s.seconds < 60 {
+                format!("{} s", s.seconds)
+            } else {
+                format!("{} min", s.seconds / 60)
+            };
+            card.button(Interval, 15, 11, 12, &format!("< {time} >"));
+            card.button(Previous, 29, 11, 7, "←");
+            card.button(Next, 37, 11, 7, "→");
+            card.rect(2 * u, 26 * u, (WIDTH - 4) * u, 1, 0x363e57);
+            card.button(Clear, 2, 13, 18, tr("Clear cache"));
+            card.button(Credits, 23, 13, 21, tr("Artwork credits"));
+            card.text(
+                2,
+                14,
+                if s.enabled {
+                    tr("Tab · ←/→ · Enter · Esc")
+                } else {
+                    tr("Enable to load originals from GitHub")
+                },
+                MUTED,
+            );
+        };
+        if u == usize::from(cell) {
+            paint(painter)
+        } else {
+            painter.auxiliary(paint)
+        }
+    }
+}

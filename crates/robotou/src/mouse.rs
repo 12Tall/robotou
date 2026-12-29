@@ -385,6 +385,8 @@ impl App {
                     self.toggle_dock(kind);
                 }
             }
+            #[cfg(feature = "desktop")]
+            Some(Hit::Launcher("background")) => self.run_command("desktop.background", vec![]),
             Some(Hit::Launcher(name)) => {
                 if let Some(launcher) = crate::app::Launcher::from_label(name) {
                     self.toggle_modal(launcher);

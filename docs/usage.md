@@ -278,6 +278,23 @@ Press **Esc** to return to preview shortcuts such as **e** and **j**. Paste up t
 A scripted page keeps a private WebView while visible. Hiding the tab, resizing it, changing script mode or pressing F5
 can reload the document and discard temporary form input. Changes in the preview do not edit the file.
 
+### Workspace background
+
+In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
+Use **Enable** or select a thumbnail. This feature is off by default. Opening the panel alone uses
+five bundled previews. Only the current original is fetched from GitHub, checked and cached locally.
+If offline, a cached image or its preview is shown. Press **F5** in the panel to retry.
+
+Drag the opacity and blur sliders, pause the slideshow, or change the interval from 10 seconds to 30 minutes.
+The timer counts focused window time and starts at 30 seconds. **Reset** restores the initial picture
+and adjustments. **Hide** disables the background. **Clear cache** asks before deleting the five
+pictures' cached originals and keeps the previews. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
+**Enter** or **Space** to activate and **Esc** to go back. Changes save automatically.
+
+Settings live in `config/workspace-background.toml` and originals in `data/cache/workspace-background/`
+under `ROBOTOU_HOME`. SSH workspaces use the local desktop's settings and cache.
+[Artwork credits and non-commercial license](../assets/workspace/NOTICE.md).
+
 ## Navigation
 
 **Sticky scroll** keeps up to three parent rows visible as you scroll a tree.

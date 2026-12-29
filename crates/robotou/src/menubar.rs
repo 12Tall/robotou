@@ -186,6 +186,8 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 #[cfg(feature = "desktop")]
                 list.push(("Edit Markdown visually", "file.edit_markdown", Always));
                 list.push(("Edit source", "file.edit_source", Always));
+                #[cfg(feature = "desktop")]
+                list.insert(0, ("Workspace background", "desktop.background", Always));
             }
             let at = 3.min(list.len());
             for descriptor in crate::addons::descriptors().into_iter().rev() {

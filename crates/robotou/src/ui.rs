@@ -939,6 +939,14 @@ fn render_tab_bar(
         ));
     }
 
+    #[cfg(feature = "desktop")]
+    if robotou_core::graphics::cell_size().is_some() && full.width >= 120 {
+        docks.push((
+            format!(" {} ", tr("Background")),
+            Style::default().fg(Color::Rgb(194, 172, 255)),
+            Some(Hit::Launcher("background")),
+        ));
+    }
     // Keep Settings at the far edge after all optional launchers and panel toggles.
     docks.push(builtin(Launcher::Settings));
     let width_of = |tabs: &[Label], docks: &[Label]| -> usize {
