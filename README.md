@@ -15,6 +15,10 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 
 ## Linux desktop
 
+Enable [Workspace background](docs/usage.md#workspace-background) from **View** to choose Claude or Blue Fat Fish.
+Click the title bar heart to like the current picture. Each click adds a like and increases how often it appears.
+Blue Fat Fish refreshes automatically. Cached pictures and previews remain available offline.
+
 Review an agent’s proposed edits in the editor and choose which files to update on the SSH host.
 
 [![File tree, full Rust diff and agent review with two of three files selected](docs/architecture/desktop-agent-ssh-review.png)](docs/architecture/desktop-agent-ssh-review.png)
@@ -153,7 +157,9 @@ Set `ROBOTOU_DISPLAY=tui` to stay in the terminal or `ROBOTOU_DISPLAY=gui` to re
 For a terminal build with mail, use `cargo build --no-default-features --features mail`.
 
 A blinking red dot on the tray icon signals unseen notifications. Hover or open the tray menu for the count and latest source.
-Open Notifications to acknowledge the current session.
+Click the blinking icon or choose **Pending notifications** in the tray menu to review all sessions.
+Press Enter to visit the source, Delete to dismiss the selected item, or F5 to refresh.
+Alt+M shows the current session’s notifications and history.
 When the system tray is available, closing the window hides it. Launch again or use the tray to restore the workspace.
 Use **Quit** in the tray to close every session. The next plain launch restores open tabs and the active session.
 Enable **Launch Robotou at login** in Settings → Appearance and language to start at sign-in. It defaults to off.

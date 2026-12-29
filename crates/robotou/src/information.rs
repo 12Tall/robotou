@@ -1,6 +1,7 @@
 //! Transient help windows. No data from these views goes into an editor buffer.
 mod messages;
 use crate::app::Launcher;
+use crate::notices::{Row, Target};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode as K, KeyEvent, MouseButton, MouseEvent, MouseEventKind as Mouse},
@@ -81,11 +82,20 @@ impl Info {
             switch: [Rect::default(); 2],
         }
     }
-    pub fn messages(items: Vec<(u64, String)>, selected: Option<u64>) -> Self {
+    pub(crate) fn messages(items: Vec<Row>, selected: Option<u64>, all_sessions: bool) -> Self {
         Self {
-            messages: messages::Messages::new(items, selected),
+            messages: messages::Messages::new(items, selected, all_sessions),
             ..Self::new(Launcher::Messages)
         }
+    }
+    pub(crate) fn selected_notice(&self) -> Option<&Row> {
+        self.messages.selected_row()
+    }
+    pub(crate) fn notice_feedback(&mut self, text: String) {
+        self.messages.feedback = Some(text);
+    }
+    pub(crate) fn remove_notice(&mut self, target: Target) {
+        self.messages.remove(target);
     }
     fn change(&mut self) {
         self.alipay = !self.alipay;
@@ -98,7 +108,22 @@ impl Pane for Info {
         PaneKind::Placeholder(self.launcher.label().into())
     }
     fn title(&self) -> String {
+        if self.messages.all_sessions {
+            return t!("Pending notifications");
+        }
         robotou_core::i18n::tr(self.launcher.word()).into()
+    }
+    fn hints(&self) -> Vec<(String, String)> {
+        if self.launcher != Launcher::Messages {
+            return Vec::new();
+        }
+        vec![
+            ("Enter".into(), "Open component".into()),
+            ("Delete".into(), "Dismiss".into()),
+            ("Ctrl+C".into(), "Copy".into()),
+            ("F5".into(), "Refresh".into()),
+            ("Esc".into(), "Back".into()),
+        ]
     }
     fn handle_key(&mut self, k: KeyEvent, ctx: &mut Ctx) -> Handled {
         if self.launcher == Launcher::Messages {

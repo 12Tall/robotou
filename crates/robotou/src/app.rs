@@ -4359,12 +4359,18 @@ impl App {
                 );
             }
             "messages.show" => self.show_messages(),
+            "messages.pending" => self.desk.notification = Some(crate::notices::Action::Pending),
             "messages.open" => {
                 if let Some(id) = args.first().and_then(|s| s.parse().ok()) {
                     self.open_notice_source(id);
+                } else if args.is_empty() {
+                    self.act_on_notification(false);
                 }
             }
             "help.sponsor" => self.open_modal(Launcher::Support),
+            "messages.dismiss" if self.modal == Some(Launcher::Messages) => {
+                self.act_on_notification(true)
+            }
             "messages.dismiss" => self.notices.dismiss(),
             "messages.clear" => {
                 self.notices.clear();
@@ -5586,7 +5592,11 @@ fn build_registry() -> CommandRegistry {
         CommandSpec::new("sync.history", "Sync history"),
         CommandSpec::new("help.sponsor", "Sponsor Robotou").slash("sponsor"),
         CommandSpec::new("messages.show", "Show the last messages").slash("messages"),
-        CommandSpec::new("messages.dismiss", "Dismiss the first notification"),
+        CommandSpec::new("messages.pending", "Pending notifications"),
+        CommandSpec::new(
+            "messages.dismiss",
+            "Dismiss the selected or first notification",
+        ),
         CommandSpec::new("messages.clear", "Clear all notifications and history")
             .slash("messages clear"),
         CommandSpec::new(

@@ -14,6 +14,27 @@ use crate::modes::Mode;
 use crate::statusbar::{cut_to, StatusItem, MESSAGES_KEPT};
 use robotou_core::{t, PaneId};
 
+/// A repeated notification reuses its local ID but gets a fresh timestamp.
+/// A click on an older snapshot must never dismiss the new occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub session: u64,
+    pub id: u64,
+    pub occurred_at: Instant,
+}
+
+pub(crate) enum Action {
+    Pending,
+    Open(Target),
+    Dismiss(Target),
+}
+
+pub(crate) struct Row {
+    pub target: Target,
+    pub pending: bool,
+    pub text: String,
+}
+
 pub(crate) struct Notice {
     pub id: u64,
     pub text: String,
@@ -155,6 +176,23 @@ impl Notices {
         self.active.clear();
         self.closed.clear();
         self.targets.clear();
+    }
+
+    pub(crate) fn contains(&self, target: Target) -> bool {
+        self.history()
+            .any(|n| n.id == target.id && n.occurred_at == target.occurred_at)
+    }
+
+    pub(crate) fn dismiss_target(&mut self, target: Target) -> bool {
+        let Some(index) = self
+            .active
+            .iter()
+            .position(|n| n.id == target.id && n.occurred_at == target.occurred_at)
+        else {
+            return false;
+        };
+        self.archive(index, Instant::now());
+        true
     }
 
     pub fn dismiss(&mut self) {

@@ -75,6 +75,7 @@ command = "keys.prefix"
 | Retry only failed modules | Click **Retry failed** in the status bar or run `sync.retry` |
 | Complete or reopen tasks in Todo, complete linked tasks in Calendar | Click the checkbox or choose **Done** or **Reopen** |
 | Open a notification source or copy its details in Alt+M | Enter / Ctrl+C |
+| Like a workspace background / refresh its source in the panel | Tab to **Like this picture**, then Enter / F5 |
 | Previous / next problem | Shift+F8 / F8 |
 
 When a plugin menu is open, click another visible plugin icon once to switch.
@@ -110,8 +111,13 @@ Alt+I opens Sessions. Alt+4 shows the terminal. Closing the window hides it if t
 A red dot blinks on the tray icon for unseen notifications, including those from background sessions.
 Hover or open the tray menu for the count and latest source, such as Mail, Calendar or Agent.
 The tray omits message bodies, account names and file paths. An Agent reply sends one notice when its text is complete.
-Open **Notifications** or run `messages` to acknowledge the current session. This keeps the message history intact.
-Dismissed and expired notifications also stop blinking. Switch sessions to check any remaining notices.
+On Linux, click the blinking icon or choose **Pending notifications** in the tray or Help menu to view all open sessions.
+Alerts appear first, newest first within each group. Opening this list stops blinking for the displayed notifications.
+It leaves them pending until dismissed or expired. New arrivals can light the icon again.
+If a dialog or a settings window is open, finish it first and click again.
+Press **F5** or click **Refresh** to reload the list. **Enter** or a click opens the source in its own session.
+**Delete** or **Dismiss** moves one item to its original session’s history without switching sessions.
+Open **Notifications** with **Alt+M** or run `messages` to review only the current session, including its history.
 Launch Robotou again with the same profile or use **Show Robotou** from the tray to return.
 Unsaved buffers, terminals and tasks stay in the process when hidden.
 **Quit** in the tray lists all open sessions and unsaved files before closing every session and terminal.
@@ -281,19 +287,36 @@ can reload the document and discard temporary form input. Changes in the preview
 ### Workspace background
 
 In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
-Use **Enable** or select a thumbnail. This feature is off by default. Opening the panel alone uses
-five bundled previews. Only the current original is fetched from GitHub, checked and cached locally.
+Use **Enable** or select a thumbnail. This feature is off by default. Choose the Claude or Blue Fat Fish
+collection. Each includes five previews. Use the arrow buttons to browse across pages in that collection.
+When enabled, Robotou checks the local cache before downloading the current image from GitHub or
+[蓝色大肥鱼](https://xn--pssy23gqgbz2d718b.com/). It verifies the original before saving it locally.
 If offline, a cached image or its preview is shown. Press **F5** in the panel to retry.
+
+While Blue Fat Fish is enabled and visible, Robotou checks the [public index](https://xn--pssy23gqgbz2d718b.com/about)
+on first use and every 2–3 days. **F5** also requests a catalog refresh.
+It selects static DeepSeek illustrations marked CC0 and adds up to five previews per check.
+The local gallery holds up to 20 additional previews. A failed check keeps the previous gallery.
+
+Click the heart to the left of the minimize button to like the visible picture.
+Every click adds another like, including consecutive clicks. Hover to see the total.
+A filled heart means you have liked the picture before. The heart occasionally lights up for 12 seconds.
+With system window decorations or a keyboard, open the panel and use **Tab** to select **Like this picture**.
+Press **Enter** or **Space** once per like.
+
+Each like increases how often the picture appears, with diminishing returns.
+Other pictures keep their turns. The slideshow never shows the same picture twice in a row.
+Likes stay on this desktop in `config/workspace-hearts.toml`. Previous heart values become starting counts.
 
 Drag the opacity and blur sliders, pause the slideshow, or change the interval from 10 seconds to 30 minutes.
 The timer counts focused window time and starts at 30 seconds. **Reset** restores the initial picture
-and adjustments. **Hide** disables the background. **Clear cache** asks before deleting the five
-pictures' cached originals and keeps the previews. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
+and adjustments. **Hide** disables the background. **Clear cache** asks before deleting cached originals
+from both collections and keeps previews and likes. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
 **Enter** or **Space** to activate and **Esc** to go back. Changes save automatically.
 
 Settings live in `config/workspace-background.toml` and originals in `data/cache/workspace-background/`
 under `ROBOTOU_HOME`. SSH workspaces use the local desktop's settings and cache.
-[Artwork credits and non-commercial license](../assets/workspace/NOTICE.md).
+[Artwork credits and licenses](../assets/workspace/NOTICE.md).
 
 ## Navigation
 
@@ -503,7 +526,7 @@ A VM or container may expose no CPU sensors. SSH never substitutes local reading
 
 Notifications appear above workspace content at the top right. Ordinary notices disappear
 after a few seconds. Important alerts such as a failed save stay ahead of successes. Click `×`
-on a card to dismiss it or use Alt+Shift+M to dismiss the first notice.
+on a card to dismiss it. Alt+Shift+M dismisses the selected notice in the list or the first notice outside it.
 Click a card to see pending messages. Choose **Clear all notifications and history** to clear both lists.
 Unread notices put a red badge on the source panel, tab or plugin when visible.
 Choose a pending entry or press **Alt+M** and click a message to open its source.

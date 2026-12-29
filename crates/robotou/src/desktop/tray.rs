@@ -2,6 +2,7 @@
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Show,
+    Notifications,
     Quit,
 }
 
@@ -89,6 +90,7 @@ mod platform {
         lit: bool,
         hint: Option<String>,
         show: String,
+        notifications: String,
         quit: String,
     }
     impl ksni::Tray for Item {
@@ -111,7 +113,12 @@ mod platform {
             vec![self.icons[self.lit as usize].clone()]
         }
         fn activate(&mut self, _: i32, _: i32) {
-            let _ = self.actions.try_send(Action::Show);
+            let action = if self.hint.is_some() {
+                Action::Notifications
+            } else {
+                Action::Show
+            };
+            let _ = self.actions.try_send(action);
         }
         fn watcher_online(&self) {
             self.online.store(true, Ordering::Release);
@@ -125,11 +132,12 @@ mod platform {
             [
                 (
                     self.hint.as_ref().map_or_else(
-                        || self.show.clone(),
-                        |hint| format!("{} · {hint}", self.show),
+                        || self.notifications.clone(),
+                        |hint| format!("{} · {hint}", self.notifications),
                     ),
-                    Action::Show,
+                    Action::Notifications,
                 ),
+                (self.show.clone(), Action::Show),
                 (self.quit.clone(), Action::Quit),
             ]
             .into_iter()
@@ -180,6 +188,7 @@ mod platform {
                 lit: false,
                 hint: None,
                 show: t!("Show Robotou"),
+                notifications: t!("Pending notifications"),
                 quit: t!("Quit"),
             };
             // A missing or slow session bus must never delay the first window.

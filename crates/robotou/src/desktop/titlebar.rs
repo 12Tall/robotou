@@ -1,9 +1,11 @@
 //! The menu row and the native window share a single physical pointer map.
-use super::paint::{Canvas, BAR};
+use super::paint::{Canvas, Painter, BAR};
+use robotou_core::i18n::tr;
 use std::{
     ops::Range,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthChar;
 use winit::{
     dpi::PhysicalPosition,
     event::{ElementState, MouseButton},
@@ -11,7 +13,15 @@ use winit::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Heart {
+    pub index: usize,
+    pub count: u32,
+    pub highlight: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
+    Like(usize),
     Minimize,
     Maximize,
     Close,
@@ -31,6 +41,7 @@ const BUTTONS: [Action; 3] = [Action::Minimize, Action::Maximize, Action::Close]
 #[derive(Default)]
 pub(super) struct Bar {
     logo: image::RgbaImage,
+    heart: Option<Heart>,
     width: usize,
     height: usize,
     button: usize,
@@ -44,13 +55,58 @@ pub(super) struct Bar {
 }
 
 impl Bar {
-    pub fn layout(&mut self, width: usize, cell: (u16, u16), scale: f64) -> u16 {
+    pub fn layout(
+        &mut self,
+        width: usize,
+        cell: (u16, u16),
+        scale: f64,
+        heart: Option<Heart>,
+    ) -> u16 {
         self.width = width;
         self.button = ((36. * scale).round() as usize).min(width / 6);
         self.edge = (4. * scale).round() as usize;
         self.height = ((32. * scale).round() as usize).max(cell.1 as usize);
         self.padding = self.height - cell.1 as usize;
-        (self.button * 3 + self.edge).div_ceil(cell.0 as usize) as u16
+        self.heart = heart;
+        if matches!(self.hover, Target::Control(Action::Like(_))) {
+            self.hover = heart.map_or(Target::Client, |h| Target::Control(Action::Like(h.index)));
+        }
+        (self.width - self.controls_start() + self.edge).div_ceil(cell.0 as usize) as u16
+    }
+
+    fn controls_start(&self) -> usize {
+        self.start() - self.button * usize::from(self.heart.is_some())
+    }
+
+    pub fn like_tip(&self, painter: &mut Painter, pixels: &mut [u32], cell: (u16, u16)) {
+        let Some(heart) = self.heart else { return };
+        if self.hover != Target::Control(Action::Like(heart.index)) {
+            return;
+        }
+        let label = format!("{}  ·  {}", tr("Like this picture"), heart.count);
+        let (cw, ch) = (usize::from(cell.0), usize::from(cell.1));
+        let width = (unicode_width::UnicodeWidthStr::width(label.as_str()) + 2) * cw;
+        if width > self.width || self.width * (self.height + ch + 8) > pixels.len() {
+            return;
+        }
+        let left = (self.start() - self.button / 2)
+            .saturating_sub(width / 2)
+            .min(self.width - width);
+        let mut buf = Canvas::new(pixels, self.width, cell);
+        buf.rect(left, self.height + 2, width, ch + 6, 0x503848);
+        buf.rect(left + 1, self.height + 3, width - 2, ch + 4, 0x282434);
+        let mut x = left + cw;
+        for c in label.chars() {
+            painter.glyph(
+                &mut buf,
+                c.encode_utf8(&mut [0; 4]),
+                x,
+                self.height + 5,
+                0xffcad7,
+                false,
+            );
+            x += cw * c.width().unwrap_or(1);
+        }
     }
 
     fn start(&self) -> usize {
@@ -94,6 +150,39 @@ impl Bar {
             self.height / 2,
             0x384b60,
         );
+        if let Some(heart) = self.heart {
+            let x = self.controls_start();
+            let action = Action::Like(heart.index);
+            let hover = self.hover == Target::Control(action);
+            let down = self.pressed == Some(action);
+            let inset = self.height / 8;
+            buf.rect(x, 0, self.button.saturating_sub(2), self.height, BAR);
+            if hover || heart.highlight {
+                buf.rect(
+                    x + 2,
+                    inset,
+                    self.button - 5,
+                    self.height - 2 * inset,
+                    if down { 0x75354a } else { 0x483047 },
+                );
+            }
+            let size = (icon * 3 / 4).max(4);
+            let color = if hover || heart.highlight {
+                0xffb3cb
+            } else if heart.count > 0 {
+                0xff739b
+            } else {
+                0xe0b8ce
+            };
+            draw_heart(
+                &mut buf,
+                x + (self.button - size) / 2,
+                (self.height - size) / 2 + usize::from(down),
+                size,
+                color,
+                heart.count > 0,
+            );
+        }
         for (i, action) in BUTTONS.into_iter().enumerate() {
             let x = start + i * self.button;
             if self.hover == Target::Control(action) {
@@ -153,6 +242,11 @@ impl Bar {
         }
         if x >= self.start() {
             return Target::Control(BUTTONS[(x - self.start()) / self.button]);
+        }
+        if let Some(heart) = self.heart {
+            if x >= self.controls_start() {
+                return Target::Control(Action::Like(heart.index));
+            }
         }
         if self.drag.contains(&x) {
             Target::Move
@@ -256,6 +350,44 @@ impl Bar {
     }
 }
 
+// Two lobes with tangent sides meeting at the tip. Use a signed distance
+// in physical pixels for anti-aliased outlines at fractional display scales.
+fn draw_heart(
+    buf: &mut Canvas<'_>,
+    left: usize,
+    top: usize,
+    size: usize,
+    color: u32,
+    filled: bool,
+) {
+    let scale = size as f32 / 1.35;
+    for j in 0..size {
+        for i in 0..size {
+            let x = ((i as f32 + 0.5) / size as f32 - 0.5).abs() * 1.35;
+            let y = 0.55 + (0.5 - (j as f32 + 0.5) / size as f32) * 1.35;
+            let distance = if x + y > 1.0 {
+                (x - 0.25).hypot(y - 0.75) - 0.5 * std::f32::consts::FRAC_1_SQRT_2
+            } else {
+                let side = if x + y > 0. {
+                    (x - y).abs() * std::f32::consts::FRAC_1_SQRT_2
+                } else {
+                    x.hypot(y)
+                };
+                x.hypot(y - 1.).min(side) * (x - y).signum()
+            } * scale;
+            let edge = if filled {
+                distance
+            } else {
+                distance.max(-distance - (size as f32 * 0.085).max(1.25))
+            };
+            let alpha = ((0.5 - edge).clamp(0., 1.) * 255.) as u8;
+            if alpha > 0 {
+                buf.pixel(left + i, top + j, color, alpha);
+            }
+        }
+    }
+}
+
 // Reuse the same crown on both buttons. The soil rim hides the base of the leaves.
 fn draw_control(buf: &mut Canvas<'_>, logo: &image::RgbaImage, x: usize, y: usize, action: Action) {
     let size = logo.width() as usize;
@@ -314,7 +446,7 @@ mod tests {
     fn control_art_and_pointer_targets_scale_together() {
         for (scale, cell) in [(1., (9, 18)), (1.5, (14, 28)), (2., (18, 36))] {
             let mut bar = Bar::default();
-            bar.layout(600, cell, scale);
+            bar.layout(600, cell, scale, None);
             let mut pixels = vec![BAR; bar.width * bar.height];
             bar.paint(&mut pixels, cell, 3..12);
             for (i, action) in BUTTONS.into_iter().enumerate() {
@@ -344,6 +476,47 @@ mod tests {
             pixels.fill(BAR);
             bar.paint(&mut pixels, cell, 3..12);
             assert_eq!(old, pixels);
+        }
+    }
+
+    #[test]
+    fn like_target_does_not_move_window_controls() {
+        for (width, scale, cell) in [
+            (300, 1., (9, 18)),
+            (600, 1.5, (14, 28)),
+            (1280, 2., (18, 36)),
+        ] {
+            let mut bar = Bar::default();
+            let before = bar.layout(width, cell, scale, None);
+            let start = bar.start();
+            let heart = Heart {
+                index: 7,
+                count: 0,
+                highlight: false,
+            };
+            assert!(bar.layout(width, cell, scale, Some(heart)) > before);
+            assert_eq!(bar.start(), start);
+            let center = start - bar.button / 2;
+            assert_eq!(
+                bar.target(center, bar.height / 2, 480, false),
+                Target::Control(Action::Like(7))
+            );
+            assert_eq!(
+                bar.target(start + bar.button / 2, bar.height / 2, 480, false),
+                Target::Control(Action::Minimize)
+            );
+            let mut pixels = vec![BAR; bar.width * bar.height];
+            bar.paint(&mut pixels, cell, 0..1);
+            let middle = bar.width * (bar.height / 2) + center;
+            assert_eq!(pixels[middle], BAR);
+            bar.layout(width, cell, scale, Some(Heart { count: 1, ..heart }));
+            bar.paint(&mut pixels, cell, 0..1);
+            assert_eq!(pixels[middle], 0xff739b);
+            bar.layout(width, cell, scale, None);
+            assert_eq!(
+                bar.target(center, bar.height / 2, 480, false),
+                Target::Client
+            );
         }
     }
 }

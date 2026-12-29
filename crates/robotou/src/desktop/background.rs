@@ -2,6 +2,8 @@
 //! switches, terminal state and the separate desktop calendar.
 mod cache;
 mod catalog;
+mod discovery;
+mod likes;
 mod panel;
 mod render;
 #[cfg(test)]
@@ -9,7 +11,8 @@ mod tests;
 
 use super::paint;
 use cache::Origin;
-use catalog::PICTURES;
+use catalog::{GROUP, PICTURES};
+use discovery::Gallery;
 use image::RgbaImage;
 use render::Frame;
 use robotou_core::session::{atomic_write, AtomicWrite};
@@ -24,11 +27,27 @@ use std::{
 };
 
 const INTERVALS: [u64; 6] = [10, 30, 60, 300, 600, 1800];
+/// After a failed download only the disk cache is consulted until F5 or expiry.
+const RETRY: Duration = Duration::from_secs(120);
+
+/// Step within the group of `index`, never into another source.
+fn collection(index: usize, total: usize) -> std::ops::Range<usize> {
+    if index < GROUP {
+        0..GROUP
+    } else {
+        GROUP..total
+    }
+}
+fn cycle(index: usize, delta: i32, total: usize) -> usize {
+    let range = collection(index, total);
+    range.start + ((index - range.start) as i32 + delta).rem_euclid(range.len() as i32) as usize
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 struct Settings {
     enabled: bool,
+    /// Catalog index, with the dynamic selection also saved by digest.
     index: usize,
     opacity: u8,
     blur: u8,
@@ -55,7 +74,7 @@ impl Settings {
         let mut s: Self = toml::from_str(text).unwrap_or_default();
         s.opacity = s.opacity.min(100);
         s.blur = s.blur.min(12);
-        if s.index >= PICTURES.len() {
+        if s.index >= PICTURES.len() + discovery::LIMIT {
             s.index = 0
         }
         if !INTERVALS.contains(&s.seconds) {
@@ -63,12 +82,18 @@ impl Settings {
         }
         s
     }
-    fn save(self) -> bool {
+    fn save(self, gallery: &Gallery) -> bool {
+        let Ok(mut text) = toml::to_string(&self) else {
+            return false;
+        };
+        if self.index >= PICTURES.len() {
+            text.push_str(&format!(
+                "picture = {:?}\n",
+                gallery.picture(self.index).sha256
+            ));
+        }
         Self::path()
-            .zip(toml::to_string(&self).ok())
-            .is_some_and(|(p, data)| {
-                atomic_write(&p, data.as_bytes(), AtomicWrite::Replace).is_ok()
-            })
+            .is_some_and(|p| atomic_write(&p, text.as_bytes(), AtomicWrite::Replace).is_ok())
     }
 }
 
@@ -81,6 +106,10 @@ enum Work {
 pub(super) struct Background {
     settings: Settings,
     panel: panel::Panel,
+    gallery: Gallery,
+    refreshing: Option<Receiver<Option<Gallery>>>,
+    next_refresh: u64,
+    likes: likes::Likes,
     last: Instant,
     elapsed: Duration,
     save_at: Option<Instant>,
@@ -88,6 +117,9 @@ pub(super) struct Background {
     clear_pending: bool,
     clear_result: Option<bool>,
     need_load: bool,
+    need_fetch: bool,
+    retry_at: Option<Instant>,
+    reading: Option<(usize, Receiver<Loaded>)>,
     work: Option<Work>,
     image: Option<Arc<RgbaImage>>,
     origin: Origin,
@@ -98,16 +130,32 @@ pub(super) struct Background {
 
 impl Background {
     pub(super) fn new() -> Self {
-        let settings = Settings::path()
+        let text = Settings::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .map_or_else(Settings::default, |text| Settings::parse(&text));
-        Self::with_settings(settings)
+            .unwrap_or_default();
+        let mut settings = Settings::parse(&text);
+        let gallery = Gallery::load();
+        if settings.index >= PICTURES.len() {
+            settings.index = toml::from_str::<toml::Table>(&text)
+                .ok()
+                .and_then(|v| gallery.index_of(v.get("picture")?.as_str()?))
+                .unwrap_or(GROUP);
+        }
+        let mut bg = Self::with_settings(settings);
+        bg.next_refresh = gallery.due();
+        bg.gallery = gallery;
+        bg.likes = likes::Likes::load();
+        bg
     }
 
     fn with_settings(settings: Settings) -> Self {
         Self {
             settings,
             panel: Default::default(),
+            gallery: Gallery::default(),
+            refreshing: None,
+            next_refresh: 0,
+            likes: Default::default(),
             last: Instant::now(),
             elapsed: Duration::ZERO,
             save_at: None,
@@ -115,6 +163,9 @@ impl Background {
             clear_pending: false,
             clear_result: None,
             need_load: settings.enabled,
+            need_fetch: false,
+            retry_at: None,
+            reading: None,
             work: None,
             image: None,
             origin: Origin::Preview,
@@ -126,7 +177,7 @@ impl Background {
 
     fn persist(&mut self) {
         if self.save_at.take().is_some() {
-            self.save_failed = !self.settings.save();
+            self.save_failed = !(self.settings.save(&self.gallery) & self.likes.save());
         }
     }
 
@@ -134,7 +185,39 @@ impl Background {
         self.save_at = Some(Instant::now() + Duration::from_millis(300));
     }
 
+    pub(super) fn heart(&self) -> Option<super::titlebar::Heart> {
+        if !self.settings.enabled || self.settings.opacity == 0 {
+            return None;
+        }
+        // The previous slide remains visible while a new one is composited.
+        let index = self.frame.as_ref()?.0.index;
+        Some(super::titlebar::Heart {
+            index,
+            count: self.likes.count(self.gallery.picture(index).sha256),
+            highlight: self.likes.asking(),
+        })
+    }
+
+    pub(super) fn like_visible(&mut self, index: usize) {
+        if self.heart().is_some_and(|h| h.index == index) && !self.panel.confirming() {
+            self.like(index);
+        }
+    }
+
+    fn like(&mut self, index: usize) {
+        self.likes.add(self.gallery.picture(index).sha256);
+        self.elapsed = Duration::ZERO;
+        self.changed();
+    }
+
     fn select(&mut self, index: usize) {
+        if self.likes.asking() {
+            self.likes.later();
+        }
+        if (index < GROUP) != (self.settings.index < GROUP) {
+            self.likes.reset_order();
+            self.retry_at = None;
+        }
         self.settings.index = index;
         self.elapsed = Duration::ZERO;
         self.last = Instant::now();
@@ -142,9 +225,26 @@ impl Background {
         self.image = None;
         self.origin = Origin::Preview;
         self.need_load = self.settings.enabled;
+        self.need_fetch = false;
         if !self.settings.enabled {
             self.frame = None
         }
+    }
+
+    fn wants(&self, index: usize) -> bool {
+        self.settings.enabled && index == self.settings.index
+    }
+
+    fn offline(&self) -> bool {
+        self.retry_at.is_some_and(|t| t > Instant::now())
+    }
+
+    fn loading(&self) -> bool {
+        let i = self.settings.index;
+        self.need_load
+            || (self.need_fetch && !self.offline())
+            || self.reading.as_ref().is_some_and(|(r, _)| *r == i)
+            || matches!(self.work, Some(Work::Read(w, _)) if w == i)
     }
 
     fn advance(&mut self, dt: Duration, visible: bool) -> bool {
@@ -155,26 +255,53 @@ impl Background {
         if self.elapsed < Duration::from_secs(self.settings.seconds) {
             return false;
         }
-        self.select((self.settings.index + 1) % PICTURES.len());
+        let range = collection(self.settings.index, self.gallery.len());
+        let start = range.start;
+        let counts = range
+            .map(|i| self.likes.count(self.gallery.picture(i).sha256))
+            .collect::<Vec<_>>();
+        let next = self.likes.next(self.settings.index - start, &counts);
+        self.select(start + next);
         true
     }
 
     fn poll_io(&mut self, visible: bool) -> bool {
         let mut dirty = false;
+        // Disk reads run beside a slow download, so a cached picture shows
+        // at once. Results for another picture are dropped.
+        if let Some((index, rx)) = self.reading.take() {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => self.reading = Some((index, rx)),
+                result => {
+                    if self.wants(index) && !self.clear_pending {
+                        match result {
+                            Ok(Some((image, origin))) => {
+                                self.image = Some(Arc::new(image));
+                                self.origin = origin;
+                            }
+                            _ => self.need_fetch = self.image.is_none(),
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+        }
         if let Some(work) = self.work.take() {
             match &work {
                 Work::Read(index, rx) => match rx.try_recv() {
                     Err(TryRecvError::Empty) => self.work = Some(work),
                     result => {
-                        if self.settings.enabled
-                            && *index == self.settings.index
-                            && !self.clear_pending
-                        {
-                            if let Ok(Some((image, origin))) = result {
+                        let loaded = result.ok().flatten();
+                        if loaded.is_none() && (*index < GROUP) == (self.settings.index < GROUP) {
+                            self.retry_at = Some(Instant::now() + RETRY);
+                        }
+                        if self.wants(*index) && !self.clear_pending {
+                            self.need_fetch = loaded.is_none() && self.image.is_none();
+                            if let Some((image, origin)) = loaded {
+                                self.retry_at = None;
                                 self.image = Some(Arc::new(image));
                                 self.origin = origin;
                             }
-                            self.need_load = false;
                         }
                         dirty = true;
                     }
@@ -194,22 +321,48 @@ impl Background {
             if std::mem::take(&mut self.clear_pending) {
                 let (tx, rx) = mpsc::channel();
                 self.work = Some(Work::Clear(rx));
+                let gallery = self.gallery.clone();
                 let _ = std::thread::Builder::new()
                     .name("background-clear".into())
                     .spawn(move || {
-                        let _ =
-                            tx.send(cache::root().is_some_and(|dir| cache::clear(&dir).is_ok()));
+                        let _ = tx.send(
+                            cache::root().is_some_and(|dir| cache::clear(&dir, &gallery).is_ok()),
+                        );
                     });
-            } else if visible && std::mem::take(&mut self.need_load) && self.settings.enabled {
+            } else if visible
+                && self.settings.enabled
+                && self.reading.is_none()
+                && !self.need_load
+                && !self.offline()
+                && std::mem::take(&mut self.need_fetch)
+            {
                 let index = self.settings.index;
                 let (tx, rx) = mpsc::channel();
                 self.work = Some(Work::Read(index, rx));
+                let gallery = self.gallery.clone();
                 let _ = std::thread::Builder::new()
                     .name("background-image".into())
                     .spawn(move || {
-                        let _ = tx.send(cache::original(&PICTURES[index]));
+                        let _ = tx.send(cache::original(&gallery.picture(index)));
                     });
             }
+        }
+        let clearing = self.clear_pending || matches!(self.work, Some(Work::Clear(_)));
+        if visible
+            && !clearing
+            && self.settings.enabled
+            && self.reading.is_none()
+            && std::mem::take(&mut self.need_load)
+        {
+            let index = self.settings.index;
+            let (tx, rx) = mpsc::channel();
+            self.reading = Some((index, rx));
+            let gallery = self.gallery.clone();
+            let _ = std::thread::Builder::new()
+                .name("background-cache".into())
+                .spawn(move || {
+                    let _ = tx.send(cache::cached(&gallery.picture(index)));
+                });
         }
         dirty
     }
@@ -259,10 +412,11 @@ impl Background {
             let image = self.image.clone();
             let (tx, rx) = mpsc::channel();
             self.pending = Some((key, rx));
+            let gallery = self.gallery.clone();
             let _ = std::thread::Builder::new()
                 .name("background-render".into())
                 .spawn(move || {
-                    let pic = &PICTURES[key.index];
+                    let pic = &gallery.picture(key.index);
                     let source = image.unwrap_or_else(|| Arc::new(render::preview(pic)));
                     let _ = tx.send(render::compose(key, pic, &source));
                 });
@@ -279,8 +433,19 @@ impl Background {
             self.persist();
             dirty = true;
         }
+        dirty |= self.poll_discovery(visible);
         dirty |= self.poll_io(visible);
         dirty |= self.poll_frame(visible);
+        let can_ask = visible
+            && focused
+            && !self.panel.open
+            && self.settings.enabled
+            && self.settings.opacity > 0
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|(key, _)| key.index == self.settings.index);
+        dirty |= self.likes.tick(delta, can_ask);
         dirty
     }
 

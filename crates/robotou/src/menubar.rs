@@ -271,6 +271,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             ("All keys", "keys.show", Always),
             ("What to type in the palette", "palette.open ?", Always),
             ("Messages", "messages.show", Always),
+            ("Pending notifications", "messages.pending", Always),
             (
                 "Clear all notifications and history",
                 "messages.clear",

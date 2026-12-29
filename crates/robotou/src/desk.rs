@@ -2,6 +2,7 @@
 //! unsaved edits; no document or terminal input crosses a slot boundary.
 mod agent;
 mod lifecycle;
+mod notifications;
 pub(crate) use lifecycle::ExitPlan;
 
 use std::collections::HashMap;
@@ -170,6 +171,7 @@ pub(crate) struct State {
     pub tabs: Vec<Tab>,
     hits: Vec<(Rect, u64)>,
     pub request: Option<u64>,
+    pub(crate) notification: Option<crate::notices::Action>,
     pub(crate) attachment: Option<crate::term_sessions::import::Attach>,
     pub(crate) chats: Option<Arc<agent::ChatStore>>,
     private_chats: bool,
@@ -613,9 +615,11 @@ impl Desk {
             .chain(std::iter::once(app))
             .flat_map(|slot| {
                 slot.notices.active.iter().filter(|n| {
-                    slot.notices
-                        .tray_seen_at
-                        .is_none_or(|seen| n.occurred_at > seen)
+                    n.unread
+                        && slot
+                            .notices
+                            .tray_seen_at
+                            .is_none_or(|seen| n.occurred_at > seen)
                 })
             })
     }
@@ -849,10 +853,23 @@ impl Desk {
         if routed {
             self.activate_window = true;
         }
+        let notification = app.desk.notification.take();
         let attachment = app.desk.attachment.take();
         if let Some(to) = app.switch_to.take() {
             self.open(app, to);
             return true;
+        }
+        // Only an explicit jump to a source can trigger a session switch.
+        // Competing attachment and workspace requests take precedence.
+        let mut source = None;
+        if let Some(action) =
+            notification.filter(|_| attachment.is_none() && app.desk.request.is_none())
+        {
+            let Some(target) = self.handle_notification(app, action) else {
+                return true;
+            };
+            source = Some(target);
+            app.desk.request = Some(target.session);
         }
         let id = if let Some(attach) = &attachment {
             if app.desk.request.is_some() || !matches!(app.mode, Mode::Normal) {
@@ -903,6 +920,10 @@ impl Desk {
             }
             if let Some(attach) = attachment {
                 app.attach_host_terminal(attach);
+            } else if let Some(target) = source {
+                if app.desk.id == target.session && app.notices.contains(target) {
+                    app.open_notice_source(target.id);
+                }
             } else if let Some((_, chat, name)) = agent_request {
                 if let Err(error) = app.show_agent_chat(chat, name.as_deref()) {
                     app.alert(error.to_string());

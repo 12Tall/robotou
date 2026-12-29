@@ -201,7 +201,12 @@ impl View {
         graphics::set_cell_size(Some(cell));
         let cols = (w.get() / u32::from(cw)).clamp(1, 1024) as u16;
         let mut titlebar = self.bar.as_mut().map(|bar| {
-            let buttons = bar.layout(w.get() as usize, cell, self.window.scale_factor());
+            let buttons = bar.layout(
+                w.get() as usize,
+                cell,
+                self.window.scale_factor(),
+                background.heart(),
+            );
             ui::WindowTitle {
                 name: &name,
                 buttons,
@@ -261,6 +266,9 @@ impl View {
             w.get() as usize,
             cw,
         );
+        if let Some(bar) = &self.bar {
+            bar.like_tip(&mut self.painter, &mut frame, cell);
+        }
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))?;
         static FIRST_FRAME: std::sync::Once = std::sync::Once::new();
@@ -585,6 +593,10 @@ impl ApplicationHandler for Desktop<'_> {
                     let (handled, action) = bar.click(&v.window, button, state);
                     if handled {
                         match action {
+                            Some(titlebar::Action::Like(index)) => {
+                                self.background.like_visible(index);
+                                v.window.request_redraw();
+                            }
                             Some(titlebar::Action::Close) => self.close(events),
                             Some(titlebar::Action::Minimize) => v.window.set_minimized(true),
                             Some(titlebar::Action::Maximize) => {
@@ -675,8 +687,16 @@ impl ApplicationHandler for Desktop<'_> {
             let lost = self.hidden && !self.tray.as_mut().is_some_and(tray::Tray::available);
             if std::mem::take(&mut self.desk.activate_window) || action.is_some() || lost {
                 self.show(events);
-                if action == Some(tray::Action::Quit) && !events.exiting() {
-                    self.quit(events);
+                if !events.exiting() {
+                    match action {
+                        Some(tray::Action::Quit) => self.quit(events),
+                        Some(tray::Action::Notifications) => {
+                            self.background.close();
+                            self.desk.open_tray_notifications(self.app);
+                            self.invalidate();
+                        }
+                        _ => {}
+                    }
                 }
             }
             let visible = !self.hidden
@@ -684,10 +704,13 @@ impl ApplicationHandler for Desktop<'_> {
                     .window
                     .as_ref()
                     .is_some_and(|v| v.window.is_minimized() != Some(true));
-            if self
-                .background
-                .tick(visible, self.app.application_focused())
-            {
+            if self.background.tick(
+                visible,
+                self.app.application_focused()
+                    && matches!(self.app.mode, crate::modes::Mode::Normal)
+                    && self.app.modal.is_none()
+                    && self.app.inline_image.is_none(),
+            ) {
                 self.invalidate();
             }
             self.next = Instant::now() + TICK;

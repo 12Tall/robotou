@@ -177,12 +177,12 @@ fn render_modal(
     let ModalArea { outer, inner } = window_area(screen, app);
     hits.push(body, Hit::Backdrop);
     frame.render_widget(Clear, outer);
-    let mut title = format!(
-        " {} {} · {} ",
-        launcher.symbol(),
-        tr(launcher.word()),
-        tr("Esc closes")
-    );
+    let heading = if launcher == crate::app::Launcher::Messages {
+        app.panes.get(&focused)?.title()
+    } else {
+        tr(launcher.word()).to_string()
+    };
+    let mut title = format!(" {} {heading} · {} ", launcher.symbol(), tr("Esc closes"));
     if matches!(launcher, crate::app::Launcher::Addon(_))
         && title.width() + 2 > outer.width as usize
     {

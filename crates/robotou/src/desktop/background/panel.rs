@@ -9,7 +9,7 @@ use robotou_core::i18n::tr;
 use unicode_width::UnicodeWidthChar;
 
 const WIDTH: usize = 46;
-const HEIGHT: usize = 16;
+const HEIGHT: usize = 18;
 const FG: u32 = 0xe9eafa;
 const MUTED: u32 = 0xb1b9ce;
 const ACCENT: u32 = 0xc5acff;
@@ -23,22 +23,25 @@ enum Control {
     Reset,
     Close,
     Picture,
+    Source,
     Opacity,
     Blur,
     Play,
     Interval,
     Previous,
     Next,
+    Like,
     Clear,
     Credits,
 }
 use Control::*;
-const ORDER: [Control; 12] = [
-    Toggle, Reset, Close, Picture, Opacity, Blur, Play, Interval, Previous, Next, Clear, Credits,
+const ORDER: [Control; 14] = [
+    Toggle, Reset, Close, Picture, Source, Opacity, Blur, Play, Interval, Previous, Next, Like,
+    Clear, Credits,
 ];
 #[derive(Default)]
 pub(super) struct Panel {
-    open: bool,
+    pub(super) open: bool,
     focus: Control,
     drag: Option<Control>,
     captured: bool,
@@ -47,7 +50,8 @@ pub(super) struct Panel {
     yes: bool,
     pos: (usize, usize),
     cell: usize,
-    thumbs: Vec<Vec<u32>>,
+    group: usize,
+    pub(super) thumbs: Vec<Vec<u32>>,
 }
 impl Panel {
     pub(super) fn confirming(&self) -> bool {
@@ -55,7 +59,7 @@ impl Panel {
     }
     fn at(&self, point: (usize, usize)) -> Option<(usize, usize)> {
         let x = point.0.checked_sub(self.pos.0)? / self.cell.max(1);
-        let y = point.1.checked_sub(self.pos.1)? / (2 * self.cell.max(1));
+        let y = point.1.checked_sub(self.pos.1)?.saturating_sub(self.cell) / (2 * self.cell.max(1));
         (x < WIDTH && y < HEIGHT).then_some((x, y))
     }
     fn step(&mut self, delta: isize) {
@@ -66,6 +70,9 @@ impl Panel {
 
 impl Background {
     pub(in crate::desktop) fn open(&mut self) {
+        if self.likes.asking() {
+            self.likes.later();
+        }
         self.panel.open = true;
         self.panel.focus = if self.settings.enabled {
             Picture
@@ -94,11 +101,13 @@ impl Background {
                 self.select(i);
             }
             Reset => {
+                // The source is a separate choice and survives a reset.
+                let base = collection(s.index, self.gallery.len()).start;
                 *s = Settings {
                     enabled: s.enabled,
                     ..Settings::default()
                 };
-                self.select(0);
+                self.select(base);
             }
             Close => return self.close(),
             Picture | Next | Previous => {
@@ -107,10 +116,16 @@ impl Background {
                     Next => 1,
                     _ => step,
                 };
-                let i = absolute.unwrap_or_else(|| {
-                    (s.index as i32 + offset).rem_euclid(PICTURES.len() as i32) as usize
-                });
+                let i = absolute.unwrap_or_else(|| cycle(s.index, offset, self.gallery.len()));
                 s.enabled = true;
+                self.select(i);
+            }
+            Source => {
+                let i = if s.index < GROUP {
+                    s.index + GROUP
+                } else {
+                    s.index % GROUP
+                };
                 self.select(i);
             }
             Opacity => {
@@ -142,6 +157,7 @@ impl Background {
                     as usize];
                 self.elapsed = Duration::ZERO;
             }
+            Like => return self.like(self.settings.index),
             Clear => {
                 self.panel.confirm = true;
                 self.panel.yes = false;
@@ -160,6 +176,8 @@ impl Background {
         if yes {
             self.clear_pending = true;
             self.need_load = false;
+            self.need_fetch = false;
+            self.reading = None;
             self.clear_result = None;
             self.image = None;
             self.origin = Origin::Preview;
@@ -195,14 +213,20 @@ impl Background {
             Key::Left | Key::Right => {
                 let delta = if key == Key::Left { -1 } else { 1 };
                 match self.panel.focus {
-                    Picture | Opacity | Blur | Interval => {
+                    Picture | Source | Opacity | Blur | Interval => {
                         self.activate(self.panel.focus, delta, None)
                     }
                     _ => self.panel.step(delta as isize),
                 }
             }
             Key::Enter | Key::Char(' ') => self.activate(self.panel.focus, 1, None),
-            Key::F(5) if self.settings.enabled => self.select(self.settings.index),
+            Key::F(5) if self.settings.enabled => {
+                self.retry_at = None;
+                if self.settings.index >= GROUP {
+                    self.next_refresh = 0;
+                }
+                self.select(self.settings.index)
+            }
             _ => (),
         }
     }
@@ -250,21 +274,27 @@ impl Background {
             return;
         }
         let c = match (x, y) {
-            (24..=32, 0..=1) => Toggle,
-            (33..=40, 0..=1) => Reset,
-            (41.., 0..=1) => Close,
-            (1..=44, 2..=5) => {
-                let i = ((x - 1) / 9).min(PICTURES.len() - 1);
-                return self.activate(Picture, 0, Some(i));
+            (24..=32, 0) => Toggle,
+            (33..=40, 0) => Reset,
+            (41.., 0) => Close,
+            (1..=44, 1..=5) => {
+                let i = ((x - 1) / 9).min(GROUP - 1);
+                let base = self.settings.index - self.settings.index % GROUP;
+                if base + i < self.gallery.len() {
+                    self.activate(Picture, 0, Some(base + i));
+                }
+                return;
             }
+            (1..=44, 6) => Source,
             (12..=37, 7..=8) => Opacity,
             (12..=37, 9..=10) => Blur,
             (1..=14, 11..=12) => Play,
             (15..=27, 11..=12) => Interval,
             (28..=35, 11..=12) => Previous,
             (36..=44, 11..=12) => Next,
-            (1..=20, 13..=14) => Clear,
-            (23..=44, 13..=14) => Credits,
+            (2..=25, 13) => Like,
+            (1..=20, 15) => Clear,
+            (23..=44, 15) => Credits,
             _ => return,
         };
         if matches!(c, Opacity | Blur) {
@@ -373,25 +403,50 @@ impl Card<'_, '_> {
         );
         self.text(39, y, &format!("{value:>3}{unit}"), FG);
     }
-    fn credits(&mut self) {
-        self.text(2, 0, tr("Artwork credits"), ACCENT);
-        for (i, line) in [
-            "素材：Claude大小姐的日记本",
-            "github.com/opsCar/claude-daxiaojie-assets",
-            "角色设定：ZipZipPipe（胖次狐）",
-            "space.bilibili.com/4168597",
-            "设定图：lmy414/ai-chan-sheets",
-            "github.com/lmy414/ai-chan-sheets",
-            "CC BY-NC-SA 4.0",
-            "creativecommons.org/licenses/by-nc-sa/4.0/",
-            tr("Non-commercial use only"),
-            tr("Scaled, cropped and mirrored previews"),
-            tr("Originals load from GitHub on demand."),
-        ]
-        .iter()
-        .enumerate()
-        {
-            self.text(2, i + 2, line, if i == 6 { ACCENT } else { FG })
+    fn credits(&mut self, group: usize, art: Option<&discovery::Artwork>) {
+        let author = art.map_or_else(
+            || tr("Artist: @MX1951").to_owned(),
+            |a| format!("{} {}", tr("Artist"), a.artist),
+        );
+        let title = format!("{} · {}", tr("Artwork credits"), catalog::SOURCES[group]);
+        self.text(2, 0, &title, ACCENT);
+        let (lines, license) = if group == 0 {
+            (
+                [
+                    "素材：Claude大小姐的日记本",
+                    "github.com/opsCar/claude-daxiaojie-assets",
+                    "角色设定：ZipZipPipe（胖次狐）",
+                    "space.bilibili.com/4168597",
+                    "设定图：lmy414/ai-chan-sheets",
+                    "github.com/lmy414/ai-chan-sheets",
+                    "CC BY-NC-SA 4.0",
+                    "creativecommons.org/licenses/by-nc-sa/4.0/",
+                    tr("Non-commercial use only"),
+                    tr("Scaled, cropped and mirrored previews"),
+                    tr("Originals load from GitHub on demand."),
+                ],
+                6,
+            )
+        } else {
+            (
+                [
+                    tr("Source: 蓝色大肥鱼.com"),
+                    "img.xn--pssy23gqgbz2d718b.com",
+                    &author,
+                    "CC0 1.0 Universal",
+                    "creativecommons.org/publicdomain/zero/1.0/",
+                    tr("No rights reserved"),
+                    tr("Scaled and cropped previews"),
+                    tr("Originals load from the site on demand."),
+                    art.map_or(tr("Full links are in NOTICE.md"), |a| a.slug.as_str()),
+                    "",
+                    "",
+                ],
+                3,
+            )
+        };
+        for (i, line) in lines.iter().enumerate() {
+            self.text(2, i + 2, line, if i == license { ACCENT } else { FG })
         }
         self.text(2, 14, &format!("Esc  {}", tr("Back")), MUTED);
     }
@@ -408,7 +463,7 @@ impl Background {
         if !self.panel.open {
             return;
         }
-        let height = frame.len() / width;
+        let height = frame.len() / width.max(1);
         let u = usize::from(cell)
             .min(width / (WIDTH + 2))
             .min(height / (2 * HEIGHT + 2))
@@ -416,11 +471,16 @@ impl Background {
         let left = width.saturating_sub((WIDTH + 2) * u);
         let top = height.saturating_sub((HEIGHT * 2 + 5) * u);
         self.panel.pos = (left, top);
-        if self.panel.cell != u {
+        let page = self.settings.index / GROUP;
+        let group = page.min(1);
+        let start = page * GROUP;
+        if self.panel.cell != u || self.panel.group != page || self.panel.thumbs.is_empty() {
             self.panel.cell = u;
-            self.panel.thumbs = PICTURES
-                .iter()
-                .map(|pic| render::thumbnail(pic, (8 * u) as u32, (6 * u) as u32))
+            self.panel.group = page;
+            self.panel.thumbs = (start..(start + GROUP).min(self.gallery.len()))
+                .map(|i| {
+                    render::thumbnail(&self.gallery.picture(i), (8 * u) as u32, (6 * u) as u32)
+                })
                 .collect();
         }
         let mut paint = |painter: &mut Painter| {
@@ -447,11 +507,17 @@ impl Background {
                 }
             }
             if self.panel.credits {
-                return card.credits();
+                return card.credits(
+                    group,
+                    self.settings
+                        .index
+                        .checked_sub(PICTURES.len())
+                        .and_then(|i| self.gallery.items.get(i)),
+                );
             }
             if self.panel.confirm {
-                card.text(3, 4, tr("Clear cached originals?"), FG);
-                card.text(3, 6, tr("All five previews will stay available."), MUTED);
+                card.text(3, 4, tr("Clear cached originals for both sources?"), FG);
+                card.text(3, 6, tr("Previews and likes are kept."), MUTED);
                 card.focus = if self.panel.yes { Clear } else { Close };
                 card.button(Close, 6, 9, 15, tr("Cancel"));
                 card.button(Clear, 25, 9, 15, tr("Clear"));
@@ -471,7 +537,7 @@ impl Background {
             for (i, thumb) in self.panel.thumbs.iter().enumerate() {
                 let x = (1 + i * 9) * u;
                 let y = 4 * u;
-                if i == s.index {
+                if i == s.index % GROUP {
                     let border = if self.panel.focus == Picture {
                         0xe0d5ff
                     } else {
@@ -486,11 +552,16 @@ impl Background {
                     }
                 }
             }
-            let pic = &PICTURES[s.index];
+            let pic = self.gallery.picture(s.index);
             card.text(
                 2,
                 5,
-                &format!("{}  {}×{}", tr(pic.name), pic.size.0, pic.size.1),
+                &format!(
+                    "{}  {}×{}",
+                    robotou_core::cells::cut(tr(pic.name), 15),
+                    pic.size.0,
+                    pic.size.1
+                ),
                 FG,
             );
             let label = if self.save_failed {
@@ -505,16 +576,37 @@ impl Background {
                 }
             } else if !s.enabled {
                 tr("Off")
-            } else if self.need_load || self.work.is_some() {
+            } else if self.image.is_none() && self.loading() {
                 tr("Loading…")
             } else {
                 match self.origin {
+                    Origin::Preview if self.offline() => tr("Offline · F5"),
                     Origin::Preview => tr("Preview · F5"),
                     Origin::Disk | Origin::Download => tr("Cached"),
                     Origin::Memory => tr("In memory"),
                 }
             };
             card.text(30, 5, label, MUTED);
+            card.text(
+                2,
+                6,
+                tr("Source"),
+                if card.focus == Source { ACCENT } else { FG },
+            );
+            card.button(
+                Source,
+                13,
+                6,
+                24,
+                &format!("< {} >", catalog::SOURCES[group]),
+            );
+            let range = collection(s.index, self.gallery.len());
+            let count = if self.refreshing.is_some() && group == 1 {
+                tr("Sync…").to_string()
+            } else {
+                format!("{}/{}", s.index + 1 - range.start, range.len())
+            };
+            card.text(39, 6, &count, MUTED);
             card.slider(Opacity, 7, tr("Opacity"), s.opacity, 100, "%");
             card.slider(Blur, 9, tr("Blur"), s.blur, 12, "px");
             card.button(
@@ -536,16 +628,21 @@ impl Background {
             card.button(Interval, 15, 11, 12, &format!("< {time} >"));
             card.button(Previous, 29, 11, 7, "←");
             card.button(Next, 37, 11, 7, "→");
-            card.rect(2 * u, 26 * u, (WIDTH - 4) * u, 1, 0x363e57);
-            card.button(Clear, 2, 13, 18, tr("Clear cache"));
-            card.button(Credits, 23, 13, 21, tr("Artwork credits"));
+            let count = self.likes.count(pic.sha256);
+            card.button(Like, 2, 13, 24, tr("Like this picture"));
+            card.text(28, 13, &format!("{} {count}", tr("Likes")), 0xff94ac);
+            card.rect(2 * u, 30 * u, (WIDTH - 4) * u, 1, 0x363e57);
+            card.button(Clear, 2, 15, 18, tr("Clear cache"));
+            card.button(Credits, 23, 15, 21, tr("Artwork credits"));
             card.text(
                 2,
-                14,
+                16,
                 if s.enabled {
-                    tr("Tab · ←/→ · Enter · Esc")
-                } else {
+                    tr("Tab · ←/→ · Enter · F5 · Esc")
+                } else if group == 0 {
                     tr("Enable to load originals from GitHub")
+                } else {
+                    tr("Enable to load originals online")
                 },
                 MUTED,
             );

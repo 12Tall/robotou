@@ -259,6 +259,11 @@ impl App {
                     "messages.show",
                 ));
                 dimmed.push(false);
+                items.push(entry(
+                    tr("Pending notifications").to_string(),
+                    "messages.pending",
+                ));
+                dimmed.push(false);
                 if !self.notices.active.is_empty() {
                     items.push(entry(
                         tr("Dismiss the first notification").to_string(),
@@ -318,46 +323,87 @@ impl App {
 
     pub(crate) fn show_messages_at(&mut self, selected: Option<u64>) {
         let now = Instant::now();
-        let mut items = Vec::new();
-        for notice in self.notices.history() {
-            let ago = now.saturating_duration_since(notice.occurred_at).as_secs();
-            let when = if ago < 60 {
-                t!("{n}s ago", n = ago)
-            } else {
-                t!("{n} min ago", n = ago / 60)
-            };
-            let state = match notice.closed_at {
-                None => tr("Pending").to_string(),
-                Some(at) => format!(
-                    "{} {}",
-                    tr("Dismissed"),
-                    t!("{n}s ago", n = now.saturating_duration_since(at).as_secs())
-                ),
-            };
-            let severity = if notice.important {
-                tr("Alert")
-            } else {
-                tr("Information")
-            };
-            let header = format!(
-                "{} · {} · #{} · {when} · {state} · {}",
-                tr(notice.module),
-                severity,
-                notice.id,
-                notice.source
-            );
-            items.push((notice.id, format!("{header}\n{}", notice.text)));
+        let items = self
+            .notices
+            .history()
+            .map(|n| self.notification_row(n, now, false))
+            .collect();
+        self.display_notifications(items, selected, false);
+        #[cfg(feature = "desktop")]
+        if self.modal == Some(crate::app::Launcher::Messages) {
+            self.notices.tray_seen_at = Some(now);
         }
+    }
+
+    pub(crate) fn notification_row(
+        &self,
+        notice: &crate::notices::Notice,
+        now: Instant,
+        all_sessions: bool,
+    ) -> crate::notices::Row {
+        let ago = now.saturating_duration_since(notice.occurred_at).as_secs();
+        let when = if ago < 60 {
+            t!("{n}s ago", n = ago)
+        } else {
+            t!("{n} min ago", n = ago / 60)
+        };
+        let state = match notice.closed_at {
+            None => tr("Pending").to_string(),
+            Some(at) => format!(
+                "{} {}",
+                tr("Dismissed"),
+                t!("{n}s ago", n = now.saturating_duration_since(at).as_secs())
+            ),
+        };
+        let severity = if notice.important {
+            tr("Alert")
+        } else {
+            tr("Information")
+        };
+        let header = format!(
+            "{} · {} · #{} · {when} · {state} · {}",
+            tr(notice.module),
+            severity,
+            notice.id,
+            notice.source
+        );
+        let session = if all_sessions {
+            let title = if crate::workspaces::is_folder_session(&self.session_name) {
+                crate::workspace_title(&self.workspace_place())
+            } else {
+                self.session_name.clone()
+            };
+            format!("{title} · ")
+        } else {
+            String::new()
+        };
+        crate::notices::Row {
+            target: crate::notices::Target {
+                session: self.desk.id,
+                id: notice.id,
+                occurred_at: notice.occurred_at,
+            },
+            pending: notice.closed_at.is_none(),
+            text: format!("{session}{header}\n{}", notice.text),
+        }
+    }
+
+    pub(crate) fn display_notifications(
+        &mut self,
+        items: Vec<crate::notices::Row>,
+        selected: Option<u64>,
+        all_sessions: bool,
+    ) {
         let launcher = crate::app::Launcher::Messages;
         self.open_modal(launcher);
         if let Some(id) = self.modal_pane() {
-            #[cfg(feature = "desktop")]
-            if self.modal == Some(launcher) {
-                self.notices.tray_seen_at = Some(now);
-            }
             self.panes.insert(
                 id,
-                Box::new(crate::information::Info::messages(items, selected)),
+                Box::new(crate::information::Info::messages(
+                    items,
+                    selected,
+                    all_sessions,
+                )),
             );
         }
     }

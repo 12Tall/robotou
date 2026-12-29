@@ -1,6 +1,5 @@
-//! Only the local desktop reads these paths. Never derive a URL or a file
-//! name from workspace input, saved preferences, or an HTTP response.
-use super::catalog::{Picture, PICTURES, REVISION};
+//! Only the local desktop reads these paths. Dynamic names are validated SHA-256 digests.
+use super::catalog::{Picture, REVISION};
 use image::RgbaImage;
 use robotou_core::session::{atomic_write, AtomicWrite};
 use sha2::{Digest, Sha256};
@@ -28,10 +27,16 @@ fn path(dir: &Path, pic: &Picture) -> PathBuf {
 }
 
 fn fetch(pic: &Picture) -> Option<Vec<u8>> {
-    let url = format!(
-        "https://raw.githubusercontent.com/opsCar/claude-daxiaojie-assets/{REVISION}/{}",
-        pic.path
-    );
+    let url = if pic.path.is_empty() {
+        super::discovery::original(pic.sha256)
+    } else if pic.path.starts_with("https://") {
+        pic.path.to_owned()
+    } else {
+        format!(
+            "https://raw.githubusercontent.com/opsCar/claude-daxiaojie-assets/{REVISION}/{}",
+            pic.path
+        )
+    };
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(8)))
@@ -58,12 +63,24 @@ fn verified(bytes: &[u8], pic: &Picture) -> Option<RgbaImage> {
     if bytes.len() != pic.bytes || format!("{:x}", Sha256::digest(bytes)) != pic.sha256 {
         return None;
     }
+    if image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
+        .into_dimensions()
+        .ok()?
+        != pic.size
+    {
+        return None;
+    }
     let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
     ((image.width(), image.height()) == pic.size).then(|| image.into_rgba8())
 }
 
 pub(super) fn original(pic: &Picture) -> Option<(RgbaImage, Origin)> {
     load(pic, root().as_deref(), fetch)
+}
+
+/// Disk only. Never waits on the network.
+pub(super) fn cached(pic: &Picture) -> Option<(RgbaImage, Origin)> {
+    load(pic, root().as_deref(), |_| None)
 }
 
 pub(super) fn load(
@@ -101,9 +118,11 @@ pub(super) fn load(
     ))
 }
 
-// Never recursively remove the directory or touch unrelated cache files.
-pub(super) fn clear(dir: &Path) -> std::io::Result<()> {
-    for pic in PICTURES {
+// Covers every source. Never recursively remove the directory or touch
+// unrelated cache files.
+pub(super) fn clear(dir: &Path, gallery: &super::Gallery) -> std::io::Result<()> {
+    for i in 0..gallery.len() {
+        let pic = &gallery.picture(i);
         match fs::remove_file(path(dir, pic)) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),

@@ -17,8 +17,8 @@ pub(super) struct Frame {
 
 pub(super) fn preview(pic: &Picture) -> RgbaImage {
     image::load_from_memory_with_format(pic.thumbnail, image::ImageFormat::WebP)
-        .expect("checked embedded workspace thumbnail")
-        .into_rgba8()
+        .map(|image| image.into_rgba8())
+        .unwrap_or_else(|_| RgbaImage::new(16, 16))
 }
 
 fn rgb([r, g, b, a]: [u8; 4]) -> u32 {
