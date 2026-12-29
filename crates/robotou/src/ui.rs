@@ -337,7 +337,19 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
         } else {
             Vec::new()
         };
+        let workspace_key = app
+            .panes
+            .get(&id)
+            .filter(|p| p.shows_welcome())
+            .map(|_| app.chord_of("workspace.pick"));
         if let Some(pane) = app.panes.get_mut(&id) {
+            if let Some(key) = workspace_key {
+                if let Some(editor) = (pane.as_mut() as &mut dyn std::any::Any)
+                    .downcast_mut::<robotou_editor::EditorPane>()
+                {
+                    editor.set_workspace_key(key);
+                }
+            }
             let (pane_controls, bars) = draw_pane(
                 frame,
                 rect,
@@ -463,14 +475,23 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
             None
         }
         Mode::Quark(state) if state.draw_login_qr(frame, area) => None,
-        Mode::Quark(state) => render_popup(
-            frame,
-            area,
-            &app.quark_drive_title(),
-            &state.header(),
-            &state.rows(),
-            state.cursor(),
-        ),
+        Mode::Quark(state) => {
+            let bar = render_popup(
+                frame,
+                area,
+                &app.quark_drive_title(),
+                &state.header(),
+                &state.rows(),
+                state.cursor(),
+            );
+            for (rect, label, _) in state.toolbar(popup_area(area)) {
+                frame.render_widget(
+                    Paragraph::new(label).style(robotou_core::theme::header_style(true)),
+                    rect,
+                );
+            }
+            bar
+        }
         Mode::Usb(state) => render_popup(
             frame,
             area,
@@ -483,7 +504,7 @@ pub(crate) fn render_window(frame: &mut Frame, app: &mut App, title: Option<&mut
             &state.rows(),
             state.cursor(),
         ),
-        Mode::Workspaces(state) => render_workspace_picker(frame, area, state),
+        Mode::Workspaces(state) => state.render(frame, area),
         Mode::Context(menu) => {
             crate::context_menu::render(frame, area, menu);
             None
@@ -1308,34 +1329,6 @@ fn render_hint(frame: &mut Frame, area: Rect, app: &App) -> Vec<(Rect, HintActio
     let (spans, targets) = hintbar::spans(app, area, 0);
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
     targets
-}
-
-fn render_workspace_picker(
-    frame: &mut Frame,
-    screen: Rect,
-    state: &crate::workspaces::PickerState,
-) -> Option<robotou_core::Scrollbar> {
-    let rows: Vec<String> = state
-        .matches()
-        .into_iter()
-        .map(|i| state.choices[i].label())
-        .collect();
-    render_popup(
-        frame,
-        screen,
-        if state.deleting_sessions {
-            if rows.is_empty() {
-                " No matching saved sessions · Esc back "
-            } else {
-                " Delete session · Enter / Del · Esc back "
-            }
-        } else {
-            " Open a workspace — F2 rename · Del remove "
-        },
-        &state.query,
-        &rows,
-        state.selected,
-    )
 }
 
 fn render_ports(

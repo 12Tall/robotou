@@ -543,11 +543,13 @@ impl App {
         };
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left | MouseButton::Right) if id == MORE => {
-                self.running_menu(false)
+                self.open_session_manager("session.running")
             }
             MouseEventKind::Down(MouseButton::Left) if id == 0 => self.open_workspace_picker(),
             MouseEventKind::Down(MouseButton::Left) => self.request_slot(id, None),
-            MouseEventKind::Down(MouseButton::Right) if id == 0 => self.running_menu(false),
+            MouseEventKind::Down(MouseButton::Right) if id == 0 => {
+                self.open_session_manager("session.running")
+            }
             MouseEventKind::Down(MouseButton::Right) => self.session_menu(id, (ev.column, ev.row)),
             MouseEventKind::ScrollUp => self.desk.cycle(false),
             MouseEventKind::ScrollDown => self.desk.cycle(true),

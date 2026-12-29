@@ -694,3 +694,61 @@ fn liked_backgrounds_use_a_single_private_cloud_copy() {
     assert_eq!(save_background(&drive, bytes), Err(Error::Exists));
     assert_eq!(drive.items.lock().unwrap().len(), 3);
 }
+
+#[test]
+#[cfg(unix)]
+fn client_upload_binary_empty_duplicate_changed_parent_and_cancel() {
+    let drive = Memory::with_root();
+    let stop = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = vec![(root().id, root().name)];
+    let path = dir.path().join("本机.bin");
+    let bytes = [0, 255, 7];
+    fs::write(&path, bytes).unwrap();
+    let item = recovery::upload(&drive, &stop, &folder, &path).unwrap();
+    assert_eq!(item.size, 3);
+    assert_eq!(drive.bytes("本机.bin").unwrap(), bytes);
+    fs::write(&path, b"changed").unwrap();
+    assert!(recovery::upload(&drive, &stop, &folder, &path).is_err());
+    assert_eq!(drive.bytes("本机.bin").unwrap(), bytes);
+    let empty = dir.path().join("zero");
+    fs::write(&empty, []).unwrap();
+    assert!(recovery::upload(&drive, &stop, &[("other".into(), root().name)], &empty).is_err());
+    assert!(recovery::upload(&drive, &AtomicBool::new(true), &folder, &empty).is_err());
+    assert!(drive.bytes("zero").is_none());
+    assert_eq!(
+        recovery::upload(&drive, &stop, &folder, &empty)
+            .unwrap()
+            .size,
+        0
+    );
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert!(recovery::upload(&drive, &stop, &folder, &link).is_err());
+    let large = dir.path().join("large");
+    File::create(&large).unwrap().set_len(MAX_COPY + 1).unwrap();
+    assert!(matches!(
+        recovery::upload(&drive, &stop, &folder, &large),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
+fn client_upload_can_cancel_while_another_writer_is_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upload");
+    fs::write(&path, b"test").unwrap();
+    let guard = WRITE_LOCK.lock().unwrap();
+    let stop = Arc::new(AtomicBool::default());
+    let worker = stop.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = recovery::upload(&Memory::default(), &worker, &[], &path);
+        tx.send(result.err()).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    stop.store(true, Ordering::Release);
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    drop(guard);
+    assert_eq!(result.unwrap(), Some(Error::Interrupted));
+}

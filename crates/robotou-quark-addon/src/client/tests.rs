@@ -14,6 +14,19 @@ class Response:
     def json(self):
         return {"code": 0, "data": {}}
 def offline(self, method, url, **kw):
+    if url == "https://test.example.invalid/blob":
+        if method.upper() == "PUT":
+            body = kw["data"]
+            assert body.read(1) == b"o"
+            if kw["params"]["uploadId"] == "stall":
+                import time
+                time.sleep(30)
+            assert body.read() == b"k"
+            response = Response()
+            response.headers = {"ETag": "test"}
+            return response
+        assert method.upper() == "POST" and b"test" in kw["data"]
+        return Response()
     assert method == "GET" and url.endswith("/member")
     # A successful idle check can refresh a cookie other than __puus.
     self.cookies.set("fixture_login", "renewed", domain="example.invalid", secure=True)
@@ -35,6 +48,16 @@ def get(self, url, params):
 auth.QRLogin._get = get
 provider_request = QuarkClient.request
 def config(self, method, path, *args, **kwargs):
+    if path == "/file/upload/pre":
+        return dict(data=dict(task_id="task", bucket="test", upload_url="example.invalid",
+                              obj_key="blob", upload_id=kwargs["body"]["pdir_fid"]),
+                    metadata=dict(part_size=32))
+    if path == "/file/update/hash":
+        return {}
+    if path == "/file/upload/auth":
+        return {"auth_key": "fixture"}
+    if path == "/file/upload/finish":
+        return {"fid": "2"}
     if path == "/file":
         if kwargs["body"]["file_name"] == "duplicate":
             raise QuarkError(23008, "test duplicate")
@@ -55,7 +78,6 @@ def listing(self, fid):
 QuarkClient.list = listing
 QuarkClient.info = lambda self,fid: row
 QuarkClient.download = lambda self,fid,path: path.write_bytes(b"ok")
-QuarkClient.upload = lambda self,path,fid: {"fid": "2"} if path.read_bytes()==b"ok" else {}
 member = QuarkClient.member
 def keepalive(self):
     member(self)
@@ -214,4 +236,45 @@ fn disable_during_scan_interrupts_waiters_and_blocks_new_calls() {
     assert_eq!(login.join().unwrap(), Err(Error::Interrupted));
     assert_eq!(call(&client, list), Err(Error::Interrupted));
     assert!(!temp.path().join("session.json").exists());
+}
+
+#[test]
+fn upload_progress_cancellation_and_timeout_release_the_worker_for_browsing() {
+    let temp = tempfile::tempdir().unwrap();
+    let client = fixture(temp.path());
+    client
+        .login(&AtomicBool::default(), |_| true, || true)
+        .unwrap();
+    let copy = temp.path().join("binary");
+    fs::write(&copy, b"ok").unwrap();
+    let (send, progress) = mpsc::channel();
+    let uploader = client.clone().with_upload_progress(move |done, total| {
+        send.send((done, total)).unwrap();
+    });
+    for cancel in [true, false] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let worker = uploader.clone();
+        let request = json!({"op":"upload","path":copy,"fid":"stall"});
+        let thread = std::thread::spawn(move || {
+            worker.call(request, &flag, Instant::now() + Duration::from_secs(1))
+        });
+        assert_eq!(
+            progress.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (1, 2)
+        );
+        if cancel {
+            stop.store(true, Ordering::Release);
+        }
+        assert_eq!(thread.join().unwrap(), Err(Error::Interrupted));
+        assert_eq!(
+            call(&client, json!({"op":"list","fid":"0","limit":1})).unwrap()[0]["fid"],
+            "1"
+        );
+    }
+    assert_eq!(
+        call(&uploader, json!({"op":"upload","path":copy,"fid":"0"})).unwrap(),
+        "2"
+    );
+    assert_eq!(progress.try_iter().collect::<Vec<_>>(), [(1, 2), (2, 2)]);
 }

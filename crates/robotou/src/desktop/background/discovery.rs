@@ -24,6 +24,7 @@ const MAX_SAVED: u64 = 8 * 1024 * 1024;
 #[derive(Clone, Default)]
 pub(super) struct Gallery {
     pub items: Arc<Vec<Artwork>>,
+    pub imported: Arc<Vec<super::custom::Photo>>,
     pub refreshed: u64,
 }
 
@@ -41,15 +42,12 @@ pub(super) struct Artwork {
     thumb: Vec<u8>,
 }
 
-mod encoded {
+pub(super) mod encoded {
     use super::*;
-    pub(super) fn serialize<S: serde::Serializer>(
-        bytes: &[u8],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&STANDARD.encode(bytes))
     }
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         STANDARD
             .decode(String::deserialize(d)?)
             .map_err(serde::de::Error::custom)
@@ -196,11 +194,14 @@ pub(super) fn get(url: &str, max: usize, seconds: u64) -> Option<Vec<u8>> {
 
 impl Gallery {
     pub(super) fn len(&self) -> usize {
-        PICTURES.len() + self.items.len()
+        PICTURES.len() + self.items.len() + self.imported.len()
     }
     pub(super) fn picture(&self, i: usize) -> Picture<'_> {
         if let Some(pic) = PICTURES.get(i) {
             return *pic;
+        }
+        if i >= PICTURES.len() + self.items.len() {
+            return self.imported[i - PICTURES.len() - self.items.len()].picture();
         }
         let art = &self.items[i - PICTURES.len()];
         Picture {
@@ -232,7 +233,11 @@ impl Gallery {
             }
             Self::from_cache(&data)
         };
-        read().unwrap_or_default()
+        let mut gallery = read().unwrap_or_default();
+        if let Some(dir) = super::custom::root() {
+            gallery.imported = Arc::new(super::custom::load(&dir));
+        }
+        gallery
     }
 
     fn from_cache(data: &[u8]) -> Option<Self> {
@@ -246,6 +251,7 @@ impl Gallery {
         Some(Self {
             refreshed,
             items: Arc::new(items),
+            imported: Arc::default(),
         })
     }
 
@@ -336,6 +342,7 @@ impl Gallery {
         let next = Self {
             refreshed,
             items: Arc::new(items),
+            imported: Arc::default(),
         };
         if let Some(dir) = dest.parent() {
             self.prune_retired(dir, &next);
@@ -383,7 +390,9 @@ impl super::Background {
             };
             self.refreshing = None;
             self.next_refresh = now() + 1800;
-            if let Some(gallery) = gallery {
+            if let Some(mut gallery) = gallery {
+                // A manual import may have completed after this refresh started.
+                gallery.imported = self.gallery.imported.clone();
                 let old = self.settings.index;
                 let was_hidden = self.excluded(old);
                 let index = gallery.index_of(self.gallery.picture(old).sha256);
@@ -483,6 +492,7 @@ mod tests {
         tx.send(Some(Gallery {
             items: Arc::new(vec![new, art]),
             refreshed: now(),
+            ..Default::default()
         }))
         .ok()
         .unwrap();
@@ -502,6 +512,7 @@ mod tests {
         let old = Gallery {
             items: Arc::new(vec![art]),
             refreshed: 1,
+            ..Default::default()
         };
         old.prune_retired(dir.path(), &old);
         assert!(cached.exists());

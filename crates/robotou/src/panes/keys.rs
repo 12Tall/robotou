@@ -30,8 +30,17 @@ pub(crate) fn context_lines(app: &crate::app::App) -> Vec<String> {
 
 pub(crate) fn common_lines() -> Vec<String> {
     let mut lines = Vec::new();
-    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    #[cfg(feature = "desktop")]
     if robotou_core::graphics::cell_size().is_some() {
+        lines.push(tr("Workspace background").to_string());
+        for (key, label) in [
+            ("u", "Choose a background image"),
+            ("n", "Add image URL"),
+            ("Enter / Ctrl+S", "Add"),
+            ("Esc", "Back"),
+        ] {
+            lines.push(format!("  {key:<20} {}", tr(label)));
+        }
         lines.push(tr("Media playback").to_string());
         for (key, label) in [
             ("file stream", "Open media stream…"),
@@ -44,16 +53,6 @@ pub(crate) fn common_lines() -> Vec<String> {
         }
     }
     for (heading, group) in [
-        (
-            tr("Workspaces and sessions"),
-            &[
-                ("Alt+I", tr("Sessions menu")),
-                ("Alt+O", tr("Recent and running…")),
-                ("Alt+Shift+PgUp", tr("Previous workspace")),
-                ("Alt+Shift+PgDn", tr("Next workspace")),
-                ("workspace open", tr("Open local folder…")),
-            ][..],
-        ),
         (
             tr("Agent draft"),
             &[
@@ -186,6 +185,24 @@ pub(crate) fn common_lines() -> Vec<String> {
                 ("Shift+F10 → t", tr("Close files from the active tab")),
             ][..],
         ),
+        (
+            tr("Session manager"),
+            &[
+                ("← →", tr("Filter sessions")),
+                ("Ctrl+F", tr("Search")),
+                ("n / Ctrl+N", tr("New session")),
+                ("Ctrl+S", tr("Save session as…")),
+                ("Enter", tr("Open session")),
+                ("F2", tr("Rename session")),
+                ("Delete", tr("Delete session")),
+                ("Delete", tr("Remove from recent")),
+                ("Ctrl+W", tr("Close session")),
+                ("Ctrl+O", tr("Open folder…")),
+                ("Ctrl+H", tr("Connect to host…")),
+                ("Ctrl+P", tr("Prune missing workspaces")),
+                ("F5", tr("refresh")),
+            ][..],
+        ),
         #[cfg(target_os = "linux")]
         (
             tr("Connection center"),
@@ -314,6 +331,10 @@ pub(crate) fn common_lines() -> Vec<String> {
         (
             tr("Quark Drive"),
             &[
+                ("u", tr("Upload from this machine")),
+                ("d", tr("Download to this machine")),
+                ("Ctrl+F", tr("filter")),
+                ("F8", tr("Workspace mount")),
                 ("F7", tr("New folder…")),
                 ("F2", tr("Rename")),
                 ("Ctrl+X", tr("Cut for move")),

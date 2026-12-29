@@ -1,5 +1,6 @@
 //! Pixel panel on the desktop surface. Drawing and pointer handling use
 //! the same logical cells, independent of workspace zoom.
+mod add;
 use super::*;
 use paint::{Canvas, Painter};
 use ratatui::crossterm::event::{
@@ -38,13 +39,15 @@ enum Control {
     Like,
     Dislike,
     Undo,
+    Upload,
+    Url,
     Clear,
     Credits,
 }
 use Control::*;
-const ORDER: [Control; 15] = [
+const ORDER: [Control; 17] = [
     Toggle, Reset, Close, Picture, Opacity, Blur, Play, Interval, Previous, Next, Like, Dislike,
-    Undo, Clear, Credits,
+    Undo, Upload, Url, Clear, Credits,
 ];
 #[derive(Default)]
 pub(super) struct Panel {
@@ -52,6 +55,7 @@ pub(super) struct Panel {
     focus: Control,
     drag: Option<Control>,
     captured: bool,
+    import: Option<add::Form>,
     credits: bool,
     confirm: bool,
     yes: bool,
@@ -62,7 +66,7 @@ pub(super) struct Panel {
 }
 impl Panel {
     pub(super) fn confirming(&self) -> bool {
-        self.confirm || self.credits
+        self.confirm || self.credits || self.import.is_some()
     }
     fn at(&self, point: (usize, usize)) -> Option<(usize, usize)> {
         let x = point.0.checked_sub(self.pos.0)? / self.cell.max(1);
@@ -98,6 +102,7 @@ impl Background {
     }
     pub(in crate::desktop) fn close(&mut self) {
         self.panel.open = false;
+        self.panel.import = None;
         self.panel.drag = None;
         self.panel.confirm = false;
         self.panel.credits = false;
@@ -194,6 +199,14 @@ impl Background {
                 self.panel.focus = Picture;
                 return;
             }
+            Upload | Url => {
+                let mut form = add::Form::new(control == Url);
+                if control == Upload {
+                    form.start(None);
+                }
+                self.panel.import = Some(form);
+                return;
+            }
             Clear => {
                 self.panel.confirm = true;
                 self.panel.yes = false;
@@ -215,8 +228,12 @@ impl Background {
             self.need_fetch = false;
             self.reading = None;
             self.clear_result = None;
-            self.image = None;
-            self.origin = Origin::Preview;
+            if !self.gallery.picture(self.settings.index).imported() {
+                self.image = None;
+                self.origin = Origin::Preview;
+            } else if self.image.is_none() {
+                self.need_load = true;
+            }
             self.elapsed = Duration::ZERO;
         }
     }
@@ -244,6 +261,8 @@ impl Background {
         }
         match key {
             Key::Esc => self.close(),
+            Key::Char('u') => self.activate(Upload, 1, None),
+            Key::Char('n') => self.activate(Url, 1, None),
             Key::Tab | Key::Down => self.step_focus(1),
             Key::BackTab | Key::Up => self.step_focus(-1),
             Key::Left | Key::Right => {
@@ -289,7 +308,9 @@ impl Background {
             _ => return,
         }
         let Some((x, y)) = self.panel.at(point) else {
-            if self.panel.confirming() {
+            if self.panel.import.is_some() {
+                self.panel.import = None;
+            } else if self.panel.confirming() {
                 self.key(Key::Esc, false)
             } else {
                 self.close()
@@ -298,6 +319,12 @@ impl Background {
         };
         let dy = point.1 - self.panel.pos.1;
         if dy < self.panel.cell {
+            return;
+        }
+        if let Some(form) = &mut self.panel.import {
+            if form.click(x, y) {
+                self.panel.import = None;
+            }
             return;
         }
         if self.panel.credits {
@@ -341,8 +368,10 @@ impl Background {
             (2..=16, 13) => Like,
             (18..=28, 13) => Dislike,
             (30..=43, 13) => Undo,
-            (2..=19, 15) => Clear,
-            (23..=43, 15) => Credits,
+            (2..=10, 15) => Upload,
+            (12..=20, 15) => Url,
+            (22..=33, 15) => Clear,
+            (35..=43, 15) => Credits,
             _ => return,
         };
         if matches!(c, Opacity | Blur) {
@@ -377,10 +406,21 @@ impl Background {
         }
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
-                self.key(k.code, k.kind == KeyEventKind::Repeat)
+                if let Some(form) = &mut self.panel.import {
+                    if form.key(*k) {
+                        self.panel.import = None;
+                    }
+                } else if !matches!(k.code, Key::Char('u' | 'n')) || k.modifiers.is_empty() {
+                    self.key(k.code, k.kind == KeyEventKind::Repeat)
+                }
+            }
+            Event::Paste(text) => {
+                if let Some(form) = &mut self.panel.import {
+                    form.insert(text);
+                }
             }
             Event::Mouse(m) => self.mouse(m.kind, point),
-            Event::Paste(_) | Event::Key(_) => (),
+            Event::Key(_) => (),
             _ => return false,
         }
         true
@@ -578,7 +618,17 @@ impl Background {
                     card.rect(inset + 1, y, WIDTH * u - 2 * inset - 2, 1, BASE)
                 }
             }
+            if let Some(form) = &self.panel.import {
+                return form.draw(&mut card);
+            }
             if self.panel.credits {
+                if self.gallery.picture(self.settings.index).imported() {
+                    card.text(3, 1, tr("My picture"), ACCENT);
+                    card.text(3, 4, tr("Saved on this device only"), FG);
+                    card.text(3, 6, tr("Not included in Quark backups"), FG);
+                    card.text(3, 14, &format!("Esc  {}", tr("Back")), MUTED);
+                    return;
+                }
                 return card.credits(
                     group,
                     self.settings
@@ -665,8 +715,16 @@ impl Background {
                 }
             };
             card.text(30, 5, label, MUTED);
-            card.text(2, 6, catalog::SOURCES[group], MUTED);
-            if let Some(status) = self.backup.status(pic.sha256, &self.likes) {
+            if pic.imported() {
+                card.text(2, 6, tr("Saved on this device only"), MUTED);
+            } else {
+                card.text(2, 6, catalog::SOURCES[group], MUTED);
+            }
+            if let Some(status) = self
+                .backup
+                .status(pic.sha256, &self.likes)
+                .filter(|_| !pic.imported())
+            {
                 card.text(15, 6, &robotou_core::cells::cut(status, 22), FG);
             }
             let count = if self.refreshing.is_some() {
@@ -707,13 +765,15 @@ impl Background {
                 card.button(Undo, 30, 13, 14, tr("Restore last"));
             }
             card.rect(2 * u, 30 * u, (WIDTH - 4) * u, 1, 0x363e57);
-            card.button(Clear, 2, 15, 18, tr("Clear cache"));
-            card.button(Credits, 23, 15, 21, tr("Artwork credits"));
+            card.button(Upload, 2, 15, 9, tr("Upload"));
+            card.button(Url, 12, 15, 9, tr("Add URL"));
+            card.button(Clear, 22, 15, 12, tr("Clear cache"));
+            card.button(Credits, 35, 15, 9, tr("Credits"));
             card.text(
                 2,
                 16,
                 if s.enabled {
-                    tr("Tab · ←/→ · Enter · F5 · Esc")
+                    tr("u · Upload   n · Add URL   F5   Esc")
                 } else {
                     tr("Enable to load originals online")
                 },

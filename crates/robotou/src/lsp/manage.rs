@@ -50,6 +50,7 @@ impl Manager {
                     t!("removing")
                 } else {
                     match state {
+                        CatalogState::BuiltIn => t!("built in"),
                         CatalogState::Found => "PATH".to_string(),
                         CatalogState::Missing => t!("missing"),
                         CatalogState::Installed => t!("installed"),
@@ -67,6 +68,7 @@ impl Manager {
                 let supported = plan.is_ok();
                 let package = match plan {
                     Ok(spec) => format!("{}  {}", spec.version, spec.server),
+                    Err(_) if state == CatalogState::BuiltIn => command.join(" "),
                     Err(reason) => {
                         format!("{}  {}", command.first().map_or("", String::as_str), reason)
                     }

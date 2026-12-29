@@ -4227,18 +4227,10 @@ fn alt_o_opens_the_workspace_picker_and_open_folder_asks_for_one() {
         panic!("no picker: {:?}", app.mode.label());
     };
     let labels: Vec<String> = state.choices.iter().map(|c| c.label()).collect();
-    assert_eq!(labels[0], "🗀 Open local folder…");
-    assert_eq!(labels[1], "⇄ Connect to host…");
-    assert_eq!(labels[2], "◆ Save session as…");
-    assert_eq!(labels[3], "＋ New session…");
-    assert!(
-        labels.iter().any(|l| l.contains(" (open)  ·")),
-        "the open workspace is listed: {labels:?}"
-    );
+    assert!(labels[0].contains("(open)"), "{labels:?}");
     let text = screen(&mut app);
-    assert!(text.contains("Open a workspace"), "{text}");
-    // Enter on Open folder: the command line, ready for a folder next to this one.
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(text.contains("Session manager"), "{text}");
+    press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
     let text = bar_text(&app);
     assert!(text.starts_with(">workspace open "), "{text}");
     assert!(text.ends_with('/'), "{text}");
@@ -4863,8 +4855,6 @@ fn workspace_picker_renders_session_metadata_and_quick_actions() {
     missing.remote_root = None;
     app.mode = Mode::Workspaces(crate::workspaces::PickerState {
         choices: vec![
-            crate::workspaces::Choice::SaveSessionAs,
-            crate::workspaces::Choice::NewSession,
             crate::workspaces::Choice::Session {
                 name: "work".into(),
                 open: true,
@@ -4880,8 +4870,8 @@ fn workspace_picker_renders_session_metadata_and_quick_actions() {
     });
     let (rows, _) = screen_rows(&mut app);
     let screen = rows.join("\n");
-    assert!(screen.contains("Save session as…"), "{screen}");
-    assert!(screen.contains("New session…"), "{screen}");
+    assert!(screen.contains("Ctrl+S Save as"), "{screen}");
+    assert!(screen.contains("n New"), "{screen}");
     assert!(screen.contains("(open)"), "{screen}");
     assert!(screen.contains("4 panes · 2 files"), "{screen}");
     assert!(screen.contains("⇄ dev:/"), "{screen}");
@@ -4896,19 +4886,13 @@ fn workspace_picker_renders_session_metadata_and_quick_actions() {
 #[test]
 fn workspace_picker_keys_run_quick_actions_rename_and_delete_confirmation() {
     let mut app = App::new_default();
-    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
-        choices: vec![crate::workspaces::Choice::SaveSessionAs],
-        ..Default::default()
-    });
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(palette(&app).text(), ">session save ");
-
-    app.mode = Mode::Workspaces(crate::workspaces::PickerState {
-        choices: vec![crate::workspaces::Choice::NewSession],
-        ..Default::default()
-    });
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(palette(&app).text(), ">session new ");
+    app.open_workspace_picker();
+    press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(screen(&mut app).contains("Save session as…"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(screen(&mut app).contains("New session"));
+    assert!(matches!(app.mode, Mode::Workspaces(_)));
 
     let session = crate::workspaces::Choice::Session {
         name: "team-work".into(),
@@ -4920,7 +4904,11 @@ fn workspace_picker_keys_run_quick_actions_rename_and_delete_confirmation() {
         ..Default::default()
     });
     press(&mut app, KeyCode::F(2), KeyModifiers::NONE);
-    assert_eq!(palette(&app).text(), ">session rename team-work ");
+    let dialog = screen(&mut app);
+    assert!(
+        dialog.contains("Rename session…") && dialog.contains("team-work"),
+        "{dialog}"
+    );
 
     app.mode = Mode::Workspaces(crate::workspaces::PickerState {
         choices: vec![session],
@@ -4976,7 +4964,9 @@ fn a_workspace_switch_asks_and_the_box_answers_by_key_or_mouse() {
         if by_mouse {
             screen(&mut app);
             let area = ui::popup_area(app.screen);
-            click(&mut app, area.x + 2, area.y + 2);
+            click(&mut app, area.x + 2, area.y + 3);
+            assert!(matches!(app.mode, Mode::Workspaces(_)));
+            click(&mut app, area.x + 2, area.y + 3);
         } else {
             press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         }
@@ -5265,14 +5255,7 @@ fn the_file_menu_keeps_file_actions_and_sessions_owns_workspace_commands() {
     ];
     #[cfg(any(target_os = "linux", windows))]
     expected.push("session.popout");
-    expected.extend([
-        "",
-        "session.new_prompt",
-        "session.manage",
-        "",
-        "sessions.open",
-        "session.activity",
-    ]);
+    expected.extend(["", "sessions.open", "session.activity"]);
     #[cfg(target_os = "linux")]
     expected.push("session.connections");
     assert_eq!(commands, expected);
@@ -5316,17 +5299,8 @@ fn the_file_menu_keeps_file_actions_and_sessions_owns_workspace_commands() {
     click(&mut app, menu.x + 1, menu.y);
     assert!(matches!(&app.mode, Mode::Context(m) if m.bar == Some(6)));
     app.execute("session.manage", vec![]).unwrap();
-    let Mode::Context(manage) = &app.mode else {
-        panic!("missing session management")
-    };
-    for id in [
-        "session.save_prompt",
-        "session.rename_prompt",
-        "session.delete_prompt",
-        "workspace.prune",
-    ] {
-        assert!(manage.items.iter().any(|row| row.command.as_str() == id));
-    }
+    assert!(matches!(app.mode, Mode::Workspaces(_)));
+    assert!(screen(&mut app).contains("Session manager"));
 }
 
 #[test]
@@ -5454,10 +5428,10 @@ fn a_narrow_top_row_folds_the_menus_into_the_menu_symbol() {
 fn the_welcome_pages_start_actions_are_clickable() {
     let mut app = App::new_default();
     let text = screen(&mut app);
-    assert!(text.contains("Recent workspaces…"), "{text}");
+    assert!(text.contains("Manage sessions…"), "{text}");
     let editor = app.focused_id();
     let inner = app.pane_inner(editor).expect("editor on screen");
-    // The row of "Recent workspaces…".
+    // The row of "Manage sessions…".
     let row = robotou_editor::WELCOME_ACTIONS[2].0;
     click(&mut app, inner.x + 4, inner.y + row);
     assert!(
@@ -10774,6 +10748,8 @@ fn following_preview_never_releases_another_tab() {
         Some(dir.path().join("second.html"))
     );
 }
+
+mod session_manager;
 
 #[test]
 fn visible_plugin_switches_in_one_click_even_with_actions_open() {

@@ -658,6 +658,7 @@ impl App {
         for (language, command, state) in self.lsp.catalog() {
             let state = match state {
                 robotou_lsp::CatalogState::Running => t!("running"),
+                robotou_lsp::CatalogState::BuiltIn => t!("built in"),
                 robotou_lsp::CatalogState::Found => t!("found on PATH"),
                 robotou_lsp::CatalogState::Unchecked => t!("not checked on host"),
                 robotou_lsp::CatalogState::Missing => t!("missing"),

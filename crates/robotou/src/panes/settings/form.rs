@@ -1954,9 +1954,9 @@ fn rows(table: &toml::Table, text: &str) -> Vec<Row> {
                 label: tr("Mount Quark Drive at .drive").to_owned(),
                 help: "After sign-in, mount Robotou/<workspace name> read-write. Same-name workspaces share files, including over SSH.",
                 control: Control::Toggle,
-                default: "true".into(),
+                default: "false".into(),
                 value: value.map(shown),
-                on: value.and_then(toml::Value::as_bool).unwrap_or(true),
+                on: value.and_then(toml::Value::as_bool).unwrap_or(false),
             }));
         }
         for contribution in descriptor.settings {

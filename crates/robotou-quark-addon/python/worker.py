@@ -2,6 +2,7 @@
 import json
 import resource
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path.cwd()))
@@ -56,7 +57,16 @@ def run(client, request):
         client.rename(request["source"], request["name"])
         return request["source"]
     if op == "upload":
-        return client.upload(Path(request["path"]), fid)["fid"]
+        last = 0.0
+
+        def progress(sent, total):
+            nonlocal last
+            now = time.monotonic()
+            if now - last >= 0.25 or sent == total:
+                print(json.dumps({"progress": [sent, total]}), flush=True)
+                last = now
+
+        return client.upload(Path(request["path"]), fid, progress=progress)["fid"]
     if op != "get":
         raise ValueError()
 

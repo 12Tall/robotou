@@ -10,6 +10,14 @@ const TOOLS: &[&str] = &["git", "gdb"];
 
 /// This machine.
 pub fn info() -> HostInfo {
+    let mut tools = which_all(TOOLS);
+    // A remote workspace needs the host executable, even for a private SSH installation.
+    if let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+    {
+        tools.insert("robotou-jx-lsp".into(), path);
+    }
     HostInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -18,7 +26,7 @@ pub fn info() -> HostInfo {
             .unwrap_or_default(),
         shell: crate::daemon::default_shell(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        tools: which_all(TOOLS),
+        tools,
         now: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())

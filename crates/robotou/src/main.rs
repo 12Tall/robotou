@@ -650,6 +650,18 @@ fn run_session_cli(command: SessionCommand) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "jx-lsp") {
+        return jx_lsp::run(&args[1..]).map_err(anyhow::Error::msg);
+    }
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    if args.len() == 1 && args[0] == "__background_file" {
+        return desktop::choose_background();
+    }
+    #[cfg(target_os = "linux")]
+    if args == ["--version", "--quark-workspace"] {
+        println!("__quark_workspace_v1");
+        return Ok(());
+    }
     #[cfg(feature = "desktop")]
     match args.first().map(String::as_str) {
         #[cfg(target_os = "linux")]

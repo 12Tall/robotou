@@ -60,6 +60,7 @@ Review an agent’s proposed edits in the editor and choose which files to updat
 - Paste a list into Todo or Calendar, one item per line. Try `09:30 Team meeting`
   on a selected day. Review the preview and press **Ctrl+S** to save all or **Esc** to cancel.
 - Multi-file editor with syntax highlighting, find/replace, system clipboard and LSP integration.
+- [JX](examples/jx/main.jx) includes offline completion, diagnostics and cross-module navigation. See the [JX guide](docs/usage.md#jx).
 - Open workspaces share a row with plugin buttons. Click a tab to switch or **+N** to see the full list.
 - Open **Session manager** with **Alt+2**. Use the left and right arrows to preview workspaces and **Enter** to switch.
 - Press **F2** on a running terminal in the manager to change its shared display name.
@@ -116,8 +117,8 @@ cargo run -- --session work
 cargo run -- ~/src/app  # open a folder, with its own session
 ```
 
-A plain run opens the last workspace; Alt+O (or the `≡` menu) opens another folder, a host or a
-recent workspace. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
+A plain run opens the last workspace. Press **Alt+O** to manage sessions, open folders and connect to hosts.
+Use **n** to create a session, F2 to rename and Delete to remove a saved session. Switch live sessions with Alt+Shift+PageUp/PageDown; Alt+Q closes only the
 current one. **Alt+I** opens Sessions. On Linux, Windows and macOS, launches share a main window
 per user and profile by default. Set `ROBOTOU_SINGLE_INSTANCE=0` to run independently.
 Use **Sessions → Show project in a separate window** to move a live workspace to a new

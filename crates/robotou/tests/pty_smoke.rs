@@ -70,6 +70,38 @@ fn named_launch_restores_the_folder_and_terminal_after_a_workspace_change() {
 }
 
 #[test]
+#[ignore = "uses a real pseudo terminal and an isolated session directory"]
+fn session_manager_saves_renames_and_deletes_without_command_input() {
+    let project = scratch_dir("manage-project");
+    let home = scratch_dir("manage-home");
+    let mut app = App::start(&project, &home, "starter", false);
+    app.wait_for("Manage sessions…");
+    app.send(b"\x1bo");
+    app.wait_for("Session manager");
+    app.send(b"\x13"); // Ctrl+S
+    app.wait_for("Save current session as");
+    app.send(b"active\r");
+    app.wait_for("active (open)");
+    app.send(b"\x1b[C\x1b[C"); // Saved
+    app.wait_for("Del Delete");
+    app.send(b"\x1bOQ"); // F2
+    app.wait_for("Rename session");
+    app.send(b"archived\r");
+    app.wait_for("archived");
+    app.send(b"\x1b[3~");
+    app.wait_for("Delete session archived?");
+    app.send(b"y");
+    app.wait_for("Session manager");
+    app.send(b"\x1b");
+    app.quit();
+    assert!(app.wait_exit());
+    let sessions = home.join("data/sessions");
+    assert!(!sessions.join("archived.json").exists());
+    assert!(!sessions.join("starter.json").exists());
+    assert!(sessions.join("active.json").is_file());
+}
+
+#[test]
 #[ignore = "starts the binary in a pseudo terminal; run explicitly"]
 fn plain_launch_after_forgetting_the_current_folder_uses_the_default_session() {
     let project = scratch_dir("forget-project");
@@ -80,10 +112,15 @@ fn plain_launch_after_forgetting_the_current_folder_uses_the_default_session() {
     let mut app = App::start_args(&project, &home, &["."], &[]);
     app.wait_for("original.txt");
     app.send(b"\x1bo");
-    app.wait_for("Del remove");
+    app.wait_for("Session manager");
+    app.send(b"\x1b[D"); // All → Recent
+    app.wait_for("Del Remove");
     app.send(b"forget-project");
+    app.send(b"\x1b[B"); // Move focus out of the search field.
     app.send(b"\x1b[3~");
-    app.send(b"\x1b");
+    app.wait_for("No matches");
+    app.send(b"\x1b"); // Clear search.
+    app.send(b"\x1b"); // Close manager.
     app.quit();
     assert!(app.wait_exit());
     let marker = home.join("data/last-session");
@@ -1433,4 +1470,60 @@ fn project_window_moves_only_the_display_and_keeps_the_draft() {
         fs::read_to_string(file).unwrap(),
         "before-during-original-content\n"
     );
+}
+
+#[test]
+#[ignore = "requires a real terminal and server"]
+fn jx_editor_completes_without_external_tools() {
+    let project = scratch_dir("jx-project");
+    let home = scratch_dir("jx-home");
+    let file = project.join("example.jx");
+    fs::write(&file, " // ready-to-edit\n").unwrap();
+    let mut app = App::start(&project, &home, "jx-complete", true);
+    app.wait_for("example.jx");
+    app.send(b"\x1bn");
+    app.wait_for("Search everywhere");
+    app.send(b"example.jx");
+    app.wait_gone("loading");
+    app.send(b"\r");
+    app.wait_for("ready-to-edit");
+    app.send(b"JSON.");
+    app.wait_for("stringify");
+    app.send(b"str");
+    app.wait_for("JSON.str");
+    app.send(b"\t");
+    app.wait_for("JSON.stringify // ready-to-edit");
+    app.send(b"\x13");
+    app.quit();
+    assert!(app.wait_exit());
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        "JSON.stringify // ready-to-edit\n"
+    );
+}
+
+#[test]
+#[ignore = "requires a real terminal and server"]
+fn jx_editor_follows_an_alias_to_an_unopened_module() {
+    let project = scratch_dir("jx-alias");
+    let home = scratch_dir("jx-alias-home");
+    fs::write(project.join("math.jx"), "export fn twice(n) => n+n\n").unwrap();
+    fs::write(
+        project.join("main.jx"),
+        "import { twice as double } from './math'\nprint(double(3))\n",
+    )
+    .unwrap();
+    let mut app = App::start(&project, &home, "jx-alias", true);
+    app.wait_for("main.jx");
+    app.send(b"\x1bn");
+    app.wait_for("Search everywhere");
+    app.send(b"main.jx");
+    app.wait_gone("loading");
+    app.send(b"\r");
+    app.wait_for("print(double(3))");
+    app.send(b"\x1b[B\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C");
+    app.send(b"\x02");
+    app.wait_for("export fn twice(n)");
+    app.quit();
+    assert!(app.wait_exit());
 }

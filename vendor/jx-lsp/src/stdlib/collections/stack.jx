@@ -1,0 +1,22 @@
+export class Stack(_items: T[] = []) {
+    size(): i32 => _items.length
+    isEmpty(): bool => _items.length == 0
+    push(value: T): i32 => _items.push(value)
+    pop(): T => _items.pop()
+    popOr(fallback: T): T => isEmpty() ? fallback : pop()
+    peek(): T => _items[_items.length - 1]
+    peekOr(fallback: T): T => isEmpty() ? fallback : peek()
+
+    // Snapshot in removal order, with the next item first.
+    values(): T[] {
+        const result: T[] = []
+        for i in 0.._items.length { result.push(_items[_items.length - 1 - i]) }
+        return result
+    }
+
+    clear(): i32 {
+        const count = size()
+        _items = []
+        return count
+    }
+}

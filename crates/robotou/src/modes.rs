@@ -281,9 +281,7 @@ impl Mode {
                 ));
                 return hints;
             }
-            Mode::Workspaces(_) => {
-                vec![("Enter", "open"), ("F2", "rename"), ("Del", "remove")]
-            }
+            Mode::Workspaces(state) => return state.keys(),
         };
         keys.extend(list);
         keys.push(("Esc", "close"));
@@ -559,64 +557,6 @@ impl App {
         }
         self.overlay_scrollbar_content.changed();
         self.mode = Mode::HostPicker(st);
-    }
-}
-
-impl App {
-    /// Keys in the workspace picker: like the host picker, and Delete removes a row.
-    pub fn handle_workspace_picker_key(&mut self, key: KeyEvent) {
-        let mut st = match std::mem::take(&mut self.mode) {
-            Mode::Workspaces(state) => state,
-            other => {
-                self.mode = other;
-                return;
-            }
-        };
-        let matches = st.matches();
-        let count = matches.len();
-        match key.code {
-            KeyCode::Esc if st.deleting_sessions => return self.management_menu(),
-            KeyCode::Esc => return,
-            KeyCode::Enter if !st.deleting_sessions => {
-                if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
-                    self.pick_workspace(choice);
-                }
-                return;
-            }
-            KeyCode::Delete | KeyCode::Enter => {
-                if let Some(&index) = matches.get(st.selected) {
-                    self.delete_workspace_choice(&mut st, index);
-                    if !matches!(self.mode, Mode::Normal) {
-                        return;
-                    }
-                }
-            }
-            KeyCode::F(2) if !st.deleting_sessions => {
-                if let Some(choice) = matches.get(st.selected).map(|&i| st.choices[i].clone()) {
-                    self.rename_workspace_choice(&choice);
-                    if !matches!(self.mode, Mode::Normal) {
-                        return;
-                    }
-                }
-            }
-            KeyCode::Up => st.selected = st.selected.saturating_sub(1),
-            KeyCode::Down => st.selected = (st.selected + 1).min(count.saturating_sub(1)),
-            KeyCode::Backspace => {
-                st.query.pop();
-                st.selected = 0;
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                st.query.clear();
-                st.selected = 0;
-            }
-            KeyCode::Char(c) if !has_ctrl_or_alt(&key) => {
-                st.query.push(c);
-                st.selected = 0;
-            }
-            _ => {}
-        }
-        self.overlay_scrollbar_content.changed();
-        self.mode = Mode::Workspaces(st);
     }
 }
 

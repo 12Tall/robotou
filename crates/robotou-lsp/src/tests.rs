@@ -1823,3 +1823,52 @@ fn document_symbols_are_flattened_in_order_with_their_containers() {
         .collect();
     assert_eq!(names, [("a", "m"), ("b", "")]);
 }
+
+#[test]
+fn jx_remote_uses_the_host_executable_and_honors_overrides() {
+    for (config, expected, builtin) in [
+        (
+            LspConfig::defaults(),
+            vec!["/host/robotou", "jx-lsp", "--stdio"],
+            true,
+        ),
+        (
+            LspConfig::from_toml("[lsp.jx]\ncommand = ['custom-jx', '--stdio']").unwrap(),
+            vec!["/host/custom-jx", "--stdio"],
+            false,
+        ),
+    ] {
+        let root = project("remote-jx");
+        let mut manager = LspManager::with_spawner(
+            config,
+            root.clone(),
+            Box::new(|_, _, _, _| panic!("must start on the host")),
+        );
+        let (tx, rx) = channel();
+        let remote = crate::RemoteInstaller {
+            platform: crate::install::Platform::new("linux", "x86_64"),
+            install: Arc::new(|_, _| panic!("JX needs no install")),
+            resolve: Arc::new(move |language, command, private| {
+                assert_eq!(language, "jx");
+                assert_eq!(private, builtin);
+                Ok(Some(format!("/host/{command}")))
+            }),
+            uninstall: Arc::new(|_| unreachable!()),
+        };
+        manager.set_remote_with_installer(
+            root.clone(),
+            Box::new(move |_, argv, _, _| {
+                tx.send(argv.to_vec()).unwrap();
+                Err(io::ErrorKind::Interrupted.into())
+            }),
+            Some(remote),
+        );
+        manager.sync(DocSync::Open {
+            path: root.join("main.jx"),
+            version: 1,
+            language: "jx".into(),
+            text: "print(42)".into(),
+        });
+        assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), expected);
+    }
+}

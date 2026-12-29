@@ -1,0 +1,15 @@
+// V1 fixes the initial words, shift counts and output order. Each instance
+// owns its state. This reproducible stream is for simulations only.
+export class RandomV1(_w: i32, _x: i32 = 123456789, _y: i32 = 362436069, _z: i32 = 521288629) {
+    nextI32(): i32 {
+        if (_w | _x | _y | _z) == 0 { _x = 123456789 }
+        const t = _x ^ (_x << 11)
+        _x = _y
+        _y = _z
+        _z = _w
+        _w = _w ^ (_w >>> 19) ^ t ^ (t >>> 8)
+        return _w
+    }
+
+    nextF64() => f64((nextI32() >>> 1) / 2147483648.0)
+}

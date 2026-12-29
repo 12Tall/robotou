@@ -3,6 +3,9 @@
 mod backup;
 mod cache;
 mod catalog;
+mod custom;
+#[cfg(target_os = "linux")]
+pub(crate) use custom::choose_file;
 mod discovery;
 mod likes;
 mod minimal;
@@ -67,7 +70,7 @@ impl Settings {
         let mut s: Self = toml::from_str(text).unwrap_or_default();
         s.opacity = s.opacity.min(100);
         s.blur = s.blur.min(12);
-        if s.index >= PICTURES.len() + discovery::LIMIT {
+        if s.index >= PICTURES.len() + discovery::LIMIT + custom::LIMIT {
             s.index = 0
         }
         if !INTERVALS.contains(&s.seconds) {
@@ -346,7 +349,10 @@ impl Background {
                                 self.image = Some(Arc::new(image));
                                 self.origin = origin;
                             }
-                            _ => self.need_fetch = self.image.is_none(),
+                            _ => {
+                                self.need_fetch =
+                                    self.image.is_none() && !self.gallery.picture(index).imported()
+                            }
                         }
                     }
                     dirty = true;
@@ -501,6 +507,7 @@ impl Background {
             self.persist();
             dirty = true;
         }
+        dirty |= self.poll_import();
         dirty |= self.poll_backup(visible);
         dirty |= self.poll_discovery(visible);
         dirty |= self.poll_io(visible);

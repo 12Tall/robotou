@@ -61,12 +61,15 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const MAX_METADATA: u64 = 16 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(300);
+const UPLOAD_IDLE: Duration = Duration::from_secs(90);
+type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 const POLL: Duration = Duration::from_millis(40);
 static SESSION: Mutex<Option<Client>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Client {
     jobs: mpsc::SyncSender<Option<Job>>,
+    progress: Option<Progress>,
     disabled: Arc<AtomicBool>,
     session_available: Arc<AtomicBool>,
     // Keep requests made during a scan from running on a different account.
@@ -95,6 +98,7 @@ fn scan_url(raw: &str) -> bool {
 }
 
 struct Job {
+    progress: Option<Progress>,
     login: Option<Login>,
     request: Value,
     cancelled: Arc<AtomicBool>,
@@ -176,7 +180,15 @@ impl Process {
     fn exchange(&mut self, job: &Job, disabled: &AtomicBool) -> Result<Value> {
         let request = &job.request;
         let stop = &job.cancelled;
-        let end = job.end;
+        // A hung upload must not monopolize the shared process until the
+        // entire operation deadline. Only forward progress extends this lease.
+        let upload = request["op"] == "upload";
+        let mut end = if upload {
+            job.end.min(Instant::now() + UPLOAD_IDLE)
+        } else {
+            job.end
+        };
+        let mut sent = 0;
         check(disabled, end)?;
         check(stop, end)?;
         let input = self.child.stdin.as_mut().ok_or(Error::WebRequest)?;
@@ -187,6 +199,20 @@ impl Process {
             check(stop, end)?;
             check(disabled, end)?;
             match self.responses.recv_timeout(POLL) {
+                Ok(value) if value.get("progress").is_some() => {
+                    let [done, total]: [u64; 2] = serde_json::from_value(value["progress"].clone())
+                        .map_err(|_| Error::Protocol)?;
+                    if !upload || done > total || total > MAX_COPY {
+                        return Err(Error::Protocol);
+                    }
+                    if done > sent {
+                        sent = done;
+                        end = job.end.min(Instant::now() + UPLOAD_IDLE);
+                        if let Some(report) = &job.progress {
+                            report(done, total);
+                        }
+                    }
+                }
                 Ok(value) if value.get("qr").is_some() => {
                     let login = job.login.as_ref().ok_or(Error::Protocol)?;
                     let url = value["qr"]
@@ -284,6 +310,7 @@ impl Client {
                         Err(_) if expired => continue,
                         Err(_) => Job {
                             login: None,
+                            progress: None,
                             request: json!({"op":"ping"}),
                             cancelled: Arc::default(),
                             end: Instant::now() + Duration::from_secs(45),
@@ -324,10 +351,20 @@ impl Client {
             .map_err(|_| Error::Local)?;
         Ok(Self {
             jobs: send,
+            progress: None,
             session_available,
             disabled,
             signing_in: Arc::default(),
         })
+    }
+
+    /// Reports bytes sent on this handle only. The callback must not block.
+    pub fn with_upload_progress(
+        mut self,
+        report: impl Fn(u64, u64) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress = Some(Arc::new(report));
+        self
     }
 
     pub fn login(
@@ -382,6 +419,7 @@ impl Client {
             .try_send(Some(Job {
                 login,
                 request,
+                progress: self.progress.clone(),
                 cancelled: cancelled.clone(),
                 end,
                 reply,

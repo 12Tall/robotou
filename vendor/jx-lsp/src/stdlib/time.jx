@@ -1,0 +1,49 @@
+// Positive integer division. All operands are small enough for the exact
+// quotient to be representable before the checked conversion to i32.
+fn quotient(n: i32, divisor: i32): i32 => i32((n - n % divisor) / divisor)
+
+fn padded(value: i32, width: i32): string {
+    let text = String(value)
+    while text.length < width { text = "0" + text }
+    return text
+}
+
+fn monthDays(year: i32, month: i32): i32 {
+    if month == 2 {
+        if year % 400 == 0 { return 29 }
+        if year % 100 == 0 { return 28 }
+        return year % 4 == 0 ? 29 : 28
+    }
+    if month <= 7 { return month % 2 == 0 ? 30 : 31 }
+    return month % 2 == 0 ? 31 : 30
+}
+
+// Gregorian calendar, four-digit years, millisecond precision. Shift the
+// epoch to Jan 1 of year 1 before division so negative timestamps floor.
+export fn formatUtc(millis: i64): string {
+    if millis < -62135596800000 { return "" }
+    if millis > 253402300799999 { return "" }
+    const shifted = millis + 62135596800000
+    const within = i32(shifted % 86400000)
+    let days = i32(f64(shifted - within) / 86400000.0)
+    const cycles = quotient(days, 146097)
+    days = days % 146097
+    // The last leap day belongs to the preceding cycle.
+    const centuries = days == 146096 ? 3 : quotient(days, 36524)
+    days -= centuries * 36524
+    const groups = quotient(days, 1461)
+    days = days % 1461
+    const years = days == 1460 ? 3 : quotient(days, 365)
+    days -= years * 365
+    const year = 1 + cycles * 400 + centuries * 100 + groups * 4 + years
+    let month = 1
+    while days >= monthDays(year, month) {
+        days -= monthDays(year, month)
+        month++
+    }
+    const date = padded(year, 4) + "-" + padded(month, 2) + "-" + padded(days + 1, 2)
+    const hours = padded(quotient(within, 3600000), 2)
+    const minutes = padded(quotient(within, 60000) % 60, 2)
+    const seconds = padded(quotient(within, 1000) % 60, 2)
+    return date + "T" + hours + ":" + minutes + ":" + seconds + "." + padded(within % 1000, 3) + "Z"
+}

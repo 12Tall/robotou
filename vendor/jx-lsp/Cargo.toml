@@ -1,0 +1,17 @@
+[package]
+name = "jx-lsp"
+version = "0.16.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[features]
+c-abi-probe = []
+
+[dependencies]
+ignore = "0.4"
+url = "2"

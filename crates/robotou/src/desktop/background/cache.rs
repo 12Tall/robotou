@@ -117,6 +117,9 @@ pub(super) fn load(
 }
 
 pub(super) fn for_drive(pic: &Picture) -> Option<Vec<u8>> {
+    if pic.imported() {
+        return None;
+    }
     bytes_and_image(pic, root().as_deref(), fetch).map(|(bytes, _, _)| bytes)
 }
 
@@ -125,6 +128,9 @@ fn bytes_and_image(
     dir: Option<&Path>,
     download: impl FnOnce(&Picture) -> Option<Vec<u8>>,
 ) -> Option<(Vec<u8>, RgbaImage, Origin)> {
+    if pic.imported() {
+        return super::custom::original(&super::custom::root()?, pic);
+    }
     let dest = dir.map(|d| path(d, pic));
     // Gallery page IDs are stable across refreshes. For those entries store
     // the downloaded bytes and their checksum in the same atomic cache file.
@@ -176,7 +182,9 @@ fn bytes_and_image(
 pub(super) fn clear(dir: &Path, gallery: &super::Gallery) -> std::io::Result<()> {
     for i in 0..gallery.len() {
         let pic = &gallery.picture(i);
-        remove(dir, pic.sha256, pic.is_wallpaper())?;
+        if !pic.imported() {
+            remove(dir, pic.sha256, pic.is_wallpaper())?;
+        }
     }
     for pic in super::catalog::RETIRED {
         remove(dir, pic.sha256, false)?;

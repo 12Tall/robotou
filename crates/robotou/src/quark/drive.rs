@@ -13,7 +13,7 @@ pub(super) fn connect() -> Result<Box<dyn Drive>> {
     Ok(Box::new(robotou_quark_addon::Client::local()?))
 }
 
-const MAX_ROWS: usize = 20_000;
+pub(super) const MAX_ROWS: usize = 20_000;
 pub(super) const MAX_DEPTH: usize = 32;
 
 fn check(cancel: &AtomicBool, end: Instant) -> Result<()> {
@@ -141,8 +141,16 @@ pub(super) fn private_dir() -> Result<tempfile::TempDir> {
 }
 
 pub(super) fn stage(drive: &dyn Drive, entry: Entry, cancel: &AtomicBool) -> Result<Staged> {
+    stage_in(drive, entry, cancel, private_dir()?)
+}
+
+pub(super) fn stage_in(
+    drive: &dyn Drive,
+    entry: Entry,
+    cancel: &AtomicBool,
+    temp: tempfile::TempDir,
+) -> Result<Staged> {
     let end = Instant::now() + Duration::from_secs(1800);
-    let temp = private_dir()?;
     let source = temp.path().join(&entry.name);
     walk(
         drive,
@@ -156,9 +164,9 @@ pub(super) fn stage(drive: &dyn Drive, entry: Entry, cancel: &AtomicBool) -> Res
             if item.dir {
                 fs::create_dir(&path).map_err(|_| Error::Local)?;
             } else {
-                // Give each download an empty private directory. Only the exact
-                // verified file can enter the tree sent to the workspace.
-                let slot = tempfile::tempdir_in(temp.path()).map_err(|_| Error::Local)?;
+                // The selected destination may be a FUSE mount serviced by
+                // this very client. Never make the WebAPI worker write there.
+                let slot = private_dir()?;
                 drive.download(item, slot.path(), cancel, end)?;
                 let file = slot.path().join(&item.name);
                 let meta = fs::symlink_metadata(&file).map_err(|_| Error::Changed)?;
@@ -168,7 +176,13 @@ pub(super) fn stage(drive: &dyn Drive, entry: Entry, cancel: &AtomicBool) -> Res
                 {
                     return Err(Error::Changed);
                 }
-                fs::rename(file, &path).map_err(|_| Error::Local)?;
+                if let Err(error) = fs::rename(&file, &path) {
+                    if error.kind() != std::io::ErrorKind::CrossesDevices
+                        || fs::copy(&file, &path).map_err(|_| Error::Local)? != item.size
+                    {
+                        return Err(Error::Local);
+                    }
+                }
             }
             Ok(path)
         },

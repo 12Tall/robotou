@@ -183,7 +183,7 @@ fn blank_panel_row_cannot_confirm_cache_removal() {
         });
         assert!(bg.input(&press, (320 + 10 * x, 190 + 20 * (y + 1))));
     };
-    click(&mut bg, 8, 15);
+    click(&mut bg, 27, 15);
     assert!(bg.panel.confirming());
     click(&mut bg, 30, 10);
     assert!(bg.panel.confirming() && !bg.clear_pending);
@@ -472,4 +472,100 @@ fn one_or_no_visible_slides_never_reload_a_hidden_original() {
     assert_eq!(bg.settings.index, GROUP + 1);
     assert!(bg.need_load);
     assert_eq!(bg.available(), [GROUP + 1]);
+}
+
+#[test]
+fn personal_background_survives_cache_clear_catalog_refresh_and_restart() {
+    const CHILD: &str = "ROBOTOU_TEST_BACKGROUND_IMPORT";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","desktop::background::tests::personal_background_survives_cache_clear_catalog_refresh_and_restart"])
+            .env(CHILD,home.path()).env(robotou_core::config::HOME_ENV,home.path()).status().unwrap();
+        assert!(status.success());
+        return;
+    };
+    let root = PathBuf::from(root);
+    assert_eq!(
+        custom::root().unwrap(),
+        root.join("data/workspace-background")
+    );
+    let path = root.join("自选图.png");
+    let pixels = RgbaImage::from_pixel(3, 9, image::Rgba([80, 190, 240, 255]));
+    pixels.save(&path).unwrap();
+    let mut bg = Background::new();
+    assert!(!bg.drop_file(path.clone()));
+    bg.open();
+    let wait = |ready: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for _ in 0..2 {
+        assert!(bg.drop_file(path.clone()));
+        assert!(!bg.drop_file(path.clone()));
+        wait(&mut || bg.poll_import());
+        assert!(bg.settings.enabled && !bg.settings.playing);
+        assert_eq!(bg.image.as_deref(), Some(&pixels));
+        assert_eq!(bg.gallery.imported.len(), 1);
+    }
+    let index = bg.settings.index;
+    let pic = bg.gallery.picture(index);
+    assert!(pic.imported());
+    assert!(cache::for_drive(&pic).is_none());
+    assert_eq!(render::thumbnail(&pic, 80, 48).len(), 80 * 48);
+    let digest = pic.sha256.to_string();
+    bg.like(index);
+    assert!(!bg.poll_backup(true));
+    let (tx, rx) = mpsc::channel();
+    bg.refreshing = Some(rx);
+    tx.send(Some(Gallery::default())).unwrap();
+    assert!(bg.poll_discovery(false));
+    assert_eq!(bg.gallery.picture(bg.settings.index).sha256, digest);
+    bg.close();
+    assert!(!bg.save_failed);
+    fs::remove_file(path).unwrap();
+    cache::clear(&cache::root().unwrap(), &bg.gallery).unwrap();
+    let mut resumed = Background::new();
+    assert_eq!(
+        resumed.gallery.picture(resumed.settings.index).sha256,
+        digest
+    );
+    assert_eq!(resumed.likes.count(&digest), 1);
+    assert!(!resumed.settings.playing);
+    wait(&mut || {
+        resumed.poll_io(true);
+        !resumed.loading()
+    });
+    assert_eq!(resumed.image.as_deref(), Some(&pixels));
+    assert!(!resumed.need_fetch);
+}
+
+#[test]
+fn narrow_window_url_button_keyboard_and_escape_agree() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let mut bg = Background::with_settings(Settings::default());
+    bg.open();
+    let mut painter = paint::Painter::new();
+    let mut frame = vec![0; 288 * 246];
+    bg.draw_panel(&mut painter, &mut frame, 288, 10);
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    });
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    for action in [click, key(KeyCode::Char('n'))] {
+        assert!(bg.input(&action, (6 * 16, 12 * 16)));
+        assert!(bg.panel.confirming());
+        assert!(bg.input(&Event::Paste("http://example.org/img".into()), (0, 0)));
+        assert!(bg.input(&key(KeyCode::Enter), (0, 0)));
+        bg.draw_panel(&mut painter, &mut frame, 288, 10);
+        assert!(bg.input(&key(KeyCode::Esc), (0, 0)));
+        assert!(bg.panel.open && !bg.panel.confirming());
+        assert!(!bg.settings.enabled);
+    }
 }

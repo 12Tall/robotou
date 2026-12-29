@@ -135,16 +135,43 @@ impl Resolver for PublicResolver {
     }
 }
 
-pub fn inline(data: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let agent = ureq::Agent::with_parts(
+fn public_agent() -> ureq::Agent {
+    ureq::Agent::with_parts(
         ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .build(),
         DefaultConnector::new(),
         PublicResolver,
-    );
+    )
+}
+
+/// A single user-selected public HTTPS image. The caller verifies the image
+/// format and dimensions before accepting any bytes.
+pub fn fetch_image(url: &str, limit: u64) -> Option<Vec<u8>> {
+    endpoint(url)?;
+    let mut response = public_agent()
+        .get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .build()
+        .call()
+        .ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .ok()
+}
+
+pub fn inline(data: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let agent = public_agent();
     embed(data, cancel, |url| {
         let left = deadline.checked_duration_since(Instant::now())?;
         let mut response = agent

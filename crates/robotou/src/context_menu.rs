@@ -600,6 +600,19 @@ impl App {
             {
                 match menu.items.iter().position(|item| item.key == c.to_string()) {
                     Some(index) => self.run_context_entry(&menu, index),
+                    None if menu.bar == Some(6)
+                        && matches!(c, 'm' | 'e')
+                        && menu
+                            .items
+                            .iter()
+                            .any(|row| row.command.as_str() == "workspace.pick") =>
+                    {
+                        self.open_session_manager(if c == 'e' {
+                            "session.new"
+                        } else {
+                            "session.manage"
+                        });
+                    }
                     // Not an entry: the menu closes and the key does what it does in the pane.
                     None => self.handle_normal_key(key),
                 }

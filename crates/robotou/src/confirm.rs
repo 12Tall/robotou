@@ -412,7 +412,10 @@ impl App {
         // Only a deliberate second press can confirm quitting. Holding the
         // shortcut down must leave the default Cancel choice in place.
         if key.kind == KeyEventKind::Repeat
-            && matches!(state.confirm.command.as_str(), "app.quit" | "app.detach")
+            && matches!(
+                state.confirm.command.as_str(),
+                "app.quit" | "app.detach" | "session.delete" | "workspace.prune"
+            )
         {
             return;
         }
@@ -593,11 +596,7 @@ impl App {
                 args.push(CONFIRMED.to_string());
                 self.run_command(state.confirm.command.as_str(), args);
                 if matches!(self.mode, Mode::Normal) {
-                    self.restore_workspace_picker(
-                        picker.deleting_sessions,
-                        picker.query,
-                        picker.selected,
-                    );
+                    self.restore_workspace_picker(*picker);
                 }
             } else {
                 self.mode = Mode::Workspaces(*picker);

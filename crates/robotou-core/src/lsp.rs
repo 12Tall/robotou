@@ -15,6 +15,7 @@ pub fn language_for_path(path: &Path) -> Option<&'static str> {
         .map(str::to_ascii_lowercase)
     {
         let language = match ext.as_str() {
+            "jx" => Some("jx"),
             "rs" => Some("rust"),
             "py" | "pyw" => Some("python"),
             "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
@@ -81,6 +82,7 @@ pub fn language_for_document(path: &Path, text: &str) -> Option<&'static str> {
 
 fn language_name(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
+        "jx" => Some("jx"),
         "rust" => Some("rust"),
         "python" | "python2" | "python3" | "py" => Some("python"),
         "typescript" | "typescriptreact" | "ts" | "tsx" => Some("typescript"),

@@ -21,8 +21,6 @@ def inventory(root=ROOT):
     actions = menu.split("fn entries(", 1)[1].split("/// Every text", 1)[0]
     # A visibility check alone does not add an item to a menu.
     actions = re.sub(r'(?m)^\s*(?:if app\.command_visible|list\.retain\().*$', '', actions)
-    if '"session.manage"' in actions and '"session.manage" =>' in app:
-        actions += menu.split("fn management_menu(", 1)[1].split("self.mode =", 1)[0]
     return {
         "static command IDs": set(re.findall(r'CommandSpec::new\(\s*"([\w.]+)"', app)),
         "menu actions": set(re.findall(r'"([a-z]+\.[a-z_]+(?: [^"]*)?)"', actions)),
@@ -44,8 +42,15 @@ def compare(root=ROOT):
             if "workspace.parent" in current[kind]:
                 raise AssertionError("obsolete parent action registered")
         if kind == "menu actions":
-            # These commands remain registered and bindable, but terminal actions now live in
-            # Session manager and Running sessions is merged into Recent and running.
+            # Saved-session actions moved into the workspace picker. Check their
+            # compatibility commands as well as the shared menu entry.
+            moved = {"session.new_prompt", "session.save_prompt", "session.rename_prompt",
+                     "session.delete_prompt", "workspace.prune", "session.manage"}
+            assert "workspace.pick" in current[kind]
+            app = (root / "crates/robotou/src/app.rs").read_text(encoding="utf-8")
+            assert all(f'"{name}"' in app for name in moved)
+            assert "self.open_session_manager(id)" in app
+            expected -= moved
             expected -= {"session.running", "sessions.host", "sessions.host_new",
                          "sessions.devices"}
         missing = expected - current[kind]

@@ -6,6 +6,7 @@ description = "Text editor pane for robotou: open files as sub-tabs, edit, save,
 publish = false
 
 [dependencies]
+jx-lsp.workspace = true
 robotou-core = { path = "../robotou-core" }
 robotou-git = { path = "../robotou-git" }
 robotou-server = { path = "../robotou-server" }

@@ -155,7 +155,7 @@ pub fn save(
     old: Option<&Entry>,
     bytes: &[u8],
 ) -> Result<Entry> {
-    let parent = destination(path)?;
+    destination(path)?;
     if !writable_name(name) || old.is_some_and(|e| e.name != name || e.dir) {
         return Err(Error::Name);
     }
@@ -163,24 +163,111 @@ pub fn save(
     if size > MAX_COPY {
         return Err(Error::Limit);
     }
-    let _guard = super::WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let temp = drive::private_dir()?;
+    let source = temp.path().join(name);
+    std::fs::write(&source, bytes).map_err(|_| Error::Local)?;
+    let staged = Staged { temp, source };
+    publish(drive, stop, path, old, &staged, size)
+}
+
+/// Stage local I/O before acquiring the cloud write lock. In particular the
+/// source may itself be on a mount served by the same client.
+pub fn upload(
+    drive: &dyn Drive,
+    stop: &AtomicBool,
+    path: &Path,
+    file: &std::path::Path,
+) -> Result<Entry> {
+    destination(path)?;
+    let name = file
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| writable_name(v))
+        .ok_or(Error::Name)?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let mut input = options.open(file).map_err(|_| Error::Local)?;
+    let before = input.metadata().map_err(|_| Error::Local)?;
+    if !before.is_file() {
+        return Err(Error::Local);
+    }
+    if before.len() > MAX_COPY {
+        return Err(Error::Limit);
+    }
+    let temp = drive::private_dir()?;
+    let source = temp.path().join(name);
+    let mut output = File::create_new(&source).map_err(|_| Error::Local)?;
+    let mut buf = vec![0; 128 * 1024];
+    let mut size = 0;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::Interrupted);
+        }
+        let n = input.read(&mut buf).map_err(|_| Error::Local)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > before.len() {
+            return Err(Error::Changed);
+        }
+        output.write_all(&buf[..n]).map_err(|_| Error::Local)?;
+    }
+    drop(output);
+    let after = input.metadata().map_err(|_| Error::Local)?;
+    if size != before.len()
+        || size != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(Error::Changed);
+    }
+    publish(drive, stop, path, None, &Staged { temp, source }, size)
+}
+
+fn publish(
+    drive: &dyn Drive,
+    stop: &AtomicBool,
+    path: &Path,
+    old: Option<&Entry>,
+    staged: &Staged,
+    size: u64,
+) -> Result<Entry> {
+    let parent = destination(path)?;
+    let name = staged
+        .source
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or(Error::Name)?;
     let cloud = Cloud {
         drive,
         stop,
         end: Instant::now() + Duration::from_secs(600),
     };
+    let _guard = loop {
+        if stop.load(Ordering::Acquire) || Instant::now() >= cloud.end {
+            return Err(Error::Interrupted);
+        }
+        match WRITE_LOCK.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(POLL),
+            Err(_) => return Err(Error::Write),
+        }
+    };
     verify_path(&cloud, path)?;
-    let temp = drive::private_dir()?;
-    let source = temp.path().join(name);
-    std::fs::write(&source, bytes).map_err(|_| Error::Local)?;
-    let staged = Staged { temp, source };
     if let Some(item) = old {
         let directory = Directory {
             root: parent.to_owned(),
             descendants: Vec::new(),
         };
         cloud
-            .archive(&directory, item, Replacement::Upload(&staged, size))?
+            .archive(&directory, item, Replacement::Upload(staged, size))?
             .ok_or(Error::Write)
     } else {
         cloud.apply(parent, name, Change::Upload(&staged.source), false, size)

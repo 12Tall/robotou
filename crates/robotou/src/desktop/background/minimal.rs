@@ -142,6 +142,7 @@ mod tests {
             let gallery = super::super::Gallery {
                 items: std::sync::Arc::new(vec![art]),
                 refreshed: 1,
+                ..Default::default()
             };
             let pic = gallery.picture(super::super::PICTURES.len());
             let dir = tempfile::tempdir().unwrap();

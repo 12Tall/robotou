@@ -240,7 +240,7 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
             }
             list.extend([
                 ("Connect to host…", "remote.open", Always),
-                ("Recent and running…", "workspace.pick", Always),
+                ("Manage sessions…", "workspace.pick", Always),
                 ("Switch", "", Always),
                 ("Previous workspace", "session.prev", Always),
                 ("Next workspace", "session.next", Always),
@@ -256,9 +256,6 @@ fn entries(app: &App, index: usize) -> Vec<(&'static str, &'static str, Applies)
                 Always,
             ));
             list.extend([
-                ("Saved sessions", "", Always),
-                ("New named session…", "session.new_prompt", Always),
-                ("Manage saved sessions…", "session.manage", Always),
                 ("Activity", "", Always),
                 ("Session manager", "sessions.open", Always),
                 ("Jobs and alerts", "session.activity", Always),
@@ -353,32 +350,6 @@ impl App {
         }
     }
 
-    pub(crate) fn management_menu(&mut self) {
-        let rows = [
-            ("s", "Save session as…", "session.save_prompt"),
-            ("r", "Rename session…", "session.rename_prompt"),
-            ("d", "Delete session…", "session.delete_prompt"),
-            ("p", "Prune missing workspaces", "workspace.prune"),
-        ];
-        self.mode = Mode::Context(ContextMenu {
-            items: rows
-                .iter()
-                .map(|&(key, label, command)| MenuItem {
-                    key: key.into(),
-                    label: label.into(),
-                    command: command.into(),
-                })
-                .collect(),
-            keys: rows
-                .iter()
-                .map(|(_, _, command)| self.chord_of(command))
-                .collect(),
-            at: (1, 2),
-            question: Some(robotou_core::t!("Manage sessions…")),
-            ..Default::default()
-        });
-    }
-
     /// Opens menu `index` under its word.
     pub(crate) fn open_menu(&mut self, index: usize) {
         let index = index.min(MENUS.len() - 1);
@@ -399,14 +370,14 @@ impl App {
             (6, "session.popout") => Some('s'),
             (6, "session.activity") => Some('w'),
             (6, "session.connections") => Some('c'),
-            (6, "session.new_prompt") => Some('e'),
-            (6, "session.manage") => Some('m'),
             (6, "sessions.open") => Some('i'),
             _ => None,
         };
+        // The former new and manage rows still have working keyboard shortcuts.
         let reserved: String = entries
             .iter()
             .filter_map(|(_, command, _)| stable_letter(command))
+            .chain("em".chars().filter(|_| index == 6))
             .collect();
         let mut used = String::new();
         let mut items = Vec::new();

@@ -76,6 +76,7 @@ command = "keys.prefix"
 | Complete or reopen tasks in Todo, complete linked tasks in Calendar | Click the checkbox or choose **Done** or **Reopen** |
 | Open a notification source or copy its details in Alt+M | Enter / Ctrl+C |
 | Like, hide or restore a picture in the background panel | Tab to **Like**, **Dislike** or **Restore last**, then Enter |
+| Add a local picture or an image URL in the background panel | u / n, then Enter or Ctrl+S to confirm input |
 | Refresh the current background source | F5 |
 | Previous / next problem | Shift+F8 / F8 |
 
@@ -292,8 +293,19 @@ can reload the document and discard temporary form input. Changes in the preview
 
 In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
 Use **Enable** or select a thumbnail. This feature is off by default. All sources share one slideshow.
-The source label identifies the current image. **Artwork credits** shows its attribution and terms.
-The panel and slideshow only use images at least 1.2 times as wide as they are tall.
+The source label identifies the current image. **Credits** shows its attribution and terms.
+
+Click **Upload** (**u**) to choose a local file or drop a picture onto the window with the panel open.
+Click **Add URL** (**n**) and paste a direct public HTTPS image link. Redirects are disabled.
+Press **Enter** or **Ctrl+S** to add the image, **Ctrl+U** to clear the field or **Esc** to cancel.
+The picture becomes the active background and the slideshow pauses. Press **Slideshow** to resume.
+
+You can keep up to 48 personal pictures, including portraits, in `data/workspace-background/`.
+PNG, JPEG and WebP are supported up to 16 MiB, 8192 pixels per side and 16,777,216 pixels total.
+Robotou saves a local copy without retaining the source URL or path. Clearing the cache keeps these copies.
+Personal pictures stay on this device even when liked.
+
+Built-in and online catalog pictures must be at least 1.2 times as wide as they are tall.
 This filter also applies to new downloads and previously cached previews.
 When enabled, Robotou checks the local cache before downloading the current image from GitHub,
 [蓝色大肥鱼](https://xn--pssy23gqgbz2d718b.com/) or [极简壁纸](https://bz.zzzmh.cn/). It verifies the image before saving it locally.
@@ -322,7 +334,7 @@ When only two pictures remain, they alternate.
 Other pictures keep their turns. The slideshow never shows the same picture twice in a row.
 Likes and hidden picture IDs stay on this desktop in `config/workspace-hearts.toml`. Previous heart values become starting counts.
 
-When Quark Drive is enabled and signed in, liked backgrounds are saved to
+When Quark Drive is enabled and signed in, liked public catalog backgrounds are saved to
 `/Robotou/喜欢的背景` on the signed-in account. This includes older likes in the gallery and the five retired fixed pictures.
 Retired pictures stay out of the slideshow.
 Robotou uploads the image once per content hash. It keeps like counts and hidden IDs local.
@@ -336,7 +348,7 @@ and adjustments. **Hide** disables the background. **Clear cache** asks before d
 from all sources and keeps previews, likes and hidden picture IDs. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
 **Enter** or **Space** to activate and **Esc** to go back. Changes save automatically.
 
-Settings live in `config/workspace-background.toml` and originals in `data/cache/workspace-background/`
+Settings live in `config/workspace-background.toml` and cached originals in `data/cache/workspace-background/`
 under `ROBOTOU_HOME`. SSH workspaces use the local desktop's settings and cache.
 [Artwork credits and licenses](../assets/workspace/NOTICE.md).
 
@@ -856,35 +868,22 @@ Design details: [terminal shell integration](architecture/terminal-shell-integra
 
 A workspace is a local folder or a folder on a host, as in a desktop editor. Open one from the
 File menu at the left of the top row, the welcome page (shown when no file is open; its `Start`
-lines are clickable), or Alt+O, which lists:
+lines are clickable), or press **Alt+O** to open **Sessions → Manage sessions…**.
 
-- other running workspaces first, searchable by name, directory or host,
-- **Open local folder…**: the palette with `workspace open <folder>`, starting beside the
-  local workspace even while an SSH workspace is active; folders are completed as you type
-  (`~` is your home folder);
-- in an SSH workspace, **Open folder on HOST…**: the existing host-folder palette, starting
-  beside the current folder on that host;
-- **Connect to host…**: the host picker (see Remote hosts), or type `user@host` in it; the
-  palette then asks for the folder there (the profile's root, else `~/`), which opens as
-  the workspace; Tab completes the host and then the folders there (listed by robotou's server
-  there as you type). `~/…` and relative folders are in the home folder; a folder that is not there
-  is reported, not opened;
-- **Save session as…** and **New session…** quick actions;
-- the recent workspaces, local and remote, newest first; Del takes one off the list;
-- the sessions saved under a name (`session save <name>`); the active one is marked `(open)`,
-  remote-backed sessions show `⇄ target:root`, F2 starts a rename, and Del opens the same permanent
-  deletion confirmation as `session delete`.
+Use Left and Right to filter by All, Running, Saved or Recent. Ctrl+F searches names and paths.
+Click to select, double-click or press Enter to open. F5 refreshes the list.
 
-**Sessions (Alt+I)** has four groups. **Open** contains Open local folder, the current host's
-folder action when connected, Connect to host and Recent and running. **Switch** contains previous,
-next and separate-window actions. **Saved sessions** contains New named session and Manage saved
-sessions. **Activity** contains Session manager, Jobs and alerts, and Connection center on Linux.
-Headings are not selectable. Previous and Next are dimmed with fewer than two workspaces. A
-secondary window shows only Return to main window and Session manager. The commands removed from
-this menu (`session running`, `sessions host`, `sessions new-host`, `sessions devices`) remain
-valid in Actions, slash commands and user bindings.
+- **n** creates a session. **Ctrl+S** starts Save As. **F2** renames the selected session.
+  In a form, Ctrl+S saves and Esc returns to the list.
+- **Ctrl+W** closes a running session. Delete on a saved session asks for confirmation.
+  Delete on a recent path only removes it from the list. Ctrl+P prunes missing paths.
+- **Ctrl+O** opens a local folder. **Ctrl+H** connects to a host. In an SSH workspace,
+  **Open folder on HOST…** in the File menu starts beside the current remote folder.
 
-Choose **Manage saved sessions…** for Save As, Rename, Delete and pruning missing workspaces.
+**Sessions (Alt+I)** also has Previous and Next, separate windows, terminal sessions,
+jobs, alerts and the Linux connection center. The old new-session and management
+mnemonics still open the corresponding views in the same dialog.
+
 Opening a local folder from a named session parks that named session unchanged and opens the
 folder in its automatic `folder-*` session. This also preserves a disconnected or connecting SSH
 reopen target.
@@ -1364,8 +1363,7 @@ previous results. Save with Ctrl+S to persist the new kernel.
 
 Put the executable on PATH or set `ROBOTOU_JX` to the absolute path of your JX
 binary. JX runs one REPL submission at a time. Finish multiline definitions in
-the same cell. Incomplete input resets the session. JX uses JavaScript syntax
-colors for editing. The actual program runs in JX.
+the same cell. Incomplete input resets the session. JX cells use the built-in JX highlighter. Only execution requires the JX runtime.
 
 | Task | Keys in cell view |
 | --- | --- |
@@ -1410,7 +1408,22 @@ mode `0600`. Robotou does not send it to SSH hosts.
 The plugin checks an idle session every five minutes. Unmount any manual F6 mount before disabling.
 Disabling the plugin or exiting stops keepalive. A valid session skips the scan next time.
 
-**Workspace mount.** On Linux, after sign-in, the plugin creates or reuses
+**Client transfers.** Use the buttons in the drive window or right-click a row.
+Press **u** to upload one local file into the open cloud folder. Press **d** to download
+the selected file or folder to this machine, even in an SSH workspace.
+Choose a local folder or type or paste a path. Enter opens the path. For downloads,
+choose **Download here**. Check the paths and press Enter again to confirm.
+Existing files are kept. Each transfer is limited to 256 MiB.
+Use Ctrl+F to filter by names starting with a shortcut letter. Esc clears the filter.
+
+Uploads run in the background and show bytes sent. Esc cancels the transfer.
+If no more bytes are sent for 90 seconds, the client stops the stalled upload.
+Refresh with F5 before trying again since Quark may already have accepted the file.
+
+**Workspace mount.** On Linux, press **F8** or click **Workspace mount**.
+Check the host and destination, select **Mount .drive read-write** and press Enter.
+F8 also offers to unmount. This choice applies to the current workspace connection.
+The plugin creates or reuses
 `Robotou/<workspace name>` in Quark and mounts it read-write at `.drive` in the
 active workspace. The rest of your workspace stays local. In SSH workspaces
 the mount is on the host. **Workspaces with the same directory name share files**.
@@ -1444,14 +1457,15 @@ Robotou checks the cloud listing after a write and never repeats a create
 request just because the new item has yet to appear. For an I/O error,
 check workspace notifications for the operation and the reason.
 
-Disable **Settings → Add-ons → Mount Quark Drive at .drive** or set
-`auto_mount = false` under `[addons.quark]` to use only the in-app drive.
+Automatic mounting is off by default. To mount on sign-in across workspaces, enable
+**Settings → Add-ons → Mount Quark Drive at .drive** or set
+`auto_mount = true` under `[addons.quark]`. Explicit settings are preserved.
 Changing workspaces or disabling the plugin detaches the automatic mount.
 Robotou leaves a nonempty directory or symlink alone. If mounting fails,
 fix the reported issue and press **F5** in the Quark file list to retry.
 F5 checks that the workspace can still open the directory and keeps a healthy
-mount attached. Toggle the setting off and on to refresh
-the snapshot after changes from outside the mount. Turn off the setting
+mount attached. Unmount and remount with F8 to refresh
+the snapshot after changes from outside the mount. Unmount
 before moving, renaming or removing the mounted root or its parent.
 
 **In-app access.** Local and SSH workspaces use the same drive on the client.
@@ -2724,6 +2738,7 @@ the LSP `languageId`.
 
 | Language | Default command | Robotou install |
 | --- | --- | --- |
+| JX | `robotou jx-lsp --stdio` | Built in for .jx files |
 | Rust | `rust-analyzer` | Pinned official release: Linux, macOS, Windows; x86-64 and Arm64 |
 | Python | `pyright-langserver --stdio` | npm: `pyright` |
 | TypeScript / JavaScript | `typescript-language-server --stdio` | npm: `typescript-language-server`, with `typescript` beside it for projects that have none |
@@ -2851,6 +2866,29 @@ you type a name, from its second letter. A completion that is a snippet (for exa
 `answer(${1:x})`) inserts its text with the first field selected: type over it, Tab goes to the
 next field and Shift+Tab back, and the last Tab (or Esc, or moving out of the field) ends it.
 Completion and parameter help pop up on the characters each server declares (`.`, `(`, …).
+
+### JX
+
+Open [main.jx](../examples/jx/main.jx) to start the embedded JX 0.16.0 server.
+Editing works offline. SSH workspaces use the remote Robotou executable. Update the
+host server too, or set `[lsp.jx]` with `command = ["jx", "lsp", "--stdio"]` for a host with JX.
+Set `enabled = false` to keep just the syntax highlighting.
+
+- Type `result.` for fields or `JSON.` for methods. Ctrl+Space requests suggestions.
+  Use arrows to select, Tab to accept and Esc to dismiss. Standard library completions can add imports.
+- Complete relative paths after `from "./` and exported names inside the import braces.
+  Unsaved buffers take precedence. Ctrl+B or Ctrl+click on `double(21)` opens `twice` in math.jx.
+  Ctrl+Q shows documentation. A call shows parameter hints.
+- Alt+F7 finds usages. F2 on an alias changes its local uses. F2 on the export updates
+  importing files while keeping explicit aliases. Review edited buffers before saving.
+  Dynamic properties and complex destructuring may not resolve.
+- Use the editor outline, diagnostics, quick fixes and `editor format` as for other languages.
+
+Reference search and rename also check unopened importers in the workspace.
+Discovery respects ignore files and skips hidden folders, vendor, target and node_modules.
+It checks up to 20,000 entries, 24 levels, 512 importers and 8 MiB of JX source, up to 1 MiB
+per file. Open additional callers before a large rename. Robotou applies remote edits together.
+If any file is missing from the local cache, open it and retry the rename.
 
 ## Debugging
 

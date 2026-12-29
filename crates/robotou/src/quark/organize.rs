@@ -151,19 +151,24 @@ impl Picker {
 }
 
 impl Picker {
+    pub(super) fn browsing(&self) -> bool {
+        self.actions.is_none()
+            && self.worker.is_none()
+            && self.local.is_none()
+            && self.workspace.is_none()
+            && self.document.is_none()
+            && self.naming.is_none()
+            && !self.qr_active()
+            && self.attached.is_none()
+            && self.error.is_none()
+            && self.confirm.is_none()
+            && self.deleting.is_none()
+            && self.history.is_none()
+            && self.move_to.is_none()
+    }
+
     pub(crate) fn open_actions(&mut self, index: usize) {
-        if self.actions.is_some()
-            || self.worker.is_some()
-            || self.document.is_some()
-            || self.naming.is_some()
-            || self.qr_active()
-            || self.attached.is_some()
-            || self.error.is_some()
-            || self.confirm.is_some()
-            || self.deleting.is_some()
-            || self.history.is_some()
-            || self.move_to.is_some()
-        {
+        if !self.browsing() {
             return;
         }
         if !self.matches.is_empty() && index >= self.matches.len() {
@@ -174,8 +179,19 @@ impl Picker {
     }
 
     pub(super) fn actions(&self) -> Vec<(&'static str, KeyEvent)> {
-        let mut rows = vec![("New folder…", KeyCode::F(7).into())];
-        if self.actions.is_some_and(|i| i < self.matches.len()) {
+        let mut rows = vec![
+            ("Upload from this machine", KeyCode::Char('u').into()),
+            ("New folder…", KeyCode::F(7).into()),
+        ];
+        if let Some(index) = self.actions.and_then(|i| self.matches.get(i)) {
+            rows.push(("Download to this machine", KeyCode::Char('d').into()));
+            rows.push((
+                "Copy to workspace",
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            ));
+            if self.entries[*index].dir {
+                rows.push(("mount folder", KeyCode::F(6).into()));
+            }
             rows.push(("Rename", KeyCode::F(2).into()));
             rows.push((
                 "Cut for move",
@@ -194,6 +210,7 @@ impl Picker {
         if !self.folder.is_empty() {
             rows.push(("parent", KeyCode::Backspace.into()));
         }
+        rows.push(("Workspace mount", KeyCode::F(8).into()));
         rows.push(("Cancel", KeyCode::Esc.into()));
         rows
     }

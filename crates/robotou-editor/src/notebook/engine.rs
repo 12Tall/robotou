@@ -34,7 +34,8 @@ impl Engine {
     pub(super) fn syntax(self) -> Language {
         match self {
             Self::Python => Language::Python,
-            Self::Node | Self::Jx => Language::JavaScript,
+            Self::Node => Language::JavaScript,
+            Self::Jx => Language::Jx,
         }
     }
     pub(super) fn choice(self) -> &'static str {

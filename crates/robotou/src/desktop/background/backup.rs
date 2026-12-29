@@ -51,7 +51,11 @@ impl Background {
         std::iter::once(self.settings.index)
             .chain(0..self.gallery.len() + RETIRED.len())
             .find(|&i| {
-                let id = picture(&self.gallery, i).sha256;
+                let pic = picture(&self.gallery, i);
+                if pic.imported() {
+                    return false;
+                }
+                let id = pic.sha256;
                 self.likes.count(id) > 0
                     && !self.likes.hidden(id)
                     && !self.likes.saved(id)

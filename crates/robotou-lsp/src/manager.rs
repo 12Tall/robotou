@@ -113,6 +113,7 @@ pub enum ServerState {
 /// One server, for `lsp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogState {
+    BuiltIn,
     Running,
     Found,
     /// The host has not answered a lookup for this language in this workspace.
@@ -689,6 +690,8 @@ impl LspManager {
                         .get(language)
                         .cloned()
                         .unwrap_or(CatalogState::Unchecked)
+                } else if self.config.built_in(language) {
+                    CatalogState::BuiltIn
                 } else if data.is_some_and(|data| {
                     crate::install::spec(language).is_some_and(|spec| {
                         crate::install::managed_executable(data, spec)
@@ -1003,7 +1006,20 @@ impl LspManager {
         let remote = self.remote.as_ref().and_then(|(root, spawner, installer)| {
             (*root == key.1).then(|| (Arc::clone(spawner), installer.clone()))
         });
-        if !server.command_overridden && remote.is_none() {
+        if self.config.built_in(&language) && remote.is_none() {
+            // Never search a workspace or PATH for our own executable.
+            match std::env::current_exe().and_then(|path| {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| io::ErrorKind::InvalidData.into())
+            }) {
+                Ok(program) => argv[0] = program,
+                Err(error) => {
+                    self.spawn_failed(key, &argv[0], error, false);
+                    return false;
+                }
+            }
+        } else if !server.command_overridden && remote.is_none() {
             if let Some(spec) = crate::install::spec(&language) {
                 let name = std::ffi::OsStr::new(&argv[0]);
                 let resolved = match crate::install::host_root() {

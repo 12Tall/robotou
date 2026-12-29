@@ -206,7 +206,7 @@ impl App {
         match item {
             StatusItem::Place if self.remote.workspace.is_some() => {
                 let items = vec![
-                    entry(tr("Switch workspace…").to_string(), "workspace.pick"),
+                    entry(tr("Manage sessions…").to_string(), "workspace.pick"),
                     entry(tr("SSH: connection status").to_string(), "ssh.status"),
                     #[cfg(target_os = "linux")]
                     entry(tr("Connection center").to_string(), "session.connections"),
@@ -218,7 +218,7 @@ impl App {
             }
             StatusItem::Place => {
                 let items = vec![
-                    entry(tr("Switch workspace…").to_string(), "workspace.pick"),
+                    entry(tr("Manage sessions…").to_string(), "workspace.pick"),
                     entry(tr("Open remote workspace…").to_string(), "remote.open"),
                     entry(tr("Connect to SSH host…").to_string(), "ssh.connect"),
                     #[cfg(target_os = "linux")]

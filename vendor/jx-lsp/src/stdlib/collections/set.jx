@@ -1,0 +1,10 @@
+// A private Map<T, bool> shares the collision, order and compaction rules.
+export class Set(_map: Map = Map()) {
+    size(): i32 => _map.size()
+    isEmpty(): bool => _map.isEmpty()
+    has(value: T): bool => _map.has(value)
+    add(value: T): bool => _map.set(value, true)
+    delete(value: T): bool => _map.delete(value)
+    values(): T[] => _map.keys()
+    clear(): i32 => _map.clear()
+}

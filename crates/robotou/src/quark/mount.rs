@@ -69,7 +69,12 @@ fn workspace_program() -> Vec<String> {
         r#"test -x /usr/bin/python3 || { printf '!PY3'; exit 1; }; "#,
         r#"printf PATH; helper /usr/bin/python3 -I -S -c "$1" "$bin" ;; "#,
         r#"'robotou 0.10.5-linux.'*) test "${release##*.}" -ge 13 2>/dev/null && "#,
-        r#"{ printf PATH; helper "$bin" __quark_workspace_v1; } ;; esac; printf '!VER'; exit 1"#,
+        r#"{ printf PATH; helper "$bin" __quark_workspace_v1; } ;; esac; "#,
+        // Development builds can implement the protocol before the package
+        // version changes. Unknown versions must explicitly advertise support.
+        r#"probe=$("$bin" --version --quark-workspace </dev/null 2>/dev/null) && "#,
+        r#"test "$probe" = __quark_workspace_v1 && { printf PATH; helper "$bin" __quark_workspace_v1; }; "#,
+        r#"printf '!VER'; exit 1"#,
     );
     let hash = if bytes.is_empty() {
         String::new()

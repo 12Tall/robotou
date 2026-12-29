@@ -1,0 +1,87 @@
+// Check integer ranges before treating any value as an octet. Malformed
+// input is a normal false result, including a truncated final sequence.
+export fn isValidUtf8(bytes: i32[]): bool {
+    let remaining = 0
+    let low = 0x80
+    let high = 0xBF
+    for i in 0..bytes.length {
+        const b = bytes[i]
+        if remaining > 0 {
+            if b < low { return false }
+            if b > high { return false }
+            remaining -= 1
+            low = 0x80
+            high = 0xBF
+            continue
+        }
+        if b < 0 { return false }
+        if b < 0x80 { continue }
+        if b < 0xC2 { return false }
+        if b > 0xF4 { return false }
+
+        // Only the first continuation byte needs special bounds. Exclude
+        // overlong encodings, surrogate code points and values above U+10FFFF.
+        remaining = b < 0xE0 ? 1 : (b < 0xF0 ? 2 : 3)
+        if b == 0xE0 { low = 0xA0 }
+        if b == 0xED { high = 0x9F }
+        if b == 0xF0 { low = 0x90 }
+        if b == 0xF4 { high = 0x8F }
+    }
+    return remaining == 0
+}
+
+export fn readU16BE(bytes: i32[], offset: i32): i32 {
+    return (u8(bytes[offset]) << 8) | u8(bytes[offset + 1])
+}
+
+export fn readU16LE(bytes: i32[], offset: i32): i32 {
+    return u8(bytes[offset]) | (u8(bytes[offset + 1]) << 8)
+}
+
+export fn readU32BE(bytes: i32[], offset: i32): i64 {
+    return (i64(readU16BE(bytes, offset)) << 16) | readU16BE(bytes, offset + 2)
+}
+
+export fn readU32LE(bytes: i32[], offset: i32): i64 {
+    return i64(readU16LE(bytes, offset)) | (i64(readU16LE(bytes, offset + 2)) << 16)
+}
+
+export fn toU16BE(value: i32): i32[] {
+    const n = u16(value)
+    return [n >> 8, n & 255]
+}
+
+export fn toU16LE(value: i32): i32[] {
+    const n = u16(value)
+    return [n & 255, n >> 8]
+}
+
+export fn toU32BE(value: i64): i32[] {
+    const n = u32(value)
+    return [u8(n >> 24), u8((n >> 16) & 255), u8((n >> 8) & 255), u8(n & 255)]
+}
+
+export fn toU32LE(value: i64): i32[] {
+    const n = u32(value)
+    return [u8(n & 255), u8((n >> 8) & 255), u8((n >> 16) & 255), u8(n >> 24)]
+}
+
+export fn readU64BE(bytes: i32[], offset: i32): u64 {
+    return (u64(readU32BE(bytes, offset)) << 32) | u64(readU32BE(bytes, offset + 4))
+}
+
+export fn readU64LE(bytes: i32[], offset: i32): u64 {
+    return u64(readU32LE(bytes, offset)) | (u64(readU32LE(bytes, offset + 4)) << 32)
+}
+
+export fn toU64BE(value: u64): i32[] {
+    const high = toU32BE(i64(value >> 32))
+    const low = toU32BE(i64(value & 4294967295))
+    return [high[0], high[1], high[2], high[3], low[0], low[1], low[2], low[3]]
+}
+
+export fn toU64LE(value: u64): i32[] {
+    const low = toU32LE(i64(value & 4294967295))
+    const high = toU32LE(i64(value >> 32))
+    return [low[0], low[1], low[2], low[3], high[0], high[1], high[2], high[3]]
+}

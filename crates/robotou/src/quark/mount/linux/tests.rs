@@ -915,7 +915,7 @@ fn quark_real_app_ssh_workspace() {
         }
     }
     super::super::TEST_CLOUD.store(true, Ordering::Release);
-    crate::addons::configure("[addons.quark]\nenabled = true\nauto_mount = true\n").unwrap();
+    crate::addons::configure("[addons.quark]\nenabled = true\n").unwrap();
     assert!(robotou_quark_addon::Client::local()
         .unwrap()
         .session_available());
@@ -944,6 +944,16 @@ fn quark_real_app_ssh_workspace() {
         );
         app.execute("remote.open", vec!["outage".into()]).unwrap();
         wait(&mut app, |app| app.remote.workspace.is_some());
+        // Only the explicit F8 confirmation may start this workspace mount.
+        use ratatui::crossterm::event::KeyCode;
+        let toggle = |app: &mut App| {
+            app.mode = crate::modes::Mode::Quark(Box::default());
+            for code in [KeyCode::F(8), KeyCode::Down, KeyCode::Enter, KeyCode::Esc] {
+                app.handle_key(code.into());
+            }
+        };
+        assert!(!point.exists() && !crate::addons::quark_workspace_enabled());
+        toggle(&mut app);
         wait(&mut app, |app| {
             app.quark_drive_title()
                 .contains(crate::quark::tr("Mounted"))
@@ -989,6 +999,14 @@ fn quark_real_app_ssh_workspace() {
                 .contains(crate::quark::tr("Mounted"))
         });
         assert_eq!(fs::read(point.join("note.txt")).unwrap(), b"drive-ok");
+        toggle(&mut app);
+        wait(&mut app, |_| fs::symlink_metadata(&point).is_err());
+        // Explicit profile opt-in still supports automatic mount and reconnect.
+        crate::addons::configure("[addons.quark]\nenabled = true\nauto_mount = true\n").unwrap();
+        wait(&mut app, |app| {
+            app.quark_drive_title()
+                .contains(crate::quark::tr("Mounted"))
+        });
         crate::addons::set_runtime_enabled("quark", false).unwrap();
         wait(&mut app, |_| fs::symlink_metadata(&point).is_err());
         crate::addons::set_runtime_enabled("quark", true).unwrap();

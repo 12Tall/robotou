@@ -79,6 +79,7 @@ pub(crate) struct PreparedWorkspaceEdit {
 
 /// The editor pane: a list of open buffers, one of them active.
 pub struct EditorPane {
+    workspace_key: String,
     /// An embedding pane owns a single draft, so no file-tab controls are shown.
     embedded: bool,
     buffers: Vec<Buffer>,
@@ -167,10 +168,16 @@ impl EditorPane {
         Self::with_clipboard(Clipboard::new())
     }
 
+    /// Display the workspace picker binding for the active keymap.
+    pub fn set_workspace_key(&mut self, key: String) {
+        self.workspace_key = key;
+    }
+
     /// An editor with no file open and the given clipboard.
     fn with_clipboard(clipboard: Clipboard) -> Self {
         let (mark_tx, mark_rx) = channel();
         EditorPane {
+            workspace_key: String::new(),
             embedded: false,
             buffers: Vec::new(),
             visual_edits: Default::default(),
@@ -1548,7 +1555,7 @@ impl Pane for EditorPane {
         scrollbars: &mut Vec<robotou_core::ScrollbarRegion>,
     ) {
         if self.buffers.get(self.active).is_none() {
-            view::welcome(area, screen);
+            view::welcome(area, screen, &self.workspace_key);
             return;
         }
         // Row 0 is the tab strip; the bars and the text are below it.

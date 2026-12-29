@@ -14,6 +14,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$output" "$work/$name/assets/icon"
 cp "$binary" "$work/$name/robotou"
+mkdir -p "$work/$name/vendor/jx-lsp" "$work/$name/examples/jx"
+cp "$root/vendor/jx-lsp/LICENSE" "$work/$name/vendor/jx-lsp/"
+cp "$root/examples/jx/"*.jx "$work/$name/examples/jx/"
 cp "$root/README.md" "$root/README.zh-CN.md" "$work/$name/"
 cp "$root/assets/icon/robotou.png" "$work/$name/assets/icon/"
 mkdir -p "$work/$name/assets/workspace"

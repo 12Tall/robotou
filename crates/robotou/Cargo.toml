@@ -15,6 +15,7 @@ name = "robotou"
 path = "src/main.rs"
 
 [dependencies]
+jx-lsp.workspace = true
 flate2 = { workspace = true, optional = true }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 latex2mathml = "0.2.3"

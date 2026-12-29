@@ -1,0 +1,90 @@
+// Only the prefix [0, _count) is visible. The rest is ready for reuse.
+export class Vector(_items: T[] = [], _count: i32 = 0) {
+    size(): i32 => _count
+    isEmpty(): bool => _count == 0
+    capacity(): i32 => _items.length
+
+    reserve(minimum: i32): i32 {
+        while _items.length < minimum { _items.push(EMPTY_SLOT) }
+        return _items.length
+    }
+
+    shrinkToFit(): i32 {
+        if _count < _items.length { _items = values() }
+        return _count
+    }
+
+    // Use the ordinary array bounds check even within the reserved tail.
+    _index(index: i32): i32 => index < _count ? index : -1
+    get(index: i32): T => _items[_index(index)]
+    getOr(index: i32, fallback: T): T {
+        if index < 0 { return fallback }
+        return index < _count ? _items[index] : fallback
+    }
+
+    set(index: i32, value: T): T {
+        const previous = get(index)
+        _items[index] = value
+        return previous
+    }
+
+    push(value: T): i32 {
+        if _count == _items.length {
+            _items.push(value)
+        } else {
+            _items[_count] = value
+        }
+        _count += 1
+        return _count
+    }
+
+    pop(): T {
+        const last = get(_count - 1)
+        _count -= 1
+        _items[_count] = EMPTY_SLOT
+        return last
+    }
+
+    popOr(fallback: T): T => isEmpty() ? fallback : pop()
+
+    insert(index: i32, value: T): i32 {
+        if index == _count { return push(value) }
+        // Validate the position before growing the vector.
+        const displaced = get(index)
+        push(displaced)
+        let i = _count - 1
+        while i > index {
+            _items[i] = _items[i - 1]
+            i -= 1
+        }
+        _items[index] = value
+        return _count
+    }
+
+    remove(index: i32): T {
+        const previous = get(index)
+        for i in (index + 1).._count { _items[i - 1] = _items[i] }
+        pop()
+        return previous
+    }
+
+    swapRemove(index: i32): T {
+        const previous = get(index)
+        const last = pop()
+        if index < _count { _items[index] = last }
+        return previous
+    }
+
+    values(): T[] {
+        const result: T[] = []
+        for i in 0.._count { result.push(_items[i]) }
+        return result
+    }
+
+    clear(): i32 {
+        const count = _count
+        for i in 0.._count { _items[i] = EMPTY_SLOT }
+        _count = 0
+        return count
+    }
+}

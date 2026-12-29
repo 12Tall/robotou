@@ -875,4 +875,5 @@ impl Filesystem for View {
 }
 
 #[cfg(test)]
+#[path = "linux/tests.rs"]
 mod tests;

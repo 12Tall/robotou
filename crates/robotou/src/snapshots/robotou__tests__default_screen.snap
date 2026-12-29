@@ -10,7 +10,7 @@ expression: value
 " │   ⚑ .gitignore          │ Start                             ( o-o )                              "
 " │   🗎 README.md           │   Open local folder…              d[=|=]b                              "
 "                           │   Connect to host…                 \___/                               "
-"                           │   Recent workspaces…      Alt+O      V                                 "
+"                           │   Manage sessions…        Alt+O      V                                 "
 "                           │                                                                        "
 "                           │ Alt+N          search files, actions                                   "
 "                           │ Alt+A          all actions                                             "

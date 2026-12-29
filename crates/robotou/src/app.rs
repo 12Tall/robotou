@@ -1906,6 +1906,11 @@ impl App {
         }
         self.recommendations.interrupt_review();
         self.changed = true;
+        if let Mode::Workspaces(state) = &mut self.mode {
+            state.insert(text);
+            self.overlay_scrollbar_content.changed();
+            return;
+        }
         if let Mode::Lsp(state) = &mut self.mode {
             state.insert(text);
             self.overlay_scrollbar_content.changed();
@@ -3814,21 +3819,12 @@ impl App {
                     self.workspace_open(&crate::workspaces::expand(&text));
                 }
             }
-            "session.save_prompt" => {
-                self.run_command("cmdline.prefill", vec!["session save ".into()]);
-            }
-            "session.new_prompt" => {
-                self.run_command("cmdline.prefill", vec!["session new ".into()]);
-            }
-            "session.rename_prompt" => {
-                self.run_command(
-                    "cmdline.prefill",
-                    vec![format!("session rename {} ", self.session_name)],
-                );
-            }
-            "session.delete_prompt" => {
-                self.restore_workspace_picker(true, String::new(), 0);
-            }
+            "session.save_prompt"
+            | "session.new_prompt"
+            | "session.rename_prompt"
+            | "session.delete_prompt"
+            | "session.manage"
+            | "session.running" => self.open_session_manager(id),
             "menu.main" => self.open_main_menu((0, 1)),
             "vault.forget" => {
                 let keyring = robotou_vault::Keyring::shared();
@@ -4032,8 +4028,6 @@ impl App {
             }
             #[cfg(any(target_os = "linux", windows))]
             "session.popout" => self.toggle_project_window()?,
-            "session.manage" => self.management_menu(),
-            "session.running" => self.running_menu(false),
             "session.activity" => self.running_menu(true),
             #[cfg(any(target_os = "linux", windows))]
             "session.recover" | "session.discard_drafts" => {
@@ -4044,6 +4038,11 @@ impl App {
                 if let Some(slot) = args.first().and_then(|id| id.parse().ok()) {
                     self.request_slot(slot, args.get(1).map(String::as_str));
                 }
+            }
+            "session.new" | "session.rename" | "session.delete" | "session.load"
+                if args.is_empty() =>
+            {
+                self.open_session_manager(id)
             }
             "session.load" => {
                 let name = args.first().context(t!("usage: session load <session>"))?;
@@ -5520,13 +5519,13 @@ fn build_registry() -> CommandRegistry {
             .args("<session>"),
         CommandSpec::new("session.new", "New session")
             .slash("session new")
-            .args("<session>"),
+            .args("[session]"),
         CommandSpec::new("session.rename", "Rename session")
             .slash("session rename")
-            .args("<old> <new>"),
+            .args("[old new]"),
         CommandSpec::new("session.delete", "Delete session")
             .slash("session delete")
-            .args("<session>"),
+            .args("[session]"),
         CommandSpec::new("workspace.prune", "Workspaces: remove missing folders")
             .slash("workspace prune"),
         CommandSpec::new(

@@ -24,6 +24,10 @@ pub(super) struct Picture<'a> {
 }
 
 impl Picture<'_> {
+    pub(super) fn imported(&self) -> bool {
+        self.path == "local"
+    }
+
     pub(super) fn is_wallpaper(&self) -> bool {
         super::minimal::key(self.path).as_deref() == Some(self.sha256)
     }

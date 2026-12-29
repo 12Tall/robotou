@@ -249,6 +249,17 @@ impl App {
                     }
                 }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if matches!(self.mode, Mode::Workspaces(_)) =>
+                {
+                    if let Mode::Workspaces(st) = &mut self.mode {
+                        st.choose(if ev.kind == MouseEventKind::ScrollUp {
+                            st.selected.saturating_sub(1)
+                        } else {
+                            st.selected + 1
+                        });
+                    }
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                     if matches!(self.mode, Mode::Lsp(_)) =>
                 {
                     if let Mode::Lsp(state) = &mut self.mode {
@@ -287,7 +298,11 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if matches!(
                         self.mode,
-                        Mode::Quark(_) | Mode::Devices(_) | Mode::HostSessions(_) | Mode::Usb(_)
+                        Mode::Quark(_)
+                            | Mode::Devices(_)
+                            | Mode::HostSessions(_)
+                            | Mode::Usb(_)
+                            | Mode::Workspaces(_)
                     ) {
                         self.register_click(ev.column, ev.row, now);
                     }
@@ -994,7 +1009,7 @@ impl App {
             Mode::Lsp(state) => state.choose(wanted),
             Mode::Usb(state) => state.choose(wanted),
             Mode::Workspaces(state) => {
-                state.selected = wanted.min(state.matches().len().saturating_sub(1));
+                state.choose(wanted);
             }
             Mode::HostPicker(state) => {
                 state.selected = wanted.min(state.rows().len().saturating_sub(1));
@@ -1015,8 +1030,20 @@ impl App {
     /// A click while a picker is open closes it; one on a row picks that row.
     fn click_in_overlay(&mut self, ev: MouseEvent) {
         let area = ui::popup_area(self.screen);
-        if matches!(&self.mode, Mode::Quark(state) if state.qr_active()) {
-            return;
+        if let Mode::Quark(state) = &self.mode {
+            if state.qr_active() {
+                return;
+            }
+            if let Some((_, _, key)) = state
+                .toolbar(area)
+                .into_iter()
+                .find(|(rect, _, _)| contains(*rect, ev.column, ev.row))
+            {
+                if self.clicks == 1 {
+                    self.handle_quark_key(key);
+                }
+                return;
+            }
         }
         match std::mem::take(&mut self.mode) {
             Mode::HostSessions(state) if state.busy() => self.mode = Mode::HostSessions(state),
@@ -1103,20 +1130,7 @@ impl App {
                     self.handle_usb_key(ratatui::crossterm::event::KeyCode::Enter.into());
                 }
             }
-            Mode::Workspaces(state) => {
-                let matches = state.matches();
-                let row = ui::popup_row_at(area, state.selected, matches.len(), ev.column, ev.row);
-                if let Some(i) = row {
-                    let mut state = state;
-                    state.selected = i;
-                    self.mode = Mode::Workspaces(state);
-                    self.handle_workspace_picker_key(
-                        ratatui::crossterm::event::KeyCode::Enter.into(),
-                    );
-                } else if state.deleting_sessions {
-                    self.management_menu();
-                }
-            }
+            Mode::Workspaces(state) => self.manager_click(state, ev.column, ev.row, self.clicks),
             Mode::HostPicker(state) => {
                 let rows = state.rows();
                 let row = ui::popup_row_at(area, state.selected, rows.len(), ev.column, ev.row);

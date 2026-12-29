@@ -4087,9 +4087,9 @@ fn open_local_folder_in_a_remote_workspace_starts_beside_the_local_root() {
         .iter()
         .map(crate::workspaces::Choice::label)
         .collect();
-    assert_eq!(labels[0], "🗀 Open local folder…");
-    assert_eq!(labels[1], "⇄ Open folder on dev…");
-    assert_eq!(labels[2], "⇄ Connect to host…");
+    assert!(!labels.is_empty());
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert_eq!(cmdline_text(&app), format!("workspace open {parent}"));
 }
 
 #[test]
@@ -4135,8 +4135,6 @@ fn ssh_workspace_keeps_v0105_file_and_sessions_menu_letters_stable() {
                 ("session.activity", "w"),
                 #[cfg(target_os = "linux")]
                 ("session.connections", "c"),
-                ("session.new_prompt", "e"),
-                ("session.manage", "m"),
                 ("sessions.open", "i"),
             ][..],
         ),
@@ -4145,6 +4143,11 @@ fn ssh_workspace_keeps_v0105_file_and_sessions_menu_letters_stable() {
             assert_eq!(key(&mut plain, menu, command), *letter, "plain {command}");
             assert_eq!(key(&mut ssh, menu, command), *letter, "SSH {command}");
         }
+    }
+    for letter in ['e', 'm'] {
+        ssh.open_menu(6);
+        ssh.handle_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE));
+        assert!(matches!(ssh.mode, Mode::Workspaces(_)));
     }
     let host = key(&mut ssh, 0, "workspace.open_prompt");
     assert!(!host.is_empty());

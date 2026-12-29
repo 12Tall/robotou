@@ -10,7 +10,7 @@ expression: value
 " │   ⚑ .gi│ Enter runs what is typed                                                     │          "
 " │   🗎 REA└ Enter run · Tab fill in · ? help · Esc close ────────────────────────────────┘          "
 "                           │   Connect to host…                                                     "
-"                           │   Recent workspaces…      Alt+O                                        "
+"                           │   Manage sessions…        Alt+O                                        "
 "                           │                                                                        "
 "                           │ Alt+N          search files, actions                                   "
 "                           │ Alt+A          all actions                                             "

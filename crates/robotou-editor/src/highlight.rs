@@ -52,6 +52,7 @@ pub enum Language {
     Markdown,
     /// JavaScript, JSX included.
     JavaScript,
+    Jx,
     TypeScript,
     Tsx,
     /// HTML, with the JavaScript and CSS of its `<script>` and `<style>` elements.
@@ -108,6 +109,7 @@ impl Language {
             "toml" => Some(Language::Toml),
             "sh" | "bash" => Some(Language::Bash),
             "md" | "markdown" => Some(Language::Markdown),
+            "jx" => Some(Language::Jx),
             "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "ts" | "mts" | "cts" => Some(Language::TypeScript),
             "tsx" => Some(Language::Tsx),
@@ -135,6 +137,7 @@ impl Language {
             Language::Toml => "toml",
             Language::Bash => "bash",
             Language::Markdown => "markdown",
+            Language::Jx => "jx",
             Language::JavaScript => "javascript",
             Language::TypeScript => "typescript",
             Language::Tsx => "tsx",
@@ -281,7 +284,7 @@ fn grammar(lang: Language) -> Option<(tree_sitter::Language, String, &'static st
             tree_sitter_c_sharp::HIGHLIGHTS_QUERY.into(),
             "",
         ),
-        Language::Diff | Language::Sql => return None,
+        Language::Diff | Language::Sql | Language::Jx => return None,
     })
 }
 
@@ -305,6 +308,17 @@ pub fn highlight(lang: Language, text: &str) -> Vec<Span> {
         return Vec::new();
     }
     match lang {
+        Language::Jx => {
+            // Same legend as textDocument/semanticTokens, even before the server starts.
+            const JX: [&str; 9] = [
+                "keyword", "type", "function", "variable", "property", "string", "number",
+                "comment", "operator",
+            ];
+            return jx_lsp::spans(text)
+                .into_iter()
+                .map(|(start, end, kind)| (start..end, JX[kind as usize]))
+                .collect();
+        }
         Language::Diff => return diff_spans(text),
         Language::Sql => return sql_spans(text),
         _ => {}
@@ -658,6 +672,23 @@ mod tests {
 
     fn has(spans: &[(String, &'static str)], text: &str, capture: &str) -> bool {
         spans.iter().any(|(t, c)| t == text && *c == capture)
+    }
+
+    #[test]
+    fn jx_highlights_native_types_and_utf8_ranges() {
+        let source = "export fn twice(n:i32):i32 => n + 2 // 中文🙂";
+        assert_eq!(Language::from_path(Path::new("app.jx")), Some(Language::Jx));
+        let tokens = text_of(&highlight(Language::Jx, source), source);
+        for (word, kind) in [
+            ("export", "keyword"),
+            ("fn", "keyword"),
+            ("twice", "function"),
+            ("i32", "type"),
+            ("2", "number"),
+            ("// 中文🙂", "comment"),
+        ] {
+            assert!(tokens.contains(&(word.to_owned(), kind)), "{tokens:?}");
+        }
     }
 
     #[test]

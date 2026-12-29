@@ -1918,7 +1918,7 @@ mod tests {
         };
         assert_eq!(menu.question.as_deref(), Some("Workspace"));
         assert!(menu.area(app.screen).bottom() <= status_top);
-        assert!(menu.items.iter().any(|i| i.label == "Switch workspace…"));
+        assert!(menu.items.iter().any(|i| i.label == "Manage sessions…"));
         assert!(menu
             .items
             .iter()

@@ -643,6 +643,9 @@ fn server_lsp_installer(
             let link = Arc::clone(&link);
             let root = root.to_string();
             Arc::new(move |language, command, private| {
+                if private && language == "jx" {
+                    return Ok(info.tools.get("robotou-jx-lsp").cloned());
+                }
                 robotou_remote::lsp_install::resolve_on_host(
                     &link, &root, language, command, private,
                 )

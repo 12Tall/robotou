@@ -51,6 +51,7 @@ impl LspConfig {
     /// The default servers from the language-server table.
     pub fn defaults() -> LspConfig {
         let table: &[(&str, &[&str])] = &[
+            ("jx", &["robotou", "jx-lsp", "--stdio"]),
             ("rust", &["rust-analyzer"]),
             ("python", &["pyright-langserver", "--stdio"]),
             ("typescript", &["typescript-language-server", "--stdio"]),
@@ -96,7 +97,7 @@ impl LspConfig {
                     ServerConfig {
                         command: words(command),
                         enabled: true,
-                        install: true,
+                        install: *language != "jx",
                         command_overridden: false,
                     },
                 )
@@ -196,6 +197,14 @@ impl LspConfig {
         self.servers
             .iter()
             .map(|(language, server)| (language.as_str(), server.command.as_slice()))
+    }
+
+    pub(crate) fn built_in(&self, language: &str) -> bool {
+        language == "jx"
+            && self
+                .servers
+                .get(language)
+                .is_some_and(|s| !s.command_overridden)
     }
 
     /// The missing-server install policy.
@@ -386,6 +395,21 @@ mod tests {
         assert!(LspConfig::from_toml("lsp = 3").is_err());
         assert!(LspConfig::from_toml("not = [valid").is_err());
         assert!(LspConfig::from_toml("").is_ok());
+    }
+
+    #[test]
+    fn jx_is_embedded_unless_disabled_or_overridden() {
+        let defaults = LspConfig::defaults();
+        assert_eq!(language_id_for_path(Path::new("main.jx")), Some("jx"));
+        assert!(defaults.built_in("jx"));
+        let server = defaults.server("jx").unwrap();
+        assert_eq!(server.command, ["robotou", "jx-lsp", "--stdio"]);
+        assert!(!server.install);
+        let custom = LspConfig::from_toml("[lsp.jx]\ncommand = ['jx', 'lsp']").unwrap();
+        assert!(!custom.built_in("jx"));
+        assert_eq!(custom.server("jx").unwrap().command, ["jx", "lsp"]);
+        let off = LspConfig::from_toml("[lsp.jx]\nenabled = false").unwrap();
+        assert!(off.server("jx").is_none());
     }
 
     #[test]

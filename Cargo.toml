@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["vendor/jx-lsp"]
 
 [workspace.package]
-version = "0.10.5-linux.20"
+version = "0.10.5-linux.21"
 edition = "2021"
 
 [workspace.dependencies]
+jx-lsp = { path = "vendor/jx-lsp" }
 libc = "0.2"
 ratatui = "0.30"
 serde = { version = "1", features = ["derive"] }

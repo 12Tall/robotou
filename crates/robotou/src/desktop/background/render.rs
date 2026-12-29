@@ -30,10 +30,15 @@ pub(super) fn thumbnail(pic: &Picture, w: u32, h: u32) -> Vec<u32> {
     let (iw, ih) = source.dimensions();
     let (center, flip) = (pic.center, pic.flip);
     let ratio = (iw as f32 / w as f32).min(ih as f32 / h as f32);
-    let cw = (w as f32 * ratio) as u32;
-    let ch = (h as f32 * ratio) as u32;
+    let cw = ((w as f32 * ratio) as u32).max(1);
+    let ch = ((h as f32 * ratio) as u32).max(1);
     let x = (center * iw as f32 - cw as f32 / 2.).clamp(0., iw.saturating_sub(cw) as f32) as u32;
-    let view = imageops::crop_imm(&source, x, 0, cw.min(iw), ch.min(ih));
+    let y = if pic.imported() {
+        ih.saturating_sub(ch) / 2
+    } else {
+        0
+    };
+    let view = imageops::crop_imm(&source, x, y, cw.min(iw), ch.min(ih));
     let mut out = imageops::resize(&*view, w, h, imageops::FilterType::Triangle);
     if flip {
         imageops::flip_horizontal_in_place(&mut out);
@@ -79,12 +84,17 @@ pub(super) fn compose(key: Frame, pic: &Picture, img: &RgbaImage) -> Vec<u32> {
         })
         .collect();
     for (y, row) in out.chunks_exact_mut(key.width).enumerate() {
-        let v = y as f32 / height;
+        let row_y = if pic.imported() {
+            y as f32 + (height - h).max(0.) / 2.
+        } else {
+            y as f32
+        };
+        let v = row_y / height;
         if v >= 1. {
             break;
         }
         let fade = ((1. - v) * 6.).clamp(0., 1.);
-        let sy = ((y as f32 * scale) as u32).min(src.height() - 1);
+        let sy = ((row_y * scale) as u32).min(src.height() - 1);
         for (pixel, &(sx, alpha)) in row.iter_mut().zip(&columns) {
             if alpha == 0. || sx < 0 || sx as u32 >= src.width() {
                 continue;

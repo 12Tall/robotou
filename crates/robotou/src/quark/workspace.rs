@@ -1,4 +1,4 @@
-//! Automatic workspace mount, independent of the manual F6 mount.
+//! Optional workspace mount, independent of the manual F6 mount.
 use super::*;
 use std::path::{Component, Path};
 
@@ -145,8 +145,79 @@ pub(super) fn check_mount(client: Option<&robotou_server::Client>, root: &Path) 
     Ok(())
 }
 
+pub(super) struct Prompt {
+    target: Target,
+    enable: bool,
+    pub selected: usize,
+}
+
+impl Prompt {
+    pub fn header(&self) -> String {
+        self.target.location()
+    }
+
+    pub fn rows(&self) -> Vec<String> {
+        let action = if self.enable {
+            tr("Mount .drive read-write")
+        } else {
+            tr("Unmount .drive")
+        };
+        let mut rows = vec![tr("Cancel").into(), action.into()];
+        if let Ok(folder) = name(self.target.workspace_root()) {
+            rows.push(format!("quark:/Robotou/{folder}"));
+        }
+        if self.enable {
+            rows.push(tr("Same-name workspaces share files.").into());
+        }
+        rows
+    }
+}
+
+impl Picker {
+    pub(super) fn workspace_prompt(&mut self, app: &App) {
+        let target = Target::workspace(app);
+        if !target.same_workspace(app) || name(target.workspace_root()).is_err() {
+            self.error = Some(Error::Destination);
+            return;
+        }
+        self.workspace = Some(Prompt {
+            target,
+            enable: !app.quark_workspace.enabled(),
+            selected: 0,
+        });
+    }
+
+    pub(super) fn workspace_key(&mut self, key: KeyEvent, app: &mut App) {
+        match key.code {
+            KeyCode::Up | KeyCode::Home | KeyCode::BackTab => self.choose(0),
+            KeyCode::Down | KeyCode::End | KeyCode::Tab => self.choose(1),
+            KeyCode::Enter | KeyCode::Esc if key.kind == KeyEventKind::Press => {
+                let prompt = self.workspace.take().unwrap();
+                if key.code == KeyCode::Esc || prompt.selected == 0 {
+                    return;
+                }
+                if !prompt.target.same_workspace(app) || prompt.target.root != app.files_root() {
+                    self.error = Some(Error::Destination);
+                    return;
+                }
+                if !prompt.enable {
+                    app.detach_workspace_drive();
+                }
+                let drive = &mut app.quark_workspace;
+                drive.choice = (prompt.enable != crate::addons::quark_workspace_enabled())
+                    .then_some((prompt.target, prompt.enable));
+                drive.refresh_mount();
+                drive.next_check = None;
+            }
+            _ => (),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WorkspaceDrive {
+    // An explicit choice is scoped to the confirmed workspace and SSH link.
+    choice: Option<(Target, bool)>,
     active: Option<mount::Mount>,
     checking: Option<Receiver<Result<()>>>,
     recheck: bool,
@@ -170,7 +241,7 @@ impl App {
                 tr(".drive failed · F5 to retry"),
                 target.location()
             )
-        } else if !crate::addons::quark_workspace_enabled() {
+        } else if !drive.enabled() {
             tr(".drive disabled").to_owned()
         } else {
             tr(".drive not mounted").to_owned()
@@ -204,7 +275,8 @@ impl App {
     }
 
     fn detach_workspace_drive(&mut self) -> bool {
-        let previous = std::mem::take(&mut self.quark_workspace);
+        let mut previous = std::mem::take(&mut self.quark_workspace);
+        self.quark_workspace.choice = previous.choice.take();
         let Some(active) = previous.active else {
             return previous.failed.is_some();
         };
@@ -221,10 +293,23 @@ impl App {
     }
 
     pub(crate) fn poll_workspace_drive(&mut self) -> bool {
-        let enabled = cfg!(target_os = "linux")
-            && crate::addons::quark_workspace_enabled()
-            && crate::addons::is_enabled("quark");
-        if !enabled
+        if self
+            .quark_workspace
+            .choice
+            .as_ref()
+            .is_some_and(|(target, on)| {
+                *on == crate::addons::quark_workspace_enabled()
+                    || !target.same_workspace(self)
+                    || target.root != self.files_root()
+            })
+        {
+            self.quark_workspace.choice = None;
+        }
+        if self.quark_workspace.enabled() && !crate::addons::is_enabled("quark") {
+            self.quark_workspace.choice = None;
+            return self.detach_workspace_drive();
+        }
+        if !self.quark_workspace.enabled()
             || self.remote.opening_outstanding()
             || !robotou_quark_addon::Client::local().is_ok_and(|c| c.session_available())
         {
@@ -314,6 +399,14 @@ impl App {
 }
 
 impl WorkspaceDrive {
+    fn enabled(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self
+                .choice
+                .as_ref()
+                .map_or_else(crate::addons::quark_workspace_enabled, |(_, on)| *on)
+    }
+
     pub(super) fn refresh_mount(&mut self) {
         if self.active.as_ref().is_some_and(|m| m.ready) && self.checking.is_none() {
             self.recheck = true;
@@ -375,5 +468,31 @@ mod tests {
         assert_eq!(check_mount(None, work.path()), Err(Error::MountInvisible));
         std::fs::create_dir(work.path().join(".drive")).unwrap();
         assert_eq!(check_mount(None, work.path()), Err(Error::MountInvisible));
+    }
+
+    #[test]
+    fn workspace_prompt_requires_confirmation_and_does_not_follow_a_new_ssh_link() {
+        let mut app = crate::remote_tests::quark_workspace();
+        crate::addons::configure("[addons.quark]\nauto_mount=false").unwrap();
+        let mut picker = Picker::default();
+        picker.key(KeyCode::F(8).into(), &mut app);
+        assert!(picker.header().contains("SSH") && picker.header().contains(".drive"));
+        assert_eq!(picker.rows()[0], tr("Cancel"));
+        picker.key(KeyCode::Enter.into(), &mut app);
+        assert!(!app.quark_workspace.enabled());
+        picker.key(KeyCode::F(8).into(), &mut app);
+        assert_eq!(picker.setup_click(1, 2), Some(false));
+        assert_eq!(picker.setup_click(1, 1), Some(true));
+        picker.key(KeyCode::Enter.into(), &mut app);
+        assert!(app.quark_workspace.enabled());
+        assert!(!crate::addons::quark_workspace_enabled());
+        picker.key(KeyCode::F(8).into(), &mut app);
+        assert_eq!(picker.rows()[1], tr("Unmount .drive"));
+        picker.key(KeyCode::Down.into(), &mut app);
+        app.workspace_generation += 1;
+        picker.key(KeyCode::Enter.into(), &mut app);
+        assert_eq!(picker.error, Some(Error::Destination));
+        app.poll_workspace_drive();
+        assert!(!app.quark_workspace.enabled());
     }
 }

@@ -1,0 +1,120 @@
+// Bucket heads and chain links index the insertion-ordered arrays.
+// -1 ends a chain. -2 marks a deleted row, never linked into a bucket.
+export class Map(_keys: K[] = [], _values: V[] = [], _heads: i32[] = [], _next: i32[] = [], _count: i32 = 0) {
+    size(): i32 => _count
+    isEmpty(): bool => _count == 0
+    _bucket(key: K): i32 => hashKey(key) & (_heads.length - 1)
+
+    _find(key: K): i32 {
+        if _count == 0 { return -1 }
+        let i = _heads[_bucket(key)]
+        while i >= 0 {
+            if _keys[i] == key { return i }
+            i = _next[i]
+        }
+        return -1
+    }
+
+    has(key: K): bool => _find(key) >= 0
+    get(key: K): V => _values[_find(key)]
+
+    getOr(key: K, fallback: V): V {
+        const i = _find(key)
+        return i < 0 ? fallback : _values[i]
+    }
+
+    _append(key: K, value: V): bool {
+        const bucket = _bucket(key)
+        const index = _keys.length
+        _keys.push(key)
+        _values.push(value)
+        _next.push(_heads[bucket])
+        _heads[bucket] = index
+        _count += 1
+        return true
+    }
+
+    // Rebuild in row order so a collision never changes iteration order.
+    _rebuild(capacity: i32): i32 {
+        const keys = _keys
+        const values = _values
+        const links = _next
+        clear()
+        for i in 0..capacity { _heads.push(-1) }
+        for i in 0..keys.length {
+            if links[i] != -2 { _append(keys[i], values[i]) }
+        }
+        return _count
+    }
+
+    set(key: K, value: V): bool {
+        const i = _find(key)
+        if i >= 0 {
+            _values[i] = value
+            return false
+        }
+        if _heads.length == 0 {
+            _rebuild(8)
+        } else if _count >= _heads.length {
+            _rebuild(_heads.length * 2)
+        }
+        return _append(key, value)
+    }
+
+    delete(key: K): bool {
+        if _count == 0 { return false }
+        const bucket = _bucket(key)
+        let i = _heads[bucket]
+        let previous = -1
+        while i >= 0 {
+            if _keys[i] == key {
+                if previous < 0 {
+                    _heads[bucket] = _next[i]
+                } else {
+                    _next[previous] = _next[i]
+                }
+                _next[i] = -2
+                _keys[i] = EMPTY_SLOT
+                _values[i] = EMPTY_VALUE
+                _count -= 1
+                if _count == 0 {
+                    clear()
+                } else if _keys.length - _count > _count {
+                    let capacity = 8
+                    while capacity < _count { capacity *= 2 }
+                    _rebuild(capacity)
+                }
+                return true
+            }
+            previous = i
+            i = _next[i]
+        }
+        return false
+    }
+
+    keys(): K[] {
+        const result: K[] = []
+        for i in 0.._keys.length {
+            if _next[i] != -2 { result.push(_keys[i]) }
+        }
+        return result
+    }
+
+    values(): V[] {
+        const result: V[] = []
+        for i in 0.._values.length {
+            if _next[i] != -2 { result.push(_values[i]) }
+        }
+        return result
+    }
+
+    clear(): i32 {
+        const count = _count
+        _keys = []
+        _values = []
+        _heads = []
+        _next = []
+        _count = 0
+        return count
+    }
+}

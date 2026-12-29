@@ -4,6 +4,7 @@ mod drive;
 mod editor;
 pub(crate) mod files;
 mod history;
+mod local;
 mod organize;
 mod web_qr;
 pub(crate) mod workspace;
@@ -221,6 +222,9 @@ fn folder_path(folder: &Folder) -> String {
 }
 
 enum Task {
+    LocalList(PathBuf, bool),
+    Upload(Folder, PathBuf),
+    Download(Entry, PathBuf),
     Qr(Option<String>),
     Path(String),
     Edit(Entry),
@@ -236,6 +240,9 @@ enum Task {
     Move(organize::Clip, Folder),
 }
 enum Response {
+    LocalList(PathBuf, Option<Vec<String>>),
+    Progress(u64, u64),
+    Downloaded(PathBuf),
     Moved(organize::Clip, Folder, Entry),
     QrPage(web_qr::Page),
     QrApproved(mpsc::Sender<()>),
@@ -275,6 +282,10 @@ pub(crate) struct Picker {
     error: Option<Error>,
     confirm: Option<(Entry, Target)>,
     mounting: bool,
+    local: Option<local::Local>,
+    progress: Option<(u64, u64)>,
+    workspace: Option<workspace::Prompt>,
+    filtering: bool,
     document: Option<Box<editor::Document>>,
     naming: Option<editor::Naming>,
     deleting: Option<(Entry, usize)>,
@@ -323,7 +334,11 @@ impl Picker {
             Task::Delete(..) | Task::Save(..) | Task::Organize(..) | Task::Move(..) => 1,
             _ => 0,
         };
+        self.progress = None;
         let title = match &task {
+            Task::LocalList(..) => tr("Reading local files…"),
+            Task::Upload(..) => tr("Uploading to Quark Drive…"),
+            Task::Download(..) => tr("Downloading from Quark Drive…"),
             Task::Qr(_) => tr("Requesting Quark login code…"),
             Task::History(..) | Task::More(..) => tr("Finding Quark backups…"),
             Task::Preview(..) => tr("Finding the original Quark folder…"),
@@ -371,10 +386,26 @@ impl Picker {
                     } else {
                         task
                     };
-                    let client = drive::connect()?;
-                    let cli = client.as_ref();
+                    if let Task::LocalList(path, folders) = task {
+                        return local::list(path, folders, &stop);
+                    }
+                    let progress = tx.clone();
+                    let client = robotou_quark_addon::Client::local()?.with_upload_progress(
+                        move |done, total| {
+                            let _ = progress.send(Ok(Response::Progress(done, total)));
+                        },
+                    );
+                    let cli = &client;
                     let folder = match task {
-                        Task::Qr(_) => unreachable!(),
+                        Task::Qr(_) | Task::LocalList(..) => unreachable!(),
+                        Task::Upload(folder, path) => {
+                            let item = recovery::upload(cli, &stop, &folder, &path)?;
+                            return Ok(Response::Saved(None, item));
+                        }
+                        Task::Download(entry, path) => {
+                            local::download(cli, entry, &path, &stop)?;
+                            return Ok(Response::Downloaded(path));
+                        }
                         Task::List(folder) => folder,
                         Task::Path(path) => {
                             let (folder, item) = files::resolve(cli, &path, &stop)?;
@@ -479,6 +510,12 @@ impl Picker {
         if self.worker.is_some() || self.error.is_some() || self.actions.is_some() {
             return;
         }
+        if let Some(local) = &mut self.local {
+            return local.paste(text);
+        }
+        if self.workspace.is_some() {
+            return;
+        }
         if let Some(doc) = &mut self.document {
             return doc.paste(text);
         }
@@ -503,6 +540,12 @@ impl Picker {
     }
 
     pub fn header(&self) -> String {
+        if let Some(local) = &self.local {
+            return local.header();
+        }
+        if let Some(prompt) = &self.workspace {
+            return prompt.header();
+        }
         if let Some(previous) = self.actions {
             return self
                 .matches
@@ -531,6 +574,9 @@ impl Picker {
         let folder = folder_path(&self.folder);
         if let Some(history) = &self.history {
             return history.header(&folder);
+        }
+        if self.filtering {
+            return format!("{}  /{folder}  {}", tr("filter"), self.query);
         }
         match &self.clip {
             Some(clip) => format!(
@@ -564,7 +610,14 @@ impl Picker {
             if worker.restore_count > 1 && worker.cancel.load(Ordering::Acquire) {
                 return vec![tr("Stopping after the current restore…").into()];
             }
-            return vec![worker.title.to_owned()];
+            let mut rows = vec![worker.title.to_owned()];
+            if let Some((done, total)) = self.progress {
+                rows.push(format!("{done} / {total} B"));
+            }
+            if self.document.is_some() && worker.cancel.load(Ordering::Acquire) {
+                rows.push(tr("Stopping upload…").into());
+            }
+            return rows;
         }
         if let Some((entry, _)) = &self.deleting {
             return vec![
@@ -580,6 +633,12 @@ impl Picker {
         }
         if let Some(err) = self.error {
             return vec![err.text().into()];
+        }
+        if let Some(local) = &self.local {
+            return local.rows(&self.folder);
+        }
+        if let Some(prompt) = &self.workspace {
+            return prompt.rows();
         }
         if let Some(rows) = self.move_rows() {
             return rows;
@@ -627,7 +686,7 @@ impl Picker {
         }
         if self.matches.is_empty() {
             if self.query.is_empty() {
-                return vec![tr("Empty folder · n to create").into()];
+                return vec![tr("Empty folder · u to upload · n to create").into()];
             }
             return vec![tr("No matching files").into()];
         }
@@ -644,6 +703,49 @@ impl Picker {
             .collect()
     }
 
+    /// Draw and hit-test the same buttons along the popup's bottom border.
+    pub(crate) fn toolbar(
+        &self,
+        area: ratatui::layout::Rect,
+    ) -> Vec<(ratatui::layout::Rect, String, KeyEvent)> {
+        use unicode_width::UnicodeWidthStr;
+        let mut buttons = Vec::new();
+        if area.height < 4 {
+            return buttons;
+        }
+        let mut x = area.x + 1;
+        let mut add = |label: &str, key: KeyEvent| {
+            let text = format!(" {} ", tr(label));
+            let width = text.width() as u16;
+            if x.saturating_add(width) < area.right() {
+                buttons.push((
+                    ratatui::layout::Rect::new(x, area.bottom() - 1, width, 1),
+                    text,
+                    key,
+                ));
+                x += width + 1;
+            }
+        };
+        if self.browsing() {
+            if !self.filtering && self.query.is_empty() {
+                add("Upload", KeyCode::Char('u').into());
+                if !self.matches.is_empty() {
+                    add("Download", KeyCode::Char('d').into());
+                }
+            }
+            add(
+                "Actions",
+                KeyEvent::new(KeyCode::F(10), KeyModifiers::SHIFT),
+            );
+            add("Workspace mount", KeyCode::F(8).into());
+        } else if self.error.is_some() || (self.local.is_some() && self.worker.is_none()) {
+            add("Back", KeyCode::Esc.into());
+        } else if self.local.is_some() || self.document.is_some() && self.worker.is_some() {
+            add("Cancel", KeyCode::Esc.into());
+        }
+        buttons
+    }
+
     pub fn keys(&self) -> Vec<(&'static str, &'static str)> {
         if self.actions.is_some() {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
@@ -653,6 +755,9 @@ impl Picker {
         }
         if self.attached.is_some() {
             return vec![("F6", "unmount"), ("Enter", "browse"), ("Esc", "close")];
+        }
+        if self.worker.is_some() && self.document.is_some() {
+            return vec![("Esc", "cancel")];
         }
         if let Some(worker) = &self.worker {
             return match worker.restore_count {
@@ -665,10 +770,21 @@ impl Picker {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.error.is_some() {
-            if self.document.is_some() || self.naming.is_some() {
+            if self.document.is_some() || self.naming.is_some() || self.local.is_some() {
                 return vec![("Esc", "back")];
             }
             return vec![("F5", "refresh"), ("Esc", "back")];
+        }
+        if self.workspace.is_some() || self.local.as_ref().is_some_and(local::Local::confirming) {
+            return vec![("Enter", "confirm"), ("Esc", "cancel")];
+        }
+        if self.local.is_some() {
+            return vec![
+                ("Enter", "open"),
+                ("Backspace", "parent"),
+                ("F5", "refresh"),
+                ("Esc", "back"),
+            ];
         }
         if let Some(history) = &self.history {
             return history.keys();
@@ -679,8 +795,19 @@ impl Picker {
         if self.naming.is_some() {
             return vec![("Tab", "choose"), ("Enter", "confirm"), ("Esc", "cancel")];
         }
+        if self.filtering || !self.query.is_empty() {
+            return vec![
+                ("Enter", "open"),
+                ("Shift+F10", "Folder actions"),
+                ("Esc", "clear"),
+            ];
+        }
         let mut keys = vec![
+            ("u", "upload"),
+            ("d", "download"),
+            ("F8", "Workspace mount"),
             ("Enter", "open"),
+            ("Ctrl+F", "filter"),
             ("n", "New file…"),
             ("F7", "New folder…"),
             ("Shift+F10", "Folder actions"),
@@ -720,6 +847,10 @@ impl Picker {
         }
         if self.worker.is_some() || self.error.is_some() {
             0
+        } else if let Some(local) = &self.local {
+            local.selected
+        } else if let Some(prompt) = &self.workspace {
+            prompt.selected
         } else if let Some(history) = &self.history {
             history.cursor()
         } else if let Some(form) = &self.naming {
@@ -735,6 +866,13 @@ impl Picker {
             return;
         }
         if self.worker.is_none() && self.error.is_none() {
+            if let Some(local) = &mut self.local {
+                return local.choose(at);
+            }
+            if let Some(prompt) = &mut self.workspace {
+                prompt.selected = at.min(1);
+                return;
+            }
             if let Some(history) = &mut self.history {
                 return history.choose(at);
             }
@@ -754,17 +892,7 @@ impl Picker {
     }
 
     fn can_delete(&self, index: usize) -> bool {
-        self.document.is_none()
-            && self.naming.is_none()
-            && !self.qr_active()
-            && self.worker.is_none()
-            && self.attached.is_none()
-            && self.history.is_none()
-            && self.confirm.is_none()
-            && self.deleting.is_none()
-            && self.move_to.is_none()
-            && self.error.is_none()
-            && index < self.matches.len()
+        self.browsing() && index < self.matches.len()
     }
 
     pub(crate) fn confirming_delete(&self) -> bool {
@@ -775,6 +903,19 @@ impl Picker {
     pub(crate) fn setup_click(&mut self, row: usize, clicks: u8) -> Option<bool> {
         if self.actions.is_some() {
             if clicks != 1 || row >= self.actions().len() {
+                return Some(false);
+            }
+            self.choose(row);
+            return Some(true);
+        }
+        if self.local.is_some() || self.workspace.is_some() {
+            if clicks != 1
+                || self.worker.is_some()
+                || self.error.is_some()
+                || (self.workspace.is_some()
+                    || self.local.as_ref().is_some_and(local::Local::confirming))
+                    && row > 1
+            {
                 return Some(false);
             }
             self.choose(row);
@@ -821,8 +962,20 @@ impl Picker {
         let once = key.kind == KeyEventKind::Press;
         if self.actions.is_some() {
             if let Some(action) = self.action_key(key) {
+                if let KeyCode::Char(c @ ('u' | 'd')) = action.code {
+                    self.local_action(c);
+                    return false;
+                }
                 return self.key(action, app);
             }
+            return false;
+        }
+        if self.local.is_some() {
+            self.local_key(key);
+            return false;
+        }
+        if self.workspace.is_some() {
+            self.workspace_key(key, app);
             return false;
         }
         if self.qr_active() {
@@ -894,7 +1047,7 @@ impl Picker {
         }
         if key.code == KeyCode::Esc && once {
             if let Some(worker) = self.worker.as_ref().filter(|w| w.restore_count > 0) {
-                if worker.restore_count > 1 {
+                if worker.restore_count > 1 || self.document.is_some() {
                     worker.cancel.store(true, Ordering::Release);
                 }
                 return false;
@@ -914,6 +1067,12 @@ impl Picker {
                 if !history.dismiss_preview() && !history.clear_marks() && !history.clear_filter() {
                     self.history = None;
                 }
+                return false;
+            }
+            if self.filtering {
+                self.filtering = false;
+                self.query.clear();
+                self.filter();
                 return false;
             }
             if self.query.is_empty() {
@@ -983,6 +1142,16 @@ impl Picker {
                     self.selected = 0;
                 }
                 _ if self.confirm.is_some() => (),
+                _ if once && robotou_core::keymap::control(&key, 'f') => self.filtering = true,
+                KeyCode::Char(c @ ('u' | 'd'))
+                    if once
+                        && key.modifiers.is_empty()
+                        && !self.filtering
+                        && self.query.is_empty() =>
+                {
+                    self.local_action(c)
+                }
+                KeyCode::F(8) if once && key.modifiers.is_empty() => self.workspace_prompt(app),
                 KeyCode::F(10) if once && key.modifiers == KeyModifiers::SHIFT => {
                     self.open_actions(self.selected)
                 }
@@ -992,7 +1161,8 @@ impl Picker {
                 KeyCode::Char('n') | KeyCode::F(2)
                     if once
                         && key.modifiers.is_empty()
-                        && (self.query.is_empty() || key.code == KeyCode::F(2)) =>
+                        && ((!self.filtering && self.query.is_empty())
+                            || key.code == KeyCode::F(2)) =>
                 {
                     let old = if key.code == KeyCode::F(2) {
                         let Some(i) = self.matches.get(self.selected) else {
@@ -1160,6 +1330,10 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(Error::Command),
         };
         self.overlay_scrollbar_content.changed();
+        if let Ok(Response::Progress(done, total)) = result {
+            state.progress = Some((done, total));
+            return true;
+        }
         if let Ok(Response::QrPage(page)) = result {
             if let Some(qr) = state.qr.as_mut() {
                 qr.page = Some(page);
@@ -1177,7 +1351,18 @@ impl App {
         }
         state.worker = None;
         match result {
-            Ok(Response::QrPage(_) | Response::QrApproved(_)) => unreachable!(),
+            Ok(Response::QrPage(_) | Response::QrApproved(_) | Response::Progress(..)) => {
+                unreachable!()
+            }
+            Ok(Response::LocalList(path, entries)) => {
+                if let Some(local) = &mut state.local {
+                    local.listed(path, entries);
+                }
+            }
+            Ok(Response::Downloaded(path)) => {
+                state.local = None;
+                self.notify(format!("{} · {}", tr("Downloaded"), path.display()));
+            }
             Ok(Response::NeedsLogin(path)) if self.quark_mount.is_none() => state.start_qr(path),
             Ok(Response::NeedsLogin(_)) => state.error = Some(Error::WebLogin),
             Err(e) if state.qr_active() => {
@@ -1245,6 +1430,7 @@ impl App {
                 state.document = Some(editor::Document::new(item.name.clone(), Some(item), &text));
             }
             Ok(Response::Saved(old, item)) => {
+                state.local = None;
                 state
                     .entries
                     .retain(|v| !old.as_ref().is_some_and(|e| e.id == v.id) && v.id != item.id);
@@ -1255,6 +1441,7 @@ impl App {
                 state.entries.insert(0, item);
                 state.document = None;
                 state.naming = None;
+                state.filtering = false;
                 state.query.clear();
                 state.filter();
                 self.notify(tr("Saved to Quark Drive"));
@@ -1271,6 +1458,7 @@ impl App {
                 if state.folder == to {
                     state.entries.insert(0, item);
                 }
+                state.filtering = false;
                 state.query.clear();
                 state.filter();
                 let path = folder_path(&to);
@@ -1289,6 +1477,7 @@ impl App {
             Ok(Response::Listed(folder, entries)) => {
                 state.folder = folder;
                 state.entries = entries;
+                state.filtering = false;
                 state.query.clear();
                 state.filter();
             }

@@ -1,5 +1,7 @@
 //! A CPU-rendered, grid-aligned display. App, Desk and the terminal share one dispatch loop.
 mod background;
+#[cfg(target_os = "linux")]
+pub(crate) use background::choose_file as choose_background;
 mod calendar;
 mod grid;
 mod icons;
@@ -448,6 +450,11 @@ impl ApplicationHandler for Desktop<'_> {
         match event {
             WindowEvent::CloseRequested => self.close(events),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.invalidate(),
+            WindowEvent::DroppedFile(path) => {
+                if self.background.drop_file(path) {
+                    self.invalidate();
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Err(e) = v.draw(self.app, &self.compose, self.zoom, &mut self.background) {
                     self.fail(events, e)

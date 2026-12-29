@@ -1,0 +1,39 @@
+fn $writeText(w: $Writer, text: string): bool {
+    const size = $byteLength(text)
+    w.varint(size)
+    if size > 65536 - w.data.length { w.ok = false; return false }
+    for i in 0..size { w.octet($byteAt(text, i)) }
+    return w.ok
+}
+
+// The private scalar constructor only sees complete, validated UTF-8.
+// Pairwise concatenation avoids repeatedly copying a growing prefix.
+fn $readText(r: $Reader): string {
+    const data = r.block()
+    if !$validUtf8(data) { r.ok = false; return "" }
+    if data.length == 0 { return "" }
+    const parts: string[] = []
+    let i = 0
+    while i < data.length {
+        const b = data[i]
+        const size = b < 128 ? 1 : (b < 224 ? 2 : (b < 240 ? 3 : 4))
+        let word = b
+        for j in 1..size { word |= data[i + j] << (8 * j) }
+        parts.push($utf8Char(word, size))
+        i += size
+    }
+    let count = parts.length
+    while count > 1 {
+        let j = 0
+        let next = 0
+        while j < count {
+            let piece = parts[j]
+            if j + 1 < count { piece += parts[j + 1] }
+            parts[next] = piece
+            next++
+            j += 2
+        }
+        count = next
+    }
+    return parts[0]
+}

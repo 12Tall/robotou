@@ -4,6 +4,9 @@
 //! workspaces are kept in `<data>/recent.json`, and `<data>/last-session` names the session a
 //! plain `robotou` starts with.
 
+mod manager;
+pub use manager::PickerState;
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1690,15 +1693,9 @@ fn metadata_text(metadata: &SessionMetadata) -> String {
 pub enum Choice {
     Running {
         id: u64,
+        current: bool,
         label: String,
     },
-    SaveSessionAs,
-    NewSession,
-    OpenLocalFolder,
-    OpenHostFolder {
-        host: String,
-    },
-    ConnectHost,
     /// A recent workspace; `current` when it is the one open.
     Recent {
         place: Place,
@@ -1717,13 +1714,6 @@ impl Choice {
     pub fn label(&self) -> String {
         match self {
             Choice::Running { label, .. } => format!("● {label}"),
-            Choice::SaveSessionAs => format!("◆ {}", tr("Save session as…")),
-            Choice::NewSession => format!("＋ {}", tr("New session…")),
-            Choice::OpenLocalFolder => format!("🗀 {}", tr("Open local folder…")),
-            Choice::OpenHostFolder { host } => {
-                format!("⇄ {}", t!("Open folder on {host}…", host))
-            }
-            Choice::ConnectHost => format!("⇄ {}", tr("Connect to host…")),
             Choice::Recent {
                 place,
                 current,
@@ -1769,25 +1759,6 @@ impl Choice {
                 )
             }
         }
-    }
-}
-
-/// State of the workspace picker.
-#[derive(Debug, Default)]
-pub struct PickerState {
-    pub deleting_sessions: bool,
-    pub query: String,
-    pub selected: usize,
-    pub choices: Vec<Choice>,
-}
-
-impl PickerState {
-    /// Indexes into `choices` whose label contains the query, ignoring case.
-    pub fn matches(&self) -> Vec<usize> {
-        let query = self.query.trim().to_lowercase();
-        (0..self.choices.len())
-            .filter(|&i| self.choices[i].label().to_lowercase().contains(&query))
-            .collect()
     }
 }
 
@@ -1881,10 +1852,27 @@ impl App {
         }
     }
 
-    /// `workspaces` (Alt+O): the picker.
-    pub(crate) fn open_workspace_picker(&mut self) {
+    fn workspace_choices(&self) -> Vec<Choice> {
         let current = self.workspace_place();
         let mut choices = Vec::new();
+        if is_folder_session(&self.session_name) {
+            choices.push(Choice::Running {
+                id: self.desk.id,
+                current: true,
+                label: format!(
+                    "{} {} · {}",
+                    crate::workspace_title(&current),
+                    tr("(open)"),
+                    current.label()
+                ),
+            });
+        } else {
+            choices.push(Choice::Session {
+                name: self.session_name.clone(),
+                open: true,
+                metadata: metadata_named(&self.session_name).ok(),
+            });
+        }
         choices.extend(
             self.desk
                 .tabs
@@ -1892,20 +1880,28 @@ impl App {
                 .filter(|tab| tab.id != self.desk.id)
                 .map(|tab| Choice::Running {
                     id: tab.id,
+                    current: false,
                     label: format!("{} · {}", tab.label, tab.place),
                 }),
         );
-        choices.push(Choice::OpenLocalFolder);
-        if let Some(workspace) = &self.remote.workspace {
-            choices.push(Choice::OpenHostFolder {
-                host: workspace.key.clone(),
-            });
-        }
-        choices.extend([
-            Choice::ConnectHost,
-            Choice::SaveSessionAs,
-            Choice::NewSession,
-        ]);
+        choices.extend(
+            named_session_names()
+                .into_iter()
+                .filter(|name| {
+                    !name.eq_ignore_ascii_case(&self.session_name)
+                        && !self.desk.tabs.iter().any(|tab| {
+                            tab.id != self.desk.id && tab.name.eq_ignore_ascii_case(name)
+                        })
+                })
+                .map(|name| Choice::Session {
+                    open: self
+                        .session_before_host
+                        .as_deref()
+                        .is_some_and(|old| old.eq_ignore_ascii_case(&name)),
+                    metadata: metadata_named(&name).ok(),
+                    name,
+                }),
+        );
         // A named session and its root are different resources. Never
         // synthesize a non-removable recent entry for a named session.
         let mut places = Vec::new();
@@ -1926,63 +1922,13 @@ impl App {
             metadata: metadata_for_place(&place),
             place,
         }));
-        choices.extend(
-            named_session_names()
-                .into_iter()
-                .filter(|name| {
-                    !self
-                        .desk
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.id != self.desk.id && tab.name == *name)
-                })
-                .map(|name| Choice::Session {
-                    open: name == self.session_name,
-                    metadata: metadata_named(&name).ok(),
-                    name,
-                }),
-        );
-        self.overlay_scrollbar_content.changed();
-        self.mode = Mode::Workspaces(PickerState {
-            choices,
-            ..PickerState::default()
-        });
+        choices
     }
 
-    pub(crate) fn restore_workspace_picker(
-        &mut self,
-        deleting: bool,
-        query: String,
-        selected: usize,
-    ) {
-        self.open_workspace_picker();
-        if let Mode::Workspaces(state) = &mut self.mode {
-            state.deleting_sessions = deleting;
-            if deleting {
-                state.choices.retain(|row| {
-                    matches!(row,Choice::Session{name,open:false,..}
-                    if self.session_before_host.as_deref()!=Some(name.as_str()))
-                });
-            }
-            state.query = query;
-            state.selected = selected.min(state.matches().len().saturating_sub(1));
-        }
-    }
-
-    /// Runs a picker row.
     pub(crate) fn pick_workspace(&mut self, choice: Choice) {
         self.mode = Mode::Normal;
         match choice {
             Choice::Running { id, .. } => self.request_slot(id, None),
-            Choice::SaveSessionAs => {
-                self.run_command("cmdline.prefill", vec!["session save ".into()]);
-            }
-            Choice::NewSession => {
-                self.run_command("cmdline.prefill", vec!["session new ".into()]);
-            }
-            Choice::OpenLocalFolder => self.prompt_open_local_folder(),
-            Choice::OpenHostFolder { .. } => self.prompt_open_folder(),
-            Choice::ConnectHost => self.open_host_picker(true),
             Choice::Recent { current: true, .. } => self.notify(t!("that workspace is open")),
             Choice::Recent {
                 place: Place::Local(folder),
@@ -2058,27 +2004,9 @@ impl App {
                 }
                 return;
             }
-            Choice::Running { .. }
-            | Choice::SaveSessionAs
-            | Choice::NewSession
-            | Choice::OpenLocalFolder
-            | Choice::OpenHostFolder { .. }
-            | Choice::ConnectHost => {}
+            Choice::Running { .. } => {}
         }
         state.selected = state.selected.min(state.matches().len().saturating_sub(1));
-    }
-
-    pub(crate) fn rename_workspace_choice(&mut self, choice: &Choice) {
-        if let Choice::Session { name, .. } = choice {
-            self.mode = Mode::Normal;
-            self.run_command(
-                "cmdline.prefill",
-                vec![format!(
-                    "session rename {} ",
-                    robotou_core::cmdline::quote_arg(name)
-                )],
-            );
-        }
     }
 
     /// The parent folder of the current workspace. A relative local root is not enough to know
@@ -3161,8 +3089,16 @@ mod tests {
     fn the_picker_filters_its_rows() {
         let state = PickerState {
             choices: vec![
-                Choice::OpenLocalFolder,
-                Choice::ConnectHost,
+                Choice::Session {
+                    name: "test".into(),
+                    open: false,
+                    metadata: None,
+                },
+                Choice::Running {
+                    id: 2,
+                    label: "second".into(),
+                    current: false,
+                },
                 Choice::Recent {
                     place: Place::Remote {
                         target: "dev".into(),
@@ -3176,7 +3112,7 @@ mod tests {
         };
         assert_eq!(state.matches(), [0, 1, 2]);
         let state = PickerState {
-            query: "dev:".into(),
+            query: manager::Field::from("dev:"),
             ..state
         };
         assert_eq!(state.matches(), [2]);

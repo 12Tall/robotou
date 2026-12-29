@@ -1,0 +1,145 @@
+// Shared by all messages in one schema. Only consume validated octets.
+class $Encoded(ok: bool, bytes: i32[]) {}
+
+class $Writer(data: i32[] = [], ok: bool = true) {
+    octet(n: i32) {
+        if data.length >= 65536 { ok = false; return }
+        if n < 0 { ok = false; return }
+        if n > 255 { ok = false; return }
+        data.push(n)
+    }
+    varint(n: i64) {
+        let rest = n
+        while (rest >>> 7) != 0 {
+            octet(i32(rest & 127) | 128)
+            rest = rest >>> 7
+        }
+        octet(i32(rest))
+    }
+    fixed(n: i64, width: i32) {
+        for i in 0..width { octet(i32((n >>> (8 * i)) & 255)) }
+    }
+    raw(input: i32[]) {
+        if input.length > 65536 - data.length { ok = false; return }
+        for v in input { octet(v) }
+    }
+    block(input: i32[]) {
+        varint(input.length)
+        raw(input)
+    }
+}
+
+class $Reader(data: i32[], limit: i32, pos: i32 = 0, ok: bool = true) {
+    varint(): i64 {
+        let n: i64 = 0
+        for i in 0..10 {
+            if pos >= limit { ok = false; return i64(0) }
+            const b = data[pos]
+            if i == 9 {
+                if b > 1 { ok = false; return i64(0) }
+            }
+            pos++
+            n = n | (i64(b & 127) << (7 * i))
+            if b < 128 { return n }
+        }
+        ok = false
+        return i64(0)
+    }
+
+    tag(): i64 {
+        const key = varint()
+        if key < 8 { ok = false }
+        if key > 4294967295 { ok = false }
+        return key
+    }
+
+    fixed(width: i32): i64 {
+        if width > limit - pos { ok = false; return i64(0) }
+        let n: i64 = 0
+        for i in 0..width {
+            n = n | (i64(data[pos]) << (8 * i))
+            pos++
+        }
+        return n
+    }
+
+    end(): i32 {
+        const size = varint()
+        if size < 0 { ok = false; return pos }
+        if size > limit - pos { ok = false; return pos }
+        return pos + i32(size)
+    }
+
+    block(): i32[] {
+        const stop = end()
+        const result: i32[] = []
+        while pos < stop {
+            result.push(data[pos])
+            pos++
+        }
+        return result
+    }
+
+    // Old senders can include groups even though proto3 cannot declare them.
+    // Match each closing field number without recursing on untrusted input.
+    skip(key: i64) {
+        if (key & 7) != 3 { skipValue(i32(key & 7)); return }
+        const groups: i64[] = [key >> 3]
+        while groups.length > 0 {
+            const inner = tag()
+            if !ok { return }
+            const kind = i32(inner & 7)
+            if kind == 3 {
+                if groups.length >= 32 { ok = false; return }
+                groups.push(inner >> 3)
+            } else {
+                if kind == 4 {
+                    if groups.pop() != (inner >> 3) { ok = false; return }
+                } else {
+                    skipValue(kind)
+                    if !ok { return }
+                }
+            }
+        }
+    }
+
+    skipValue(wire: i32) {
+        if wire == 0 { varint(); return }
+        if wire == 1 { fixed(8); return }
+        if wire == 2 {
+            const stop = end()
+            pos = stop
+            return
+        }
+        if wire == 5 { fixed(4); return }
+        ok = false
+    }
+}
+
+fn $octets(data: i32[]): bool {
+    if data.length > 65536 { return false }
+    for v in data {
+        if v < 0 { return false }
+        if v > 255 { return false }
+    }
+    return true
+}
+
+fn $finish(w: $Writer, unknown: i32[]): $Encoded {
+    if !w.ok { return $Encoded(false, []) }
+    if !$octets(unknown) { return $Encoded(false, []) }
+    const r = $Reader(unknown, unknown.length)
+    while r.pos < r.limit {
+        const tag = r.tag()
+        if !r.ok { return $Encoded(false, []) }
+        r.skip(tag)
+        if !r.ok { return $Encoded(false, []) }
+    }
+    w.raw(unknown)
+    if !w.ok { return $Encoded(false, []) }
+    return $Encoded(true, w.data)
+}
+
+fn $signed32(n: i64): i32 => i32((n << 32) >> 32)
+fn $zig(n: i64): i64 => (n << 1) ^ (n >> 63)
+fn $unzig(n: i64): i64 => (n >>> 1) ^ -(n & 1)

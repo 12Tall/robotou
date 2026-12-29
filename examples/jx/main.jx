@@ -1,0 +1,4 @@
+import { twice as double } from "./math.jx"
+
+const result = { value: double(21) }
+print(result.value)

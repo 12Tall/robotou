@@ -307,7 +307,13 @@ fn the_screen_is_shown_in_the_chosen_language() {
     with_lang(Lang::ZhCn, || {
         let screen = crate::tests::screen(&mut app);
         assert!(screen.contains("欢迎使用 robotou"), "{screen}");
-        assert!(screen.contains("工作"), "the mode badge: {screen}");
+        assert!(screen.contains("管理会话…"), "{screen}");
+        app.execute("session.manage", Vec::new()).unwrap();
+        let manager = crate::tests::screen(&mut app);
+        for label in ["会话管理", "运行中", "已保存", "最近", "新建", "另存为"] {
+            assert!(manager.contains(label), "{label}: {manager}");
+        }
+        app.mode = Mode::Normal;
         app.execute("palette.open", Vec::new()).unwrap();
         let screen = crate::tests::screen(&mut app);
         assert!(screen.contains("操作"), "{screen}");

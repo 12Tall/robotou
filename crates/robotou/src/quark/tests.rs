@@ -515,7 +515,7 @@ fn quark_webapi_picker_has_optional_shared_writes_and_rechecks_ssh() {
 fn workspace_drive_policy_and_safe_names() {
     let mut app = App::new_default();
     for (text, on) in [
-        ("", true),
+        ("", false),
         ("[addons.quark]\nauto_mount=false", false),
         ("[addons.quark]\nauto_mount=true", true),
     ] {
@@ -580,4 +580,158 @@ fn folder_actions_create_cut_preview_cancel_and_reject_descendants() {
     assert!(p.worker.is_none() && p.clip.is_some() && p.move_to.is_none());
     p.key(KeyCode::Esc.into(), &mut app);
     assert!(p.clip.is_none());
+}
+
+#[test]
+fn client_download_tree_is_private_until_published_and_never_overwrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("docs");
+    let item = entry("docs", "folder", true);
+    let drive = Fake(vec![entry("云.txt", "file", false)]);
+    let stop = AtomicBool::new(false);
+    assert_eq!(
+        local::download(&drive, item.clone(), &path, &AtomicBool::new(true)),
+        Err(Error::Interrupted)
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    local::download(&drive, item.clone(), &path, &stop).unwrap();
+    assert_eq!(fs::read(path.join("云.txt")).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    fs::write(path.join("云.txt"), b"mine").unwrap();
+    assert_eq!(
+        local::download(&drive, item, &path, &stop),
+        Err(Error::Exists)
+    );
+    assert_eq!(fs::read(path.join("云.txt")).unwrap(), b"mine");
+}
+
+#[test]
+fn picker_local_browsing_preview_repeat_and_escape_on_ssh() {
+    let mut app = crate::remote_tests::quark_workspace();
+    let mut picker = Picker {
+        entries: vec![entry("data", "one", false)],
+        ..Default::default()
+    };
+    picker.filter();
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    picker.key(ctrl('f'), &mut app);
+    picker.key(KeyCode::Char('d').into(), &mut app);
+    assert_eq!(picker.query, "d");
+    picker.open_actions(0);
+    let index = picker
+        .rows()
+        .iter()
+        .position(|row| row == tr("Upload from this machine"))
+        .unwrap();
+    assert_eq!(picker.setup_click(index, 1), Some(true));
+    picker.key(KeyCode::Enter.into(), &mut app);
+    assert!(picker.local.is_some());
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("文件.bin");
+    fs::write(&path, [1, 2, 3]).unwrap();
+    picker.start(Task::LocalList(temp.path().to_owned(), false));
+    app.mode = Mode::Quark(Box::new(picker));
+    let wait = |app: &mut App| {
+        let start = Instant::now();
+        while matches!(&app.mode, Mode::Quark(p) if p.worker.is_some()) {
+            app.poll_quark();
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+    };
+    wait(&mut app);
+    let Mode::Quark(p) = &mut app.mode else {
+        panic!()
+    };
+    assert_eq!(p.rows()[2], "文件.bin");
+    assert_eq!(p.setup_click(2, 1), Some(true));
+    app.handle_quark_key(KeyCode::Enter.into());
+    wait(&mut app);
+    let Mode::Quark(p) = &mut app.mode else {
+        panic!()
+    };
+    assert_eq!(p.header(), path.display().to_string());
+    assert_eq!(p.setup_click(0, 2), Some(false));
+    app.handle_quark_key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(matches!(&app.mode,Mode::Quark(p) if p.worker.is_none()));
+    for _ in 0..3 {
+        app.handle_quark_key(KeyCode::Esc.into());
+    }
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert!(p.local.is_none() && !p.filtering);
+    app.handle_quark_key(KeyCode::Char('d').into());
+    wait(&mut app);
+    app.handle_quark_key(KeyCode::Enter.into());
+    assert!(
+        matches!(&app.mode,Mode::Quark(p) if p.header().ends_with("/data") && p.worker.is_none())
+    );
+}
+
+#[test]
+fn narrow_quark_toolbar_and_cancel_do_not_wait_for_a_slow_upload() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut app = App::new_default();
+    app.mode = Mode::Quark(Box::default());
+    let mut term = Terminal::new(TestBackend::new(34, 10)).unwrap();
+    let click = |column| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row: 9,
+        modifiers: KeyModifiers::NONE,
+    };
+    robotou_core::i18n::with_lang(robotou_core::i18n::Lang::ZhCn, || {
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let paint = term.backend().to_string();
+        assert!(paint.contains("上传") && paint.contains("工作区挂载"));
+        app.handle_mouse_at(click(2), Instant::now());
+    });
+    let Mode::Quark(p) = &mut app.mode else {
+        panic!()
+    };
+    assert!(p.local.is_some());
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::default());
+    p.worker = Some(Worker {
+        cancel: cancel.clone(),
+        rx,
+        title: "upload",
+        restore_count: 0,
+    });
+    assert!(tx.send(Ok(Response::Progress(4, 8))).is_ok());
+    assert!(app.poll_quark());
+    assert!(!app.poll_quark());
+    let Mode::Quark(p) = &app.mode else { panic!() };
+    assert!(p.rows().join(" ").contains("4 / 8 B"));
+    app.handle_mouse_at(click(2), Instant::now() + Duration::from_secs(1));
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(tx.send(Ok(Response::Progress(8, 8))).is_err());
+}
+
+#[test]
+fn quark_save_esc_interrupts_the_upload_and_keeps_the_draft() {
+    let mut app = App::new_default();
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::default());
+    app.mode = Mode::Quark(Box::new(Picker {
+        document: Some(editor::Document::new("note".into(), None, "draft")),
+        worker: Some(Worker {
+            cancel: cancel.clone(),
+            rx,
+            title: "save",
+            restore_count: 1,
+        }),
+        ..Picker::default()
+    }));
+    app.handle_key(KeyCode::Esc.into());
+    assert!(cancel.load(Ordering::Acquire));
+    assert!(tx.send(Err(Error::Interrupted)).is_ok());
+    app.poll_quark();
+    app.handle_key(KeyCode::Esc.into());
+    assert!(matches!(&app.mode, Mode::Quark(p) if p.editing() && p.worker.is_none()));
 }

@@ -352,7 +352,7 @@ pub fn default_enabled(id: &str) -> bool {
 
 // All workspaces in one UI share the profile. USB is a host feature, not a plug-in.
 thread_local! {
-    static QUARK_WORKSPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static QUARK_WORKSPACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static USB_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -386,7 +386,7 @@ pub fn configure(text: &str) -> Result<(), String> {
                 .ok_or_else(|| "addons.quark.auto_mount must be a boolean".to_owned())
         })
         .transpose()?
-        .unwrap_or(true);
+        .unwrap_or(false);
     QUARK_WORKSPACE.set(auto);
     USB_ENABLED.set(usb_configured(&table));
     let ids: Vec<AddonId> = registry()

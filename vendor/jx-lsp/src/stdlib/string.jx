@@ -1,0 +1,144 @@
+// Positions and separators use Unicode scalars, just like indexOf and slice.
+export fn find(text: string, needle: string): i32 => text.indexOf(needle)
+
+// Reduce private scratch arrays in pairs. Appending to one growing string
+// would copy the entire prefix for every scalar or replacement.
+fn joinParts(parts: string[], separator: string): string {
+    let size = parts.length
+    if size == 0 { return "" }
+    while size > 1 {
+        let src = 0
+        let dst = 0
+        while src < size - 1 {
+            const left = parts[src]
+            const right = parts[src + 1]
+            parts[dst] = separator == "" ? left + right : left + separator + right
+            src += 2
+            dst++
+        }
+        if src < size {
+            parts[dst] = parts[src]
+            dst++
+        }
+        size = dst
+    }
+    return parts[0]
+}
+
+// KMP fallback lengths let us scan text once, even for overlapping prefixes.
+fn prefixes(pattern: string[]): i32[] {
+    const table: i32[] = [0]
+    let matched = 0
+    for i in 1..pattern.length {
+        while matched > 0 {
+            if pattern[matched] == pattern[i] { break }
+            matched = table[matched - 1]
+        }
+        if pattern[matched] == pattern[i] { matched++ }
+        table.push(matched)
+    }
+    return table
+}
+
+// Text indexing in the standalone backend scans from the beginning. Split
+// long inputs in half until even a full scan of a leaf stays inexpensive.
+fn chunks(text: string, out: string[]): i32 {
+    const size = text.length
+    if size <= 256 {
+        return out.push(text)
+    } else {
+        const mid = size >> 1
+        chunks(text.slice(0, mid), out)
+        return chunks(text.slice(mid, size), out)
+    }
+}
+
+fn scalars(text: string): string[] {
+    const chars: string[] = []
+    if text.length <= 256 {
+        for ch in text { chars.push(ch) }
+        return chars
+    }
+
+    // Each live text allocation can hold a whole page in a standalone ELF.
+    // Intern repeated scalars locally, keeping the search space bounded.
+    const blocks: string[] = []
+    chunks(text, blocks)
+    let alphabet = ""
+    let pool: string[] = []
+    for block in blocks {
+        for ch in block {
+            const index = alphabet.indexOf(ch)
+            if index < 0 {
+                if pool.length == 256 {
+                    alphabet = ""
+                    pool = []
+                }
+                alphabet += ch
+                pool.push(ch)
+                chars.push(ch)
+            } else {
+                chars.push(pool[index])
+            }
+        }
+    }
+    return chars
+}
+
+export fn split(text: string, separator: string): string[] {
+    if separator == "" { return scalars(text) }
+    if text.indexOf(separator) == -1 { return [text] }
+
+    const blocks: string[] = []
+    chunks(text, blocks)
+    const fields: string[] = []
+    const pattern = scalars(separator)
+    const table = prefixes(pattern)
+    let matched = 0
+    let field: string[] = []
+    for block in blocks {
+        let start = 0
+        for ch, i in block {
+            while matched > 0 {
+                if pattern[matched] == ch { break }
+                matched = table[matched - 1]
+            }
+            if pattern[matched] == ch { matched++ }
+            if matched == pattern.length {
+                // A separator can start in a previous chunk. Trim only the
+                // matching suffix, keeping the rest of that chunk intact.
+                let end = i + 1 - matched
+                if end < 0 {
+                    while end < 0 {
+                        const tail = field.pop()
+                        end += tail.length
+                        if end > 0 { field.push(tail.slice(0, end)) }
+                    }
+                } else {
+                    if end > start { field.push(block.slice(start, end)) }
+                }
+                fields.push(joinParts(field, ""))
+                field = []
+                start = i + 1
+                matched = 0
+            }
+        }
+        if start < block.length { field.push(block.slice(start, block.length)) }
+    }
+    fields.push(joinParts(field, ""))
+    return fields
+}
+
+export fn replaceAll(text: string, needle: string, replacement: string): string {
+    if needle == replacement { return text }
+    if needle == "" {
+        if text == "" { return replacement }
+        const blocks: string[] = []
+        chunks(text, blocks)
+        for block, i in blocks {
+            blocks[i] = joinParts(scalars(block), replacement)
+        }
+        return replacement + joinParts(blocks, replacement) + replacement
+    }
+    return joinParts(split(text, needle), replacement)
+}

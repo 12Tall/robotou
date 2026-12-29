@@ -85,7 +85,7 @@ fn marks_by_line(marks: &[LineMark]) -> HashMap<usize, MarkKind> {
 pub const WELCOME_ACTIONS: [(u16, &str, &str); 3] = [
     (3, "Open local folder…", "workspace.open_local_prompt"),
     (4, "Connect to host…", "remote.open"),
-    (5, "Recent workspaces…", "workspace.pick"),
+    (5, "Manage sessions…", "workspace.pick"),
 ];
 
 /// The keys after the actions on the welcome page: `(key, what it does)`.
@@ -110,7 +110,7 @@ pub fn welcome_action(row: u16) -> Option<&'static str> {
 
 /// Key list shown when no file is open, after the clickable start actions; in the current
 /// language.
-pub fn welcome(area: Rect, screen: &mut Screen) {
+pub fn welcome(area: Rect, screen: &mut Screen, workspace_key: &str) {
     use robotou_core::i18n::tr;
     use unicode_width::UnicodeWidthStr;
     let action = Style::default().fg(Color::Cyan);
@@ -135,15 +135,16 @@ pub fn welcome(area: Rect, screen: &mut Screen) {
         if text.width() > room {
             text = cells::cut(label, room);
         }
-        if *command == "workspace.pick" {
+        if *command == "workspace.pick" && !workspace_key.is_empty() {
             // Its key keeps the usual column, moves closer, or is left out as a whole.
             let used = text.width();
             let column = used.max(26);
-            if column + 5 <= room {
+            if column + workspace_key.width() <= room {
                 text.push_str(&" ".repeat(column - used));
-                text.push_str("Alt+O");
-            } else if used + 7 <= room {
-                text.push_str("  Alt+O");
+                text.push_str(workspace_key);
+            } else if used + 2 + workspace_key.width() <= room {
+                text.push_str("  ");
+                text.push_str(workspace_key);
             }
         }
         Line::styled(text, action)
