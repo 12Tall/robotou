@@ -624,8 +624,14 @@ impl Background {
             if self.panel.credits {
                 if self.gallery.picture(self.settings.index).imported() {
                     card.text(3, 1, tr("My picture"), ACCENT);
-                    card.text(3, 4, tr("Saved on this device only"), FG);
-                    card.text(3, 6, tr("Not included in Quark backups"), FG);
+                    let pic = self.gallery.picture(self.settings.index);
+                    if self.likes.uploaded_file(pic.sha256) {
+                        card.text(3, 4, tr("Files sync to Quark when signed in"), FG);
+                        card.text(3, 6, "/Robotou/喜欢的背景", FG);
+                    } else {
+                        card.text(3, 4, tr("Saved on this device only"), FG);
+                        card.text(3, 6, tr("Not included in Quark backups"), FG);
+                    }
                     card.text(3, 14, &format!("Esc  {}", tr("Back")), MUTED);
                     return;
                 }
@@ -716,15 +722,16 @@ impl Background {
             };
             card.text(30, 5, label, MUTED);
             if pic.imported() {
-                card.text(2, 6, tr("Saved on this device only"), MUTED);
+                let label = if self.likes.uploaded_file(pic.sha256) {
+                    tr("My picture")
+                } else {
+                    tr("Saved on this device only")
+                };
+                card.text(2, 6, label, MUTED);
             } else {
                 card.text(2, 6, catalog::SOURCES[group], MUTED);
             }
-            if let Some(status) = self
-                .backup
-                .status(pic.sha256, &self.likes)
-                .filter(|_| !pic.imported())
-            {
+            if let Some(status) = self.backup.status(&pic, &self.likes) {
                 card.text(15, 6, &robotou_core::cells::cut(status, 22), FG);
             }
             let count = if self.refreshing.is_some() {
@@ -769,16 +776,7 @@ impl Background {
             card.button(Url, 12, 15, 9, tr("Add URL"));
             card.button(Clear, 22, 15, 12, tr("Clear cache"));
             card.button(Credits, 35, 15, 9, tr("Credits"));
-            card.text(
-                2,
-                16,
-                if s.enabled {
-                    tr("u · Upload   n · Add URL   F5   Esc")
-                } else {
-                    tr("Enable to load originals online")
-                },
-                MUTED,
-            );
+            card.text(2, 16, tr("u · Upload files to Quark   n · URL   F5"), MUTED);
         };
         if u == usize::from(cell) {
             paint(painter)

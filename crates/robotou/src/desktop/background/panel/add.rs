@@ -4,7 +4,11 @@ use custom::{Photo, Source};
 use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-type Reply = Result<Option<(Photo, RgbaImage)>, &'static str>;
+enum Imported {
+    Selection(Vec<PathBuf>),
+    Picture(Photo, RgbaImage),
+}
+type Reply = Result<Imported, &'static str>;
 struct Job {
     cancel: Arc<AtomicBool>,
     rx: Receiver<Reply>,
@@ -22,6 +26,11 @@ pub(super) struct Form {
     focus: Control,
     error: Option<&'static str>,
     job: Option<Job>,
+    pending: std::collections::VecDeque<PathBuf>,
+    selected: std::collections::HashSet<PathBuf>,
+    completed: usize,
+    failed: usize,
+    batch_error: Option<&'static str>,
 }
 
 impl Form {
@@ -33,6 +42,11 @@ impl Form {
             focus: Picture,
             error: None,
             job: None,
+            pending: Default::default(),
+            selected: Default::default(),
+            completed: 0,
+            failed: 0,
+            batch_error: None,
         }
     }
 
@@ -48,21 +62,48 @@ impl Form {
         let _ = std::thread::Builder::new()
             .name("background-import".into())
             .spawn(move || {
-                let run = || {
-                    let source = match source {
-                        Some(source) => source,
-                        None => match custom::choose(&stop)? {
-                            Some(path) => Source::File(path),
-                            None => return Ok(None),
-                        },
-                    };
-                    custom::import(&custom::root().ok_or(custom::FAILED)?, source, &stop).map(Some)
+                let run = || match source {
+                    None => custom::choose(&stop).map(Imported::Selection),
+                    Some(source) => {
+                        custom::import(&custom::root().ok_or(custom::FAILED)?, source, &stop)
+                            .map(|(photo, image)| Imported::Picture(photo, image))
+                    }
                 };
                 let _ = send.send(run());
             });
     }
 
+    fn enqueue(&mut self, path: PathBuf) -> bool {
+        if self.selected.contains(&path) {
+            return false;
+        }
+        if self.selected.len() >= custom::LIMIT {
+            self.batch_error = Some(custom::FULL);
+            self.failed += 1;
+            return false;
+        }
+        self.selected.insert(path.clone());
+        self.pending.push_back(path);
+        true
+    }
+
+    fn next_file(&mut self) -> bool {
+        if let Some(path) = self.pending.pop_front() {
+            self.start(Some(Source::File(path)));
+            true
+        } else {
+            false
+        }
+    }
+
     fn submit(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.selected.clear();
+        self.completed = 0;
+        self.failed = 0;
+        self.batch_error = None;
         let value: String = self.value.iter().collect();
         if self.url {
             let url = value.trim();
@@ -75,9 +116,8 @@ impl Form {
         } else if value.is_empty() {
             self.start(None);
         } else {
-            self.start(Some(Source::File(robotou_core::cmdline::expand_home(
-                &value,
-            ))));
+            self.enqueue(robotou_core::cmdline::expand_home(&value));
+            self.next_file();
         }
     }
 
@@ -200,7 +240,7 @@ impl Form {
             if self.url {
                 tr("Add image URL")
             } else {
-                tr("Choose a background image")
+                tr("Choose backgrounds · sync to Quark")
             },
             ACCENT,
         );
@@ -234,12 +274,25 @@ impl Form {
         line.extend(&self.value[self.cursor..]);
         card.text(4, 5, &robotou_core::cells::cut(&line, 38), FG);
         card.text(3, 7, "PNG · JPEG · WebP  /  16 MiB", MUTED);
+        if self.selected.len() > 1 {
+            let summary = format!(
+                "{} {}/{}   {} {}",
+                tr("Added"),
+                self.completed,
+                self.selected.len(),
+                tr("Failed"),
+                self.failed
+            );
+            card.text(3, 8, &summary, FG);
+        }
         if let Some(error) = self.error {
             card.text(3, 9, tr(error), 0xffb7af);
         } else if self.job.is_some() {
             card.text(3, 9, tr("Loading…"), ACCENT);
-        } else {
+        } else if self.url {
             card.text(3, 9, tr("Saved on this device only"), MUTED);
+        } else {
+            card.text(3, 9, tr("Files sync to Quark when signed in"), MUTED);
         }
         card.focus = self.focus;
         if self.job.is_none() {
@@ -257,11 +310,18 @@ impl Form {
 
 impl Background {
     pub(in crate::desktop) fn drop_file(&mut self, path: PathBuf) -> bool {
-        if !self.panel.open || self.panel.confirming() {
+        if !self.panel.open || self.panel.confirm || self.panel.credits {
             return false;
         }
+        if let Some(form) = &mut self.panel.import {
+            return !form.url
+                && form.job.is_some()
+                && !form.selected.is_empty()
+                && form.enqueue(path);
+        }
         let mut form = Form::new(false);
-        form.start(Some(Source::File(path)));
+        form.enqueue(path);
+        form.next_file();
         self.panel.import = Some(form);
         true
     }
@@ -278,17 +338,25 @@ impl Background {
             Err(TryRecvError::Disconnected) => Err(custom::FAILED),
             Ok(result) => result,
         };
+        let mut form = self.panel.import.take().unwrap();
         form.job = None;
         match result {
             Err(error) => {
-                form.focus = Picture;
-                form.error = Some(error);
+                form.failed += 1;
+                form.batch_error = Some(error);
             }
-            Ok(None) => self.panel.import = None,
-            Ok(Some((photo, image))) => {
-                self.panel.import = None;
+            Ok(Imported::Selection(paths)) => {
+                for path in paths {
+                    form.enqueue(path);
+                }
+            }
+            Ok(Imported::Picture(photo, image)) => {
+                form.completed += 1;
                 self.panel.focus = Picture;
                 self.likes.restore(&photo.digest);
+                if !form.url {
+                    self.likes.queue_upload(&photo.digest);
+                }
                 let index = if let Some(i) = self.gallery.index_of(&photo.digest) {
                     i
                 } else {
@@ -308,6 +376,13 @@ impl Background {
                 self.panel.thumbs.clear();
                 self.changed();
             }
+        }
+        if form.next_file() {
+            self.panel.import = Some(form);
+        } else if let Some(error) = form.batch_error.take() {
+            form.focus = Picture;
+            form.error = Some(error);
+            self.panel.import = Some(form);
         }
         true
     }

@@ -117,9 +117,6 @@ pub(super) fn load(
 }
 
 pub(super) fn for_drive(pic: &Picture) -> Option<Vec<u8>> {
-    if pic.imported() {
-        return None;
-    }
     bytes_and_image(pic, root().as_deref(), fetch).map(|(bytes, _, _)| bytes)
 }
 

@@ -138,7 +138,18 @@ impl App {
             Some(ServerState::Failed(_)) => " ✗",
             Some(ServerState::Stopped) | None => "",
         };
-        Some(format!("{}{mark}", display_language(&language)))
+        let name = if language == "jx" {
+            if !self.lsp.enabled(&language) {
+                format!("JX LSP · {}", tr("disabled"))
+            } else if self.lsp.local_buffer_only(&language) {
+                format!("JX LSP · {}", tr("current file only"))
+            } else {
+                "JX LSP".into()
+            }
+        } else {
+            display_language(&language)
+        };
+        Some(format!("{name}{mark}"))
     }
 
     /// Focused editor's language id and current LSP server state (for status bar and tooltip).
@@ -289,7 +300,7 @@ impl App {
                     .and_then(|p| p.location())
                     .and_then(|(path, _)| self.lsp.key_for_path(&path))
                     .is_some();
-                let items = vec![
+                let mut items = vec![
                     entry(tr("Manage language servers").to_string(), "lsp.manage"),
                     entry(tr("Show language server status").to_string(), "lsp.status"),
                     entry(
@@ -297,7 +308,14 @@ impl App {
                         "lsp.status restart",
                     ),
                 ];
-                let dimmed = vec![false, false, !can_restart];
+                let mut dimmed = vec![false, false, !can_restart];
+                if self
+                    .language_and_state()
+                    .is_some_and(|(language, _)| language == "jx")
+                {
+                    items.insert(0, entry(tr("Complete").to_string(), "editor.complete"));
+                    dimmed.insert(0, !self.lsp.enabled("jx"));
+                }
                 self.open_status_menu(tr("Language server").to_string(), items, dimmed, at);
             }
             StatusItem::Sync => self.run_command(
@@ -412,6 +430,7 @@ impl App {
 /// A language as people write it.
 pub(crate) fn display_language(language: &str) -> String {
     match language {
+        "jx" => "JX".into(),
         "rust" => "Rust".into(),
         "python" => "Python".into(),
         "typescript" => "TypeScript".into(),

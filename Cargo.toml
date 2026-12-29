@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor/jx-lsp"]
 
 [workspace.package]
-version = "0.10.5-linux.21"
+version = "0.10.5-linux.22"
 edition = "2021"
 
 [workspace.dependencies]

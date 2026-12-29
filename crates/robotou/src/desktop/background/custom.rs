@@ -1,5 +1,5 @@
 //! Personal backgrounds are durable local copies, separate from the public
-//! catalog, its disposable cache and the Quark backup queue.
+//! catalog and its disposable cache.
 use super::{catalog::Picture, discovery::encoded, Origin};
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -237,13 +237,14 @@ pub(crate) fn choose_file() -> anyhow::Result<()> {
     crate::persist::set_language(&crate::persist::user_config_text());
     gtk::init()?;
     let dialog = gtk::FileChooserNative::new(
-        Some(robotou_core::i18n::tr("Choose a background image")),
+        Some(robotou_core::i18n::tr("Choose backgrounds · sync to Quark")),
         None::<&gtk::Window>,
         gtk::FileChooserAction::Open,
         None,
         None,
     );
     dialog.set_local_only(true);
+    dialog.set_select_multiple(true);
     let filter = gtk::FileFilter::new();
     filter.set_name(Some("PNG · JPEG · WebP"));
     for mime in ["image/png", "image/jpeg", "image/webp"] {
@@ -251,28 +252,50 @@ pub(crate) fn choose_file() -> anyhow::Result<()> {
     }
     dialog.add_filter(filter);
     if dialog.run() == gtk::ResponseType::Accept {
-        if let Some(path) = dialog.filename() {
-            std::io::stdout().write_all(path.as_os_str().as_bytes())?;
+        let mut out = std::io::stdout().lock();
+        for path in dialog.filenames().into_iter().take(LIMIT + 1) {
+            out.write_all(path.as_os_str().as_bytes())?;
+            out.write_all(&[0])?;
         }
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn selection(data: &[u8]) -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut paths = Vec::new();
+    for field in data.split_inclusive(|&b| b == 0) {
+        let bytes = field.strip_suffix(&[0]).ok_or(FAILED)?;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        if !path.is_absolute() || bytes.len() > 4096 {
+            return Err(FAILED);
+        }
+        if paths.len() == LIMIT {
+            return Err(FULL);
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 #[cfg(not(target_os = "linux"))]
-pub(super) fn choose(_: &AtomicBool) -> Result<Option<PathBuf>> {
-    Ok(None)
+pub(super) fn choose(_: &AtomicBool) -> Result<Vec<PathBuf>> {
+    Ok(Vec::new())
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn choose(cancel: &AtomicBool) -> Result<Option<PathBuf>> {
+pub(super) fn choose(cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
     use std::{
-        os::unix::ffi::OsStringExt,
+        io::Seek,
         process::{Command, Stdio},
     };
+    // Waiting for the dialog before reading a pipe can deadlock on a large selection.
+    let mut output = tempfile::tempfile().map_err(|_| FAILED)?;
     let mut child = Command::new("/proc/self/exe")
         .arg("__background_file")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(output.try_clone().map_err(|_| FAILED)?)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| FAILED)?;
@@ -280,25 +303,19 @@ pub(super) fn choose(cancel: &AtomicBool) -> Result<Option<PathBuf>> {
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
             if !status.success() {
                 return Err(FAILED);
             }
             let mut data = Vec::new();
-            child
-                .stdout
-                .take()
-                .ok_or(FAILED)?
-                .take(4097)
+            output.rewind().map_err(|_| FAILED)?;
+            output
+                .take(((LIMIT + 1) * 4097) as u64)
                 .read_to_end(&mut data)
                 .map_err(|_| FAILED)?;
-            if data.is_empty() {
-                return Ok(None);
-            }
-            let path = PathBuf::from(std::ffi::OsString::from_vec(data));
-            return path.is_absolute().then_some(Some(path)).ok_or(FAILED);
+            return selection(&data);
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
@@ -307,6 +324,20 @@ pub(super) fn choose(cancel: &AtomicBool) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn chooser_keeps_non_utf8_newlines_and_large_batches_bounded() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = b"/tmp/first\nimage.png\0/tmp/\xff.jpg\0";
+        let paths = selection(raw).unwrap();
+        assert_eq!(paths[0], Path::new("/tmp/first\nimage.png"));
+        assert_eq!(paths[1].as_os_str().as_bytes(), b"/tmp/\xff.jpg");
+        assert_eq!(selection(&b"/a\0".repeat(LIMIT + 1)), Err(FULL));
+        assert!(selection(b"relative.png\0").is_err());
+        assert!(selection(b"/partial").is_err());
+        assert!(selection(&[]).unwrap().is_empty());
+    }
 
     #[test]
     fn public_link_and_local_file_share_one_private_copy() {

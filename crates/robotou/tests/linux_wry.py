@@ -175,7 +175,8 @@ def check(env):
     data = b"<style>" + css + b"</style><article><h1>Heading</h1></article>"
     info, pixels = render(data, width=795)
     assert "heading" in info["anchors"]
-    assert pixels.count(bytes.fromhex("10161fff")) > len(pixels) // 8
+    assert pixels[3::4].count(0) > len(pixels) // 8
+    assert any(0 < a < 255 for a in pixels[3::4])
     assert bytes.fromhex("f4f8ffff") in pixels
 
     # Deliberately omit the static fallback image. Only Canvas can draw the sunset.

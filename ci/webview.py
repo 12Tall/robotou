@@ -8,7 +8,7 @@ import tempfile
 
 
 def pdf():
-    content = b"1 0 0 rg 0 0 200 100 re f"
+    content = b"1 0 0 rg 0 0 150 100 re f"
     parts = [b"<< /Type /Catalog /Pages 2 0 R >>",
              b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
              b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources <<>> /Contents 4 0 R >>",
@@ -36,13 +36,15 @@ def check(binary, home):
     for kind, title in (("html", "static"), ("html-js", "rendered")):
         info, pixels = render(kind, html)
         assert title in info["anchors"] and info["links"][0]["href"] == "other.md", info
-        # Allow small differences from display profile conversion on macOS.
+        # Allow small differences from display profile conversion.
         r, g, b, a = pixels[4 * (200 * info["width"] + 100):][:4]
         assert b > g > r and a == 255, (kind, r, g, b, a)
         print(kind, title, info["width"], info["height"])
     info, pixels = render("pdf", pdf())
     assert info["pages"] == 1 and abs(info["height"] - 320) <= 1
     assert pixels[4 * 10000:4 * 10001] == bytes([255, 0, 0, 255])
+    if Path("/usr/bin/pdftocairo").is_file():
+        assert pixels[-1] == 0, "unpainted PDF paper should reveal the desktop background"
     print("PDF pixels and document links passed")
 
 

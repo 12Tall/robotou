@@ -13,6 +13,8 @@ pub(super) fn save_background(drive: &dyn Drive, bytes: &[u8]) -> Result<()> {
     use sha2::{Digest, Sha256};
     let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "jpg"
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         "webp"
     } else {

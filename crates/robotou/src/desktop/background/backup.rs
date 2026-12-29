@@ -1,4 +1,4 @@
-//! One background transfer at a time. The saved likes are the durable queue.
+//! One background transfer at a time. Saved likes and file uploads form the queue.
 use super::{
     cache,
     catalog::{Picture, RETIRED},
@@ -21,9 +21,10 @@ impl Backup {
         self.next = None;
     }
 
-    pub(super) fn status(&self, id: &str, likes: &Likes) -> Option<&'static str> {
+    pub(super) fn status(&self, pic: &Picture, likes: &Likes) -> Option<&'static str> {
         use robotou_core::i18n::tr;
-        if likes.count(id) == 0 || likes.hidden(id) {
+        let id = pic.sha256;
+        if !eligible(pic, likes) {
             return None;
         }
         Some(if likes.saved(id) {
@@ -38,6 +39,16 @@ impl Backup {
     }
 }
 
+fn eligible(pic: &Picture, likes: &Likes) -> bool {
+    let id = pic.sha256;
+    !likes.hidden(id)
+        && if pic.imported() {
+            likes.uploaded_file(id)
+        } else {
+            likes.count(id) > 0
+        }
+}
+
 fn picture(gallery: &Gallery, i: usize) -> Picture<'_> {
     if i < gallery.len() {
         gallery.picture(i)
@@ -47,17 +58,16 @@ fn picture(gallery: &Gallery, i: usize) -> Picture<'_> {
 }
 
 impl Background {
-    fn next_backup(&self, now: Instant) -> Option<usize> {
-        std::iter::once(self.settings.index)
+    pub(super) fn next_backup(&self, now: Instant) -> Option<usize> {
+        // Finish explicitly uploaded files even when the wallpaper is hidden.
+        let personal = self.gallery.len() - self.gallery.imported.len();
+        (personal..self.gallery.len())
+            .chain(std::iter::once(self.settings.index))
             .chain(0..self.gallery.len() + RETIRED.len())
             .find(|&i| {
                 let pic = picture(&self.gallery, i);
-                if pic.imported() {
-                    return false;
-                }
                 let id = pic.sha256;
-                self.likes.count(id) > 0
-                    && !self.likes.hidden(id)
+                eligible(&pic, &self.likes)
                     && !self.likes.saved(id)
                     && self.backup.failed.get(id).is_none_or(|until| *until <= now)
             })
@@ -82,9 +92,7 @@ impl Background {
             self.backup.active = None;
             return true;
         }
-        if !visible
-            || !self.settings.enabled
-            || self.clear_pending
+        if self.clear_pending
             || self.work.is_some()
             || self.refreshing.is_some()
             || self.backup.next.is_some_and(|due| now < due)
@@ -95,6 +103,9 @@ impl Background {
         let Some(i) = self.next_backup(now) else {
             return false;
         };
+        if (!visible || !self.settings.enabled) && !picture(&self.gallery, i).imported() {
+            return false;
+        }
         if !crate::addons::is_enabled("quark") {
             return false;
         }
@@ -125,6 +136,19 @@ impl Background {
 mod tests {
     use super::super::{Settings, PICTURES};
     use super::*;
+
+    #[test]
+    fn importing_files_does_not_upload_old_private_likes() {
+        let mut personal = PICTURES[0];
+        personal.path = "local";
+        let mut likes = Likes::default();
+        likes.add(personal.sha256);
+        assert!(!eligible(&personal, &likes));
+        likes.queue_upload(personal.sha256);
+        assert!(eligible(&personal, &likes));
+        likes.hide(personal.sha256);
+        assert!(!eligible(&personal, &likes));
+    }
 
     #[test]
     fn retired_likes_are_copied_but_never_displayed() {

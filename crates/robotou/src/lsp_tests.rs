@@ -719,6 +719,62 @@ fn completion_filters_as_you_type_and_esc_closes_it() {
 }
 
 #[test]
+fn embedded_jx_without_daemon_completes_in_local_and_old_ssh_workspaces() {
+    for remote in [false, true] {
+        let mut s = session(
+            if remote {
+                "jx-ssh-no-daemon"
+            } else {
+                "jx-local-no-daemon"
+            },
+            FakeOpts::default(),
+            &[("src/main.jx", " // ready\n")],
+        );
+        s.app.lsp = robotou_lsp::LspManager::with_spawner(
+            LspConfig::defaults(),
+            s.dir.clone(),
+            crate::remote::local_lsp_spawner(None),
+        );
+        if remote {
+            s.app
+                .lsp
+                .set_remote(s.dir.clone(), Box::new(|_, _, _, _| panic!("old host")));
+        }
+        s.open("src/main.jx");
+        s.app.handle_paste("JSON.");
+        wait_text(&mut s, "stringify");
+        assert_eq!(s.app.lsp.local_buffer_only("jx"), remote);
+        s.press(KeyCode::Esc, KeyModifiers::NONE);
+        s.app
+            .run_status_item(crate::statusbar::StatusItem::Language, (90, 38));
+        s.press(KeyCode::Enter, KeyModifiers::NONE);
+        wait_text(&mut s, "stringify");
+    }
+}
+
+#[test]
+fn jx_committed_text_triggers_completion_and_the_manager_finds_jx_lsp() {
+    let mut s = session(
+        "jx-commit",
+        FakeOpts::default(),
+        &[("src/main.jx", " // ready\n")],
+    );
+    s.open("src/main.jx");
+    s.wait_for("textDocument/didOpen");
+    assert_eq!(s.app.language_text().as_deref(), Some("JX LSP ✓"));
+    s.app.handle_paste("JSON.");
+    let request = s.wait_for("textDocument/completion");
+    assert_eq!(request["params"]["position"]["character"], 5);
+    assert_eq!(request["params"]["context"]["triggerCharacter"], ".");
+    s.app.execute("lsp.manage", vec![]).unwrap();
+    assert!(matches!(&s.app.mode, Mode::Lsp(m) if m.rows()[m.selected].contains("jx-lsp")));
+    filter_package(&mut s, "JX LSP");
+    assert!(
+        matches!(&s.app.mode, Mode::Lsp(m) if m.rows().len() == 1 && m.rows()[0].contains("built in"))
+    );
+}
+
+#[test]
 fn typing_a_dot_asks_the_server_with_the_trigger_character() {
     let mut s = session(
         "completion-dot",

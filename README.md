@@ -15,10 +15,15 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 
 ## Linux desktop
 
-Enable [Workspace background](docs/usage.md#workspace-background) from **View** to rotate Claude, Blue Fat Fish and bz.zzzmh.cn pictures together.
-Click the title bar heart to like the current picture. Each click adds a like. The slideshow only uses landscape pictures.
+Open **View → [Workspace background](docs/usage.md#workspace-background)** to choose a picture.
+Use **Upload** (u) with Ctrl or Shift to select multiple pictures, or drop them onto the open panel.
+Choose **Add URL** (n) for a direct public HTTPS image link. The slideshow pauses on the last picture added.
+With a background enabled, file previews and the agent input box are translucent by default.
+When Quark Drive is enabled and signed in, new file uploads sync automatically to `/Robotou/喜欢的背景`.
+The queue survives restarts. Press **F5** to retry. Earlier personal pictures and URL imports stay local unless you upload the files.
+Click the title bar heart to like the current picture. Each click adds a like.
 Click the slashed circle next to the heart to hide a picture. Choose **Restore last** in the background panel to undo.
-With Quark Drive enabled and signed in, liked pictures are backed up to `/Robotou/喜欢的背景`.
+With Quark Drive enabled and signed in, liked gallery pictures are backed up to `/Robotou/喜欢的背景`.
 Online galleries refresh automatically. Cached pictures and previews remain available offline.
 
 Review an agent’s proposed edits in the editor and choose which files to update on the SSH host.

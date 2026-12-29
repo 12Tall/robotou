@@ -2649,7 +2649,23 @@ impl Pane for EditorPane {
             "editor.insert_text" => {
                 if let Some(_admission) = self.edit_admission(ctx) {
                     if let Some(text) = args.first() {
+                        let before = self.active_buffer().map_or(0, Buffer::version);
                         self.insert_text(text);
+                        // Desktop IMEs commit a word (or a single period) through
+                        // the paste path. Trigger once without replaying the edit.
+                        if text.len() <= 64
+                            && self
+                                .active_path()
+                                .and_then(robotou_core::lsp::language_for_path)
+                                == Some("jx")
+                            && text.chars().all(|c| {
+                                c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '\'' | '"')
+                            })
+                        {
+                            if let Some(last) = text.chars().next_back() {
+                                self.after_key(&KeyCode::Char(last).into(), before, ctx);
+                            }
+                        }
                     }
                 }
             }

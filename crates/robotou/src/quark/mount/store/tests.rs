@@ -677,6 +677,20 @@ fn mkdir_and_touch_wait_for_visibility_without_repeating_a_write() {
 }
 
 #[test]
+fn uploaded_jpeg_backgrounds_are_stored_once_without_the_source_name() {
+    let drive = Memory::default();
+    let jpeg = b"\xff\xd8\xff\xe0JFIF\x00test";
+    save_background(&drive, jpeg).unwrap();
+    save_background(&drive, jpeg).unwrap();
+    let folder = workspace_folder(&drive, &AtomicBool::default(), "喜欢的背景").unwrap();
+    let items = drive.items.lock().unwrap();
+    let files: Vec<_> = items.iter().filter(|r| r.parent == folder.id).collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].bytes, jpeg);
+    assert!(files[0].entry.name.ends_with(".jpg"));
+}
+
+#[test]
 fn liked_backgrounds_use_a_single_private_cloud_copy() {
     let drive = Memory::default();
     let bytes = include_bytes!("../../../../../../assets/icon/robotou-48.png");

@@ -7,6 +7,15 @@ use std::process::{Command, Stdio};
 
 #[test]
 fn embedded_jx_understands_module_overlays_and_unopened_consumers() {
+    check_server(false)
+}
+
+#[test]
+fn ssh_fallback_completes_jx_without_resolving_client_files() {
+    check_server(true)
+}
+
+fn check_server(buffer_only: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let file = root.join("应用.jx");
@@ -17,8 +26,12 @@ fn embedded_jx_understands_module_overlays_and_unopened_consumers() {
     let consumer = path_to_uri(&other).unwrap();
     std::fs::write(&lib, "export fn twice(n:i32):i32 => n+n").unwrap();
     std::fs::write(&other, "import { twice } from './lib'\nprint(twice(1))").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_robotou"))
-        .args(["jx-lsp", "--stdio"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_robotou"));
+    command.args(["jx-lsp", "--stdio"]);
+    if buffer_only {
+        command.arg("--buffer-only");
+    }
+    let mut child = command
         .current_dir(&root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -70,6 +83,20 @@ fn embedded_jx_understands_module_overlays_and_unopened_consumers() {
         ),
     );
     let definition = send("textDocument/definition", pos(&uri, 1, 14));
+    if buffer_only {
+        assert!(!definition.to_string().contains(&dep), "{definition}");
+        send("textDocument/didChange", change(2, "JSON."));
+        let reply = send("textDocument/completion", pos(&uri, 0, 5));
+        assert!(reply["answer"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["label"] == "stringify"));
+        send("shutdown", Value::Null);
+        send("exit", Value::Null);
+        assert!(child.wait().unwrap().success());
+        return;
+    }
     assert_eq!(definition["answer"]["uri"], dep, "{definition}");
     assert_eq!(definition["diagnostics"][0]["diagnostics"], json!([]));
     send("textDocument/didOpen",open(&dep,"/// unsaved\nexport fn twice(n:i32):i32 => n+n\nexport fn triple(n) => n*3\nfn hidden() => 1"));

@@ -201,10 +201,22 @@ impl LspConfig {
 
     pub(crate) fn built_in(&self, language: &str) -> bool {
         language == "jx"
-            && self
-                .servers
-                .get(language)
-                .is_some_and(|s| !s.command_overridden)
+            && self.servers.get(language).is_some_and(|s| {
+                !s.command_overridden || s.command == ["robotou", "jx-lsp", "--stdio"]
+            })
+    }
+
+    /// Old settings sometimes name a standalone JX installation. Prefer it
+    /// when present. Never take over an arbitrary command, path or extra flags.
+    pub(crate) fn legacy_jx(&self, language: &str) -> bool {
+        language == "jx"
+            && self.server(language).is_some_and(|server| {
+                let cmd = &server.command;
+                cmd == &["jx-lsp"]
+                    || cmd == &["jx-lsp", "--stdio"]
+                    || cmd == &["jx", "lsp"]
+                    || cmd == &["jx", "lsp", "--stdio"]
+            })
     }
 
     /// The missing-server install policy.

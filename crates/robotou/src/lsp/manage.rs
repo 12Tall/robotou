@@ -46,11 +46,14 @@ impl Manager {
             .into_iter()
             .map(|(language, command, state)| {
                 let removing = lsp.package_removing(&language);
-                let status = if removing {
+                let status = if !lsp.enabled(&language) {
+                    t!("disabled")
+                } else if removing {
                     t!("removing")
                 } else {
                     match state {
                         CatalogState::BuiltIn => t!("built in"),
+                        CatalogState::LocalBuffer => t!("local · current file only"),
                         CatalogState::Found => "PATH".to_string(),
                         CatalogState::Missing => t!("missing"),
                         CatalogState::Installed => t!("installed"),
@@ -68,7 +71,11 @@ impl Manager {
                 let supported = plan.is_ok();
                 let package = match plan {
                     Ok(spec) => format!("{}  {}", spec.version, spec.server),
-                    Err(_) if state == CatalogState::BuiltIn => command.join(" "),
+                    Err(_)
+                        if matches!(state, CatalogState::BuiltIn | CatalogState::LocalBuffer) =>
+                    {
+                        command.join(" ")
+                    }
                     Err(reason) => {
                         format!("{}  {}", command.first().map_or("", String::as_str), reason)
                     }
@@ -89,9 +96,11 @@ impl Manager {
 
     fn matches(&self) -> impl Iterator<Item = &Row> {
         let needle = self.query.to_lowercase();
-        self.rows
-            .iter()
-            .filter(move |row| row.search.contains(&needle))
+        self.rows.iter().filter(move |row| {
+            needle
+                .split_whitespace()
+                .all(|word| row.search.contains(word))
+        })
     }
 
     pub fn header(&self) -> String {
@@ -127,7 +136,9 @@ impl Manager {
         }
         let mut keys = Vec::new();
         if let Some(row) = self.matches().nth(self.selected) {
-            if !row.removing
+            if matches!(row.state, CatalogState::BuiltIn | CatalogState::LocalBuffer) {
+                keys.push(("Enter", "Help"));
+            } else if !row.removing
                 && !self.checking
                 && (row.supported || row.state == CatalogState::Installing)
             {
@@ -164,6 +175,17 @@ impl Manager {
             return;
         };
         let language = row.language.clone();
+        if matches!(row.state, CatalogState::BuiltIn | CatalogState::LocalBuffer) && !remove {
+            app.notify(if !app.lsp.enabled(&language) {
+                t!("JX is disabled in [lsp.jx].")
+            } else if row.state == CatalogState::LocalBuffer {
+                t!("JX completion is local. Update Robotou on the SSH host for cross-module support.")
+            } else {
+                t!("JX is built in. Open a .jx file and type JSON. to see suggestions.")
+            });
+            app.mode = Mode::Lsp(self);
+            return;
+        }
         let reviewed = row.state.clone();
         let result = app.lsp.package_plan(&language);
         let reason = if self.checking {
@@ -220,6 +242,11 @@ impl App {
         });
         self.lsp.refresh_packages();
         manager.refresh(&self.lsp);
+        if let Some((language, _)) = self.language_and_state() {
+            if let Some(index) = manager.rows.iter().position(|row| row.language == language) {
+                manager.choose(index);
+            }
+        }
         self.overlay_scrollbar_content.changed();
         self.mode = Mode::Lsp(manager);
         Ok(())

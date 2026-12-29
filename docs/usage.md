@@ -292,10 +292,17 @@ can reload the document and discard temporary form input. Changes in the preview
 ### Workspace background
 
 In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
+With a picture enabled, the Agent panel, its message input and the paper behind Markdown,
+unstyled HTML and PDF previews are translucent. The Agent panel darkens the picture under
+instructions and tool output. Text, selections, photos and explicitly painted page colors
+keep their own colors. PDF transparency uses Poppler's `pdftocairo`. On systems with only
+`pdftoppm`, PDF pages keep a white background. Private dialogs stay opaque.
 Use **Enable** or select a thumbnail. This feature is off by default. All sources share one slideshow.
 The source label identifies the current image. **Credits** shows its attribution and terms.
 
-Click **Upload** (**u**) to choose a local file or drop a picture onto the window with the panel open.
+Click **Upload** (**u**) and use Ctrl or Shift to select multiple files. You can also drop several
+files onto the window with the panel open. Files are processed one at a time. Invalid files
+are skipped and the last successful image becomes the background. Esc stops the remaining imports.
 Click **Add URL** (**n**) and paste a direct public HTTPS image link. Redirects are disabled.
 Press **Enter** or **Ctrl+S** to add the image, **Ctrl+U** to clear the field or **Esc** to cancel.
 The picture becomes the active background and the slideshow pauses. Press **Slideshow** to resume.
@@ -303,7 +310,10 @@ The picture becomes the active background and the slideshow pauses. Press **Slid
 You can keep up to 48 personal pictures, including portraits, in `data/workspace-background/`.
 PNG, JPEG and WebP are supported up to 16 MiB, 8192 pixels per side and 16,777,216 pixels total.
 Robotou saves a local copy without retaining the source URL or path. Clearing the cache keeps these copies.
-Personal pictures stay on this device even when liked.
+New file uploads sync automatically to `/Robotou/喜欢的背景` when Quark Drive is enabled and
+signed in. The upload queue survives a restart. Files are named by content hash, with their
+original bytes and metadata. Pictures added only by URL and earlier private pictures stay local
+until you explicitly upload the same file. Likes on personal pictures alone never trigger sync.
 
 Built-in and online catalog pictures must be at least 1.2 times as wide as they are tall.
 This filter also applies to new downloads and previously cached previews.
@@ -2870,8 +2880,14 @@ Completion and parameter help pop up on the characters each server declares (`.`
 ### JX
 
 Open [main.jx](../examples/jx/main.jx) to start the embedded JX 0.16.0 server.
-Editing works offline. SSH workspaces use the remote Robotou executable. Update the
-host server too, or set `[lsp.jx]` with `command = ["jx", "lsp", "--stdio"]` for a host with JX.
+Editing works offline. Look for **JX LSP ✓** on the status bar. Click it and choose **Complete**
+to request suggestions without a shortcut. In **Manage language servers**, Ctrl+F finds
+`JX LSP` and Enter on the built-in entry shows help.
+
+SSH workspaces use the remote Robotou executable. If the host lacks the embedded service,
+the client offers completions for the current file without reading imports on the client.
+The status bar shows **current file only**. For cross-module support, update Robotou on
+the host and reconnect, or set `[lsp.jx]` with `command = ["jx", "lsp", "--stdio"]` for a host with JX.
 Set `enabled = false` to keep just the syntax highlighting.
 
 - Type `result.` for fields or `JSON.` for methods. Ctrl+Space requests suggestions.

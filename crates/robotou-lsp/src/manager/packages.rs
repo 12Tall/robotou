@@ -66,6 +66,7 @@ impl LspManager {
                     language.to_owned(),
                     server.command[0].clone(),
                     self.config.built_in(language),
+                    self.config.legacy_jx(language),
                     !server.command_overridden && install::spec(language).is_some(),
                 ))
             })
@@ -75,15 +76,17 @@ impl LspManager {
         std::thread::spawn(move || {
             let result = candidates
                 .into_iter()
-                .map(|(language, command, built_in, managed)| {
+                .map(|(language, command, built_in, legacy_jx, managed)| {
                     let state = if built_in {
                         if resolve(&language, &command, true)?.is_some() {
                             CatalogState::BuiltIn
                         } else {
-                            CatalogState::Missing
+                            CatalogState::LocalBuffer
                         }
                     } else if resolve(&language, &command, false)?.is_some() {
                         CatalogState::Found
+                    } else if legacy_jx {
+                        CatalogState::LocalBuffer
                     } else if managed && resolve(&language, &command, true)?.is_some() {
                         CatalogState::Installed
                     } else {

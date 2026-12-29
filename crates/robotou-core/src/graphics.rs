@@ -72,6 +72,8 @@ pub enum Raster {
     Page {
         rgba: Arc<Vec<u8>>,
         top: u32,
+        /// Markdown uses light ink, unstyled HTML and PDF use dark ink.
+        dark: bool,
     },
     /// A private note is painted only in its own plugin window.
     MemoBody {
@@ -97,6 +99,12 @@ pub struct CommitNode {
 
 #[derive(Clone, Debug)]
 pub enum Graphic {
+    /// Blend only the matching cell background with the desktop wallpaper.
+    Backdrop {
+        area: Rect,
+        color: Color,
+        opacity: u8,
+    },
     /// Desktop treatment of a cell surface. Text terminals keep their original cells.
     Rounded { area: Rect, outline: bool },
     Icon {
@@ -146,6 +154,15 @@ fn record(g: Graphic) {
         }
     });
 }
+pub fn backdrop(area: Rect, color: Color, opacity: u8) {
+    if !area.is_empty() {
+        record(Graphic::Backdrop {
+            area,
+            color,
+            opacity,
+        });
+    }
+}
 pub fn rounded(area: Rect, outline: bool) {
     if !area.is_empty() {
         record(Graphic::Rounded { area, outline });
@@ -171,7 +188,7 @@ pub fn graph(x: u16, y: u16, glyph: char, color: Color, node: Option<CommitNode>
 pub fn raster(area: Rect, width: u32, height: u32, pixels: Raster) {
     let (channels, len, start) = match &pixels {
         Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (3, rgb.len(), 0),
-        Raster::Page { rgba, top }
+        Raster::Page { rgba, top, .. }
         | Raster::MemoBody { rgba, top }
         | Raster::MailBody { rgba, top } => (4, rgba.len(), *top),
     };

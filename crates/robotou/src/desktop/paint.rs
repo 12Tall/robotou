@@ -71,6 +71,7 @@ pub(super) fn blend(a: u32, b: u32, alpha: u8) -> u32 {
 pub(super) struct Canvas<'a> {
     pixels: &'a mut [u32],
     background: Option<&'a [u32]>,
+    backdrops: Vec<(Rect, Color, u8)>,
     width: usize,
     height: usize,
     cw: usize,
@@ -80,6 +81,7 @@ impl<'a> Canvas<'a> {
     pub(super) fn new(pixels: &'a mut [u32], width: usize, (cw, ch): (u16, u16)) -> Self {
         Self {
             background: None,
+            backdrops: Vec::new(),
             height: pixels.len() / width,
             pixels,
             width,
@@ -104,6 +106,34 @@ impl<'a> Canvas<'a> {
         if x < self.width && y < self.height {
             let p = &mut self.pixels[y * self.width + x];
             *p = blend(*p, c, a);
+        }
+    }
+    fn opacity(&self, col: u16, row: u16, color: Color) -> u8 {
+        if self.background.is_some() {
+            for &(area, tint, opacity) in &self.backdrops {
+                if color == tint && area.contains((col, row).into()) {
+                    return opacity;
+                }
+            }
+        }
+        255
+    }
+
+    // Sample the original wallpaper, never text or an earlier layer of the frame.
+    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32, opacity: u8) {
+        let Some(wall) = self.background.filter(|_| opacity < 255) else {
+            return self.rect(x, y, w, h, color);
+        };
+        let width = w.min(self.width.saturating_sub(x));
+        if width == 0 {
+            return;
+        }
+        for row in y..(y + h).min(self.height) {
+            let start = row * self.width + x;
+            let range = start..start + width;
+            for (dst, src) in self.pixels[range.clone()].iter_mut().zip(&wall[range]) {
+                *dst = blend(*src, color, opacity);
+            }
         }
     }
     // Only replace the border cells and corner pixels. Glyphs, selections and mouse
@@ -131,6 +161,8 @@ impl<'a> Canvas<'a> {
             BG
         };
         let fill = rgb(cell.bg, BG);
+        let opacity = self.opacity(area.x, area.y, cell.bg);
+        let outer_opacity = self.opacity(area.x, area.y, Color::Reset);
         let edge = if cell.modifier.contains(Modifier::DIM) {
             blend(fill, rgb(cell.fg, FG), 96)
         } else {
@@ -139,10 +171,10 @@ impl<'a> Canvas<'a> {
         let stroke = if outline { (radius / 6).max(1) } else { 0 };
         if outline {
             for top in [y, y + h - self.ch] {
-                self.rect(x, top, w, self.ch, fill);
+                self.fill(x, top, w, self.ch, fill, opacity);
             }
             for left in [x, x + w - self.cw] {
-                self.rect(left, y, self.cw, h, fill);
+                self.fill(left, y, self.cw, h, fill, opacity);
             }
             for top in [y, y + h - stroke] {
                 self.rect(x, top, w, stroke, edge);
@@ -159,7 +191,19 @@ impl<'a> Canvas<'a> {
                 let coverage = |v: f32| ((v + 0.5) * 255.0) as u8;
                 for col in [x + i, x + w - 1 - i] {
                     for row in [y + j, y + h - 1 - j] {
+                        let outside = if outside == BG && col < self.width && row < self.height {
+                            self.background.map_or(BG, |wall| {
+                                blend(wall[row * self.width + col], BG, outer_opacity)
+                            })
+                        } else {
+                            outside
+                        };
                         if outline {
+                            let fill = self
+                                .pixels
+                                .get(row * self.width + col)
+                                .copied()
+                                .unwrap_or(fill);
                             let ink = blend(edge, fill, coverage(d - stroke as f32));
                             self.pixel(col, row, blend(outside, ink, coverage(d)), 255);
                         } else {
@@ -218,9 +262,16 @@ impl<'a> Canvas<'a> {
         );
         let (bytes, channels, top, offset): (&[u8], usize, usize, usize) = match pixels {
             Raster::Photo(rgb) | Raster::ModalPhoto(rgb) => (rgb, 3, 0, ah.saturating_sub(h) / 2),
-            Raster::Page { rgba, top }
+            Raster::Page { rgba, top, .. }
             | Raster::MemoBody { rgba, top }
             | Raster::MailBody { rgba, top } => (rgba, 4, *top as usize, 0),
+        };
+        let paper = match pixels {
+            Raster::Page { dark: true, .. } => Some((BG, 118)),
+            Raster::Page { dark: false, .. } => Some((0xffffff, 192)),
+            Raster::MemoBody { .. } => Some((BG, 255)),
+            Raster::MailBody { .. } => Some((0xffffff, 255)),
+            _ => None,
         };
         let x = area.x as usize * self.cw + aw.saturating_sub(w) / 2;
         let y = area.y as usize * self.ch + offset;
@@ -240,10 +291,14 @@ impl<'a> Canvas<'a> {
                 if !blocked.contains(&(x + i)) {
                     let ink = u32::from_be_bytes([0, p[0], p[1], p[2]]);
                     let dst = &mut self.pixels[dest + i];
-                    *dst = if channels == 3 {
+                    *dst = if channels == 3 || p[3] == 255 {
                         ink
                     } else {
-                        blend(*dst, ink, p[3])
+                        let base = paper.map_or(*dst, |(color, alpha)| {
+                            self.background
+                                .map_or(color, |wall| blend(wall[dest + i], color, alpha))
+                        });
+                        blend(base, ink, p[3])
                     };
                 }
             }
@@ -487,6 +542,13 @@ impl Painter {
         if (plain || menu.is_some()) && workspace {
             for g in scene {
                 match g {
+                    Graphic::Backdrop {
+                        area,
+                        color,
+                        opacity,
+                    } if plain && modal.is_none() => {
+                        buf.backdrops.push((area, color, opacity));
+                    }
                     Graphic::Rounded { area, outline }
                         if plain
                             && modal.is_none()
@@ -614,8 +676,9 @@ impl Painter {
             decor.retain(|&(x, y), _| !rect.intersects(Rect::new(x, y, 2, 1)));
             nodes.retain(|&(x, y), _| !rect.contains((x, y).into()));
         }
-        // Keep popups, image viewers, and sensitive dialogs opaque.
-        if !plain || !workspace || modal.is_some() {
+        // Photos keep their native pixels. Only the viewer margins show wallpaper.
+        // Keep popups and sensitive dialogs opaque.
+        if !plain || modal.is_some() {
             buf.background = None;
         }
         self.draw_cells(&mut buf, grid, |x, y| {
@@ -779,8 +842,15 @@ impl Painter {
                         let right = if last { inset } else { 0 };
                         buf.rect(x + left, y + dy, cw.saturating_sub(left + right), 1, bg);
                     }
-                } else if bg != base {
-                    buf.rect(x, y, cw * cells, ch, bg);
+                } else {
+                    let opacity = if c.modifier.contains(Modifier::REVERSED) {
+                        255
+                    } else {
+                        buf.opacity(col, row, c.bg)
+                    };
+                    if bg != base || opacity < 255 {
+                        buf.fill(x, y, cw * cells, ch, bg, opacity);
+                    }
                 }
                 if c.modifier.contains(Modifier::UNDERLINED) {
                     buf.rect(x, y + ch - 2, cw * cells, 1, fg);
@@ -1040,12 +1110,79 @@ mod tests {
         assert_eq!(frame.iter().filter(|v| **v != 0).count(), 1);
     }
     #[test]
+    fn agent_composer_and_rounded_padding_share_a_tint_but_controls_stay_solid() {
+        let mut grid = Buffer::empty(Rect::new(0, 0, 9, 10));
+        let area = Rect::new(1, 1, 7, 7);
+        let input = Rect::new(1, 3, 7, 5);
+        let tint = Color::Rgb(11, 16, 25);
+        grid.set_style(
+            input,
+            ratatui::style::Style::default().bg(tint).fg(Color::Cyan),
+        );
+        grid[(3, 4)].set_bg(Color::Cyan);
+        grid[(4, 4)].set_style(ratatui::style::Style::default().add_modifier(Modifier::REVERSED));
+        let mut pixels = vec![0; 72 * 160];
+        let wallpaper = vec![0x808080; pixels.len()];
+        let mut canvas = Canvas::new(&mut pixels, 72, (8, 16)).with_background(Some(&wallpaper));
+        canvas.backdrops = vec![(area, Color::Reset, 116), (input, tint, 148)];
+        Painter::new().draw_cells(&mut canvas, &grid, |_, _| false);
+        canvas.round_surface(&grid, input, true);
+        let at = |x: usize, y: usize| pixels[y * 72 + x];
+        assert_eq!(at(0, 32), wallpaper[0]);
+        assert_eq!(at(10, 32), blend(wallpaper[0], BG, 116));
+        assert_eq!(at(8, 48), at(10, 32));
+        assert_eq!(at(16, 65), blend(wallpaper[0], rgb(tint, BG), 148));
+        assert_eq!(at(16, 49), at(16, 65));
+        assert_eq!(at(16, 48), rgb(Color::Cyan, FG));
+        assert_eq!(at(24, 65), rgb(Color::Cyan, FG));
+        assert_eq!(at(32, 65), rgb(Color::Cyan, FG));
+    }
+
+    #[test]
+    fn paper_blends_under_ink_without_changing_photos_or_private_readers() {
+        let rgba = Arc::new(vec![0, 0, 0, 0, 255, 255, 255, 255, 20, 30, 40, 128]);
+        let wall = [0x7090af; 3];
+        let draw = |raster, wallpaper: bool| {
+            let mut pixels = [0; 3];
+            Canvas::new(&mut pixels, 3, (1, 1))
+                .with_background(wallpaper.then_some(&wall))
+                .raster(Rect::new(0, 0, 3, 1), 3, 1, &raster, None);
+            pixels
+        };
+        for (dark, color, opacity) in [(true, BG, 118), (false, 0xffffff, 192)] {
+            let page = Raster::Page {
+                rgba: rgba.clone(),
+                top: 0,
+                dark,
+            };
+            let paper = blend(wall[0], color, opacity);
+            assert_eq!(
+                draw(page.clone(), true),
+                [paper, 0xffffff, blend(paper, 0x141e28, 128)]
+            );
+            assert_eq!(draw(page, false)[0], color);
+        }
+        assert_eq!(
+            draw(
+                Raster::MemoBody {
+                    rgba: rgba.clone(),
+                    top: 0
+                },
+                true
+            )[0],
+            BG
+        );
+        assert_eq!(draw(Raster::MailBody { rgba, top: 0 }, true)[0], 0xffffff);
+    }
+
+    #[test]
     fn document_skips_scrolled_rows_and_preserves_partial_last_row() {
         let mut frame = vec![0; 4 * 6];
         let mut canvas = Canvas::new(&mut frame, 4, (2, 2));
         let pixels = Raster::Page {
             rgba: Arc::new(vec![0, 0, 255, 255, 0, 255, 0, 255]),
             top: 1,
+            dark: true,
         };
         canvas.raster(Rect::new(1, 1, 1, 2), 1, 2, &pixels, None);
         assert_eq!(frame[2 * 4 + 2], 0xff00);

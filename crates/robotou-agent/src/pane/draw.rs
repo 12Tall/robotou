@@ -42,7 +42,11 @@ fn accent() -> Style {
 }
 
 fn dim() -> Style {
-    Style::default().add_modifier(Modifier::DIM)
+    if robotou_core::graphics::cell_size().is_some() {
+        Style::default().fg(Color::Rgb(179, 198, 219))
+    } else {
+        Style::default().add_modifier(Modifier::DIM)
+    }
 }
 
 /// The colours of one kind of message bubble. A bubble's background is fixed, so its text takes
@@ -62,14 +66,14 @@ const USER_TONE: Tone = Tone {
     bg: Color::Rgb(22, 53, 50),
     ink: Color::Rgb(134, 239, 172),
     rule: Color::Rgb(43, 100, 93),
-    text: Color::Rgb(230, 244, 241),
+    text: Color::Rgb(238, 251, 248),
 };
 
 const ASSISTANT_TONE: Tone = Tone {
     bg: Color::Rgb(29, 41, 64),
     ink: Color::Rgb(103, 232, 249),
     rule: Color::Rgb(49, 71, 107),
-    text: Color::Rgb(226, 232, 240),
+    text: Color::Rgb(239, 245, 255),
 };
 
 /// Attachment chips under a message, on the user bubble.
@@ -161,20 +165,23 @@ pub(super) fn render(
         Constraint::Length((reference_h + input_h + overhead) as u16),
     ])
     .areas(rest);
+    // Keep instructions and tool output readable even over bright pictures.
+    robotou_core::graphics::backdrop(area, Color::Reset, 116);
+    let input_bg = Color::Rgb(11, 16, 25);
+    robotou_core::graphics::backdrop(composer_area, input_bg, 148);
     let inner = if framed {
         let frame = Block::bordered()
             .border_type(BorderType::Rounded)
-            .style(
-                Style::default()
-                    .bg(Color::Rgb(11, 16, 25))
-                    .fg(Color::Rgb(226, 232, 240)),
-            )
+            .style(Style::default().bg(input_bg).fg(Color::Rgb(239, 245, 255)))
             .border_style(if focused { accent().fg(CHIP) } else { dim() });
         let inner = frame.inner(composer_area);
         frame.render(composer_area, buf);
         robotou_core::graphics::rounded(composer_area, true);
         inner
     } else {
+        if robotou_core::graphics::cell_size().is_some() {
+            buf.set_style(composer_area, Style::default().bg(input_bg));
+        }
         composer_area
     };
     let [references_area, input_area, _spacer, footer] = Layout::vertical([

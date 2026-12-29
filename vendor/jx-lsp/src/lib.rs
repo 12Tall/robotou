@@ -26,7 +26,7 @@ mod vm;
 
 use vm::Vm;
 
-pub use lsp::run;
+pub use lsp::{run, serve};
 
 /// UTF-8 byte ranges and indices into the JX semantic token legend.
 pub fn spans(source: &str) -> Vec<(usize, usize, u8)> {

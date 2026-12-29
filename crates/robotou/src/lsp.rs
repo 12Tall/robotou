@@ -314,6 +314,9 @@ impl App {
         let Some((language, root)) = self.lsp.key_for_path(path) else {
             return Some(t!("no language server for this file"));
         };
+        if language == "jx" && !self.lsp.enabled(&language) {
+            return Some(t!("JX is disabled in [lsp.jx]."));
+        }
         let live = self.lsp.status().iter().any(|server| {
             server.language == language
                 && server.root == root
@@ -659,11 +662,17 @@ impl App {
             let state = match state {
                 robotou_lsp::CatalogState::Running => t!("running"),
                 robotou_lsp::CatalogState::BuiltIn => t!("built in"),
+                robotou_lsp::CatalogState::LocalBuffer => t!("local · current file only"),
                 robotou_lsp::CatalogState::Found => t!("found on PATH"),
                 robotou_lsp::CatalogState::Unchecked => t!("not checked on host"),
                 robotou_lsp::CatalogState::Missing => t!("missing"),
                 robotou_lsp::CatalogState::Installing => t!("installing"),
                 robotou_lsp::CatalogState::Installed => t!("installed by robotou"),
+            };
+            let state = if self.lsp.enabled(&language) {
+                state
+            } else {
+                t!("disabled")
             };
             out.push_str(&format!("{language}  {}  {state}\n", command.join(" ")));
         }

@@ -53,6 +53,44 @@ pub(super) fn render(data: Vec<u8>, width: u32, page: u32) -> Result<()> {
         }
     }
     ensure!(page <= pages);
+    // Poppler's Cairo backend preserves the difference between unpainted
+    // paper and an intentionally white figure. Older installs may only have PPM.
+    if std::path::Path::new("/usr/bin/pdftocairo").is_file() {
+        let png = convert(
+            "/usr/bin/pdftocairo",
+            &[
+                "-png",
+                "-transp",
+                "-f",
+                &number,
+                "-l",
+                &number,
+                "-singlefile",
+                "-scale-to",
+                &longest.clamp(64, 3900).to_string(),
+                "-",
+            ],
+            &mut input,
+            (5 * MAX_PIXELS) as u64,
+        )?;
+        let mut reader =
+            image::ImageReader::with_format(io::Cursor::new(png), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4000);
+        limits.max_image_height = Some(4000);
+        reader.limits(limits);
+        let rgba = reader.decode()?.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut output = io::BufWriter::new(io::stdout().lock());
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({"width":width,"height":height,"pages":pages})
+        )?;
+        output.write_all(&rgba)?;
+        output.flush()?;
+        return Ok(());
+    }
     let ppm = convert(
         "/usr/bin/pdftoppm",
         &[

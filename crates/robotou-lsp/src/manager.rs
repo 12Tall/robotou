@@ -114,6 +114,8 @@ pub enum ServerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogState {
     BuiltIn,
+    /// The host predates the embedded service. The client handles open buffers.
+    LocalBuffer,
     Running,
     Found,
     /// The host has not answered a lookup for this language in this workspace.
@@ -221,6 +223,7 @@ struct Installation {
 
 struct SpawnResult {
     id: ClientId,
+    local_buffer: bool,
     key: Key,
     name: String,
     recovery: u64,
@@ -231,7 +234,7 @@ struct SpawnResult {
 pub struct LspManager {
     config: LspConfig,
     workspace: PathBuf,
-    spawner: Spawner,
+    spawner: Arc<Mutex<Spawner>>,
     events_tx: Sender<(ClientId, Incoming)>,
     events_rx: Receiver<(ClientId, Incoming)>,
     spawns_tx: Sender<SpawnResult>,
@@ -285,7 +288,7 @@ impl LspManager {
         LspManager {
             config,
             workspace,
-            spawner,
+            spawner: Arc::new(Mutex::new(spawner)),
             events_tx,
             events_rx,
             spawns_tx,
@@ -327,6 +330,14 @@ impl LspManager {
             .get(&path)
             .map(|doc| doc.key.0.as_str())
             .or_else(|| language_for_path(&path))
+    }
+
+    pub fn local_buffer_only(&self, language: &str) -> bool {
+        self.remote_states.get(language) == Some(&CatalogState::LocalBuffer)
+    }
+
+    pub fn enabled(&self, language: &str) -> bool {
+        self.config.server(language).is_some()
     }
 
     /// Applies a document change from the editor, and forwards it to the server if it is ready.
@@ -417,6 +428,11 @@ impl LspManager {
         language: &str,
         platform: &crate::install::Platform,
     ) -> Result<(crate::install::InstallSpec, &str), String> {
+        if self.config.built_in(language) && self.enabled(language) {
+            return Err(t!(
+                "JX is built in. Open a .jx file and type JSON. to see suggestions."
+            ));
+        }
         let server = self
             .config
             .server(language)
@@ -683,6 +699,8 @@ impl LspManager {
             .map(|(language, command)| {
                 let state = if self.package_installing(language) {
                     CatalogState::Installing
+                } else if self.local_buffer_only(language) {
+                    CatalogState::LocalBuffer
                 } else if show_running && self.package_running(language) {
                     CatalogState::Running
                 } else if self.remote.is_some() {
@@ -690,7 +708,7 @@ impl LspManager {
                         .get(language)
                         .cloned()
                         .unwrap_or(CatalogState::Unchecked)
-                } else if self.config.built_in(language) {
+                } else if self.config.built_in(language) || self.missing_legacy_jx(language) {
                     CatalogState::BuiltIn
                 } else if data.is_some_and(|data| {
                     crate::install::spec(language).is_some_and(|spec| {
@@ -712,6 +730,14 @@ impl LspManager {
                 (language.to_string(), command.to_vec(), state)
             })
             .collect()
+    }
+
+    fn missing_legacy_jx(&self, language: &str) -> bool {
+        self.config.legacy_jx(language)
+            && self
+                .config
+                .server(language)
+                .is_some_and(|server| crate::install::on_path(server.command[0].as_ref()).is_none())
     }
 
     /// Every server the manager knows, sorted by language and root.
@@ -1006,14 +1032,12 @@ impl LspManager {
         let remote = self.remote.as_ref().and_then(|(root, spawner, installer)| {
             (*root == key.1).then(|| (Arc::clone(spawner), installer.clone()))
         });
-        if self.config.built_in(&language) && remote.is_none() {
+        if remote.is_none()
+            && (self.config.built_in(&language) || self.missing_legacy_jx(&language))
+        {
             // Never search a workspace or PATH for our own executable.
-            match std::env::current_exe().and_then(|path| {
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| io::ErrorKind::InvalidData.into())
-            }) {
-                Ok(program) => argv[0] = program,
+            match builtin_program() {
+                Ok(program) => argv = vec![program, "jx-lsp".into(), "--stdio".into()],
                 Err(error) => {
                     self.spawn_failed(key, &argv[0], error, false);
                     return false;
@@ -1051,15 +1075,20 @@ impl LspManager {
             let cwd = key.1.clone();
             let name = argv[0].clone();
             let recovery = self.remote_recovery;
-            let private = !server.command_overridden;
+            let builtin = self.config.built_in(&language);
+            let private = !server.command_overridden || builtin;
+            let fallback =
+                (builtin || self.config.legacy_jx(&language)).then(|| Arc::clone(&self.spawner));
             std::thread::spawn(move || {
                 let windows = installer
                     .as_ref()
                     .is_some_and(|host| host.platform.windows());
                 let resolved = match installer {
                     Some(installer) => (installer.resolve)(&language, &argv[0], private),
+                    None if fallback.is_some() => Ok(None),
                     None => Ok(Some(argv[0].clone())),
                 };
+                let local_buffer = fallback.is_some() && matches!(resolved, Ok(None));
                 let spawned = match resolved {
                     Ok(Some(program)) => {
                         argv[0] = program;
@@ -1073,12 +1102,25 @@ impl LspManager {
                             events,
                         )
                     }
-                    Ok(None) => Err(io::Error::from(io::ErrorKind::NotFound)),
+                    Ok(None) => fallback.map_or_else(
+                        || Err(io::ErrorKind::NotFound.into()),
+                        |local| {
+                            let argv = [
+                                builtin_program()?,
+                                "jx-lsp".into(),
+                                "--stdio".into(),
+                                "--buffer-only".into(),
+                            ];
+                            let mut spawn = local.lock().unwrap_or_else(PoisonError::into_inner);
+                            spawn(id, &argv, &cwd, events)
+                        },
+                    ),
                     Err(error) => Err(error),
                 }
                 .map(|client| SpawnedClient(Some(client)));
                 let _ = result.send(SpawnResult {
                     id,
+                    local_buffer,
                     key,
                     name,
                     recovery,
@@ -1087,15 +1129,16 @@ impl LspManager {
             });
             return true;
         }
-        match launch_server(
-            &mut self.spawner,
+        let result = launch_server(
+            &mut self.spawner.lock().unwrap_or_else(PoisonError::into_inner),
             powershell,
             cfg!(windows),
             id,
             &argv,
             &key.1,
             self.events_tx.clone(),
-        ) {
+        );
+        match result {
             Ok(client) => {
                 self.install_client(key, id, client);
                 true
@@ -1146,6 +1189,13 @@ impl LspManager {
         }
         match spawned.result {
             Ok(client) => {
+                if spawned.local_buffer {
+                    self.remote_states
+                        .insert(spawned.key.0.clone(), CatalogState::LocalBuffer);
+                    self.out.push(LspReply::Status {
+                        message: t!("JX completion is local. Update Robotou on the SSH host for cross-module support."),
+                    });
+                }
                 let mut client = client.take();
                 let state = if client
                     .request(
@@ -1549,6 +1599,13 @@ impl Drop for LspManager {
         self.reset_install_target();
         self.shutdown_all();
     }
+}
+
+fn builtin_program() -> io::Result<String> {
+    std::env::current_exe()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 fn stop_client(client: Client, remote: bool) {

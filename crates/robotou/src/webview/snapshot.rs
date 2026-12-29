@@ -211,7 +211,7 @@ fn capture(
                 } else {
                     SnapshotRegion::FullDocument
                 },
-                SnapshotOptions::NONE,
+                SnapshotOptions::TRANSPARENT_BACKGROUND,
                 gio::Cancellable::NONE,
                 move |result| {
                     let ok =
@@ -257,6 +257,13 @@ fn emit(surface: cairo::Surface, metrics: &str, viewport: usize) -> Result<()> {
                 px.rotate_left(1);
                 if opaque {
                     px[3] = 255;
+                } else if (1..255).contains(&px[3]) {
+                    // Cairo supplies premultiplied ARGB. The raster compositor
+                    // expects straight RGBA, including antialiased glyph edges.
+                    let alpha = u16::from(px[3]);
+                    for channel in &mut px[..3] {
+                        *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                    }
                 }
             }
             if let Err(e) = out.write_all(&row) {

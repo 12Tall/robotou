@@ -236,6 +236,17 @@ impl App {
                         Some(ServerState::Stopped) | None => tr("stopped").to_string(),
                     };
                     lines.push(format!("{name} · {state_label}"));
+                    if lang == "jx" {
+                        if !self.lsp.enabled(&lang) {
+                            lines.push(t!("JX is disabled in [lsp.jx]."));
+                        } else {
+                            lines
+                                .push(self.with_shortcut(tr("Complete").into(), "editor.complete"));
+                            if self.lsp.local_buffer_only(&lang) {
+                                lines.push(t!("JX completion is local. Update Robotou on the SSH host for cross-module support."));
+                            }
+                        }
+                    }
                 } else {
                     lines.push(tr("Language server").to_string());
                 }

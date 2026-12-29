@@ -808,6 +808,8 @@ impl Pane for RichPane {
                 robotou_core::graphics::Raster::Page {
                     rgba: Arc::clone(&picture.rgba),
                     top: self.scroll,
+                    dark: self.kind == Kind::Markdown
+                        || self.path.as_deref().is_some_and(is_markdown),
                 }
             },
         );

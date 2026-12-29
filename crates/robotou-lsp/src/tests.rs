@@ -1825,6 +1825,52 @@ fn document_symbols_are_flattened_in_order_with_their_containers() {
 }
 
 #[test]
+fn old_ssh_host_uses_the_embedded_jx_buffer_server_and_keeps_pending_calls() {
+    let root = project("jx-old-host");
+    let (tx, log) = channel();
+    let mut fake = fake_spawner(FakeOpts::default(), tx, Arc::new(AtomicUsize::new(0)));
+    let mut manager = LspManager::with_spawner(
+        LspConfig::defaults(),
+        root.clone(),
+        Box::new(move |id, argv, cwd, events| {
+            assert_eq!(Path::new(&argv[0]), std::env::current_exe().unwrap());
+            assert_eq!(&argv[1..], ["jx-lsp", "--stdio", "--buffer-only"]);
+            fake(id, argv, cwd, events)
+        }),
+    );
+    manager.set_remote_with_installer(
+        root.clone(),
+        Box::new(|_, _, _, _| panic!("no host executable")),
+        Some(crate::RemoteInstaller {
+            platform: crate::install::Platform::new("linux", "x86_64"),
+            install: Arc::new(|_, _| unreachable!()),
+            resolve: Arc::new(|_, _, _| Ok(None)),
+            uninstall: Arc::new(|_| unreachable!()),
+        }),
+    );
+    let path = root.join("example.jx");
+    manager.sync(DocSync::Open {
+        path: path.clone(),
+        version: 1,
+        language: "jx".into(),
+        text: "JSON.".into(),
+    });
+    manager.call(LspCall {
+        path,
+        version: 1,
+        kind: LspCallKind::Completion {
+            pos: LspPos::new(0, 5),
+            trigger: Some('.'),
+        },
+    });
+    wait_running(&mut manager);
+    assert!(manager.local_buffer_only("jx"));
+    while log.recv_timeout(TIMEOUT).unwrap()["method"] != "textDocument/completion" {}
+    manager.clear_remote();
+    assert!(!manager.local_buffer_only("jx"));
+}
+
+#[test]
 fn jx_remote_uses_the_host_executable_and_honors_overrides() {
     for (config, expected, builtin) in [
         (

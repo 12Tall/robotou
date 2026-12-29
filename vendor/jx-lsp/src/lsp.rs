@@ -22,7 +22,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         [] | [_] if args.is_empty() || args[0] == "--stdio" => {
-            serve().map_err(|e| format!("jx-lsp: {e}"))?;
+            serve(io::stdin().lock(), io::stdout().lock(), false)
+                .map_err(|e| format!("jx-lsp: {e}"))?;
+        }
+        [stdio, scope] if stdio == "--stdio" && scope == "--buffer-only" => {
+            serve(io::stdin().lock(), io::stdout().lock(), true)
+                .map_err(|e| format!("jx-lsp: {e}"))?;
         }
         _ => return Err(USAGE.into()),
     }
@@ -49,6 +54,9 @@ struct Document {
 #[derive(Default)]
 struct Server {
     state: State,
+    // An older SSH host may not have a server. Never resolve its imports
+    // against the client filesystem or infer modules from a partial cache.
+    buffer_only: bool,
     root: Option<PathBuf>,
     // The client takes parameter labels as ranges.
     offsets: bool,
@@ -59,10 +67,16 @@ struct Server {
     warm: crate::vm::Warm,
 }
 
-fn serve() -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut out = io::stdout().lock();
-    let mut server = Server::default();
+/// Serve one workspace over a private transport, without launching an executable.
+pub fn serve(
+    mut input: impl io::BufRead,
+    mut out: impl Write,
+    buffer_only: bool,
+) -> io::Result<()> {
+    let mut server = Server {
+        buffer_only,
+        ..Server::default()
+    };
     while let Some(bytes) = wire::read(&mut input)? {
         let message = match Message::parse(&bytes) {
             Ok(message) => message,
@@ -100,6 +114,7 @@ impl Server {
             }
             self.state = State::Ready;
             self.root = text(params, "rootUri")
+                .filter(|_| !self.buffer_only)
                 .and_then(|uri| document::local_path(&uri))
                 .and_then(|path| path.canonicalize().ok())
                 .filter(|path| path.parent().is_some() && path.is_dir());
@@ -231,7 +246,11 @@ impl Server {
                 _ => None,
             };
             let Some(source) = source else { return Ok(()) };
-            let path = document::file_path(&uri);
+            let path = if self.buffer_only {
+                None
+            } else {
+                document::file_path(&uri)
+            };
             self.docs.insert(
                 uri.clone(),
                 Document {

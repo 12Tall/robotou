@@ -12,6 +12,9 @@ use std::{
 pub(super) struct Likes {
     hearts: BTreeMap<String, u32>,
     saved: std::collections::BTreeSet<String>,
+    // File uploads opt in by digest. Old personal pictures and URL imports
+    // remain private even when they already have likes.
+    uploads: std::collections::BTreeSet<String>,
     // Preserve dismissal order for undo, independent of changes in gallery order.
     hidden: Vec<String>,
     #[serde(skip)]
@@ -25,6 +28,12 @@ pub(super) struct Likes {
 }
 
 impl Likes {
+    pub(super) fn queue_upload(&mut self, id: &str) {
+        self.dirty |= self.uploads.insert(id.to_owned());
+    }
+    pub(super) fn uploaded_file(&self, id: &str) -> bool {
+        self.uploads.contains(id)
+    }
     pub(super) fn saved(&self, id: &str) -> bool {
         self.saved.contains(id)
     }

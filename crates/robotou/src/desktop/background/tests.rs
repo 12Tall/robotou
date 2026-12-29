@@ -514,7 +514,9 @@ fn personal_background_survives_cache_clear_catalog_refresh_and_restart() {
     let index = bg.settings.index;
     let pic = bg.gallery.picture(index);
     assert!(pic.imported());
-    assert!(cache::for_drive(&pic).is_none());
+    assert_eq!(cache::for_drive(&pic).unwrap(), fs::read(&path).unwrap());
+    assert_eq!(bg.next_backup(Instant::now()), Some(index));
+    assert_eq!(bg.likes.count(pic.sha256), 0);
     assert_eq!(render::thumbnail(&pic, 80, 48).len(), 80 * 48);
     let digest = pic.sha256.to_string();
     bg.like(index);
@@ -534,6 +536,11 @@ fn personal_background_survives_cache_clear_catalog_refresh_and_restart() {
         digest
     );
     assert_eq!(resumed.likes.count(&digest), 1);
+    assert!(resumed.likes.uploaded_file(&digest));
+    assert_eq!(
+        resumed.next_backup(Instant::now()),
+        Some(resumed.settings.index)
+    );
     assert!(!resumed.settings.playing);
     wait(&mut || {
         resumed.poll_io(true);
@@ -541,6 +548,31 @@ fn personal_background_survives_cache_clear_catalog_refresh_and_restart() {
     });
     assert_eq!(resumed.image.as_deref(), Some(&pixels));
     assert!(!resumed.need_fetch);
+
+    // A bad file in the middle must not replace or cancel the other drops.
+    resumed.open();
+    let second = root.join("two.jpg");
+    let third = root.join("three.webp");
+    image::RgbImage::new(3, 5).save(&second).unwrap();
+    image::RgbImage::new(7, 4).save(&third).unwrap();
+    assert!(resumed.drop_file(second.clone()));
+    assert!(resumed.drop_file(root.join("missing.png")));
+    assert!(resumed.drop_file(third.clone()));
+    assert!(!resumed.drop_file(second));
+    wait(&mut || {
+        resumed.poll_import();
+        resumed.gallery.imported.len() == 3
+    });
+    assert!(resumed.panel.confirming());
+    assert_eq!(resumed.image.as_ref().unwrap().dimensions(), (7, 4));
+    for _ in 0..3 {
+        let i = resumed.next_backup(Instant::now()).unwrap();
+        let pic = resumed.gallery.picture(i);
+        assert!(pic.imported());
+        assert!(cache::for_drive(&pic).is_some());
+        resumed.likes.mark_saved(pic.sha256);
+    }
+    assert_eq!(resumed.next_backup(Instant::now()), None);
 }
 
 #[test]

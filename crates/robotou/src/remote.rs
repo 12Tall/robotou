@@ -662,6 +662,27 @@ pub(crate) fn local_lsp_spawner(
     link: Option<Arc<robotou_remote::HostLink>>,
 ) -> robotou_lsp::Spawner {
     Box::new(move |id, argv, cwd, events| {
+        // The built-in transport must also work before the local daemon connects
+        // and after an update has replaced the running executable on disk.
+        if matches!(argv, [exe, cmd, stdio, ..] if cmd == "jx-lsp" && stdio == "--stdio"
+            && std::env::current_exe().is_ok_and(|path| path == Path::new(exe)))
+        {
+            let buffer_only = argv.last().is_some_and(|flag| flag == "--buffer-only");
+            let (requests, writer) = std::io::pipe()?;
+            let (reader, replies) = std::io::pipe()?;
+            std::thread::Builder::new()
+                .name("jx-lsp".into())
+                .stack_size(8 << 20)
+                .spawn(move || {
+                    let _ = jx_lsp::serve(std::io::BufReader::new(requests), replies, buffer_only);
+                })?;
+            return Ok(robotou_lsp::Client::from_io(
+                id,
+                Box::new(reader),
+                Box::new(writer),
+                events,
+            ));
+        }
         let link = link
             .as_ref()
             .ok_or_else(|| std::io::Error::other(t!("no connection to the robotou server")))?;
