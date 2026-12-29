@@ -427,6 +427,12 @@ impl FilesPane {
         self.tree.refresh();
     }
 
+    /// Called after the workspace has verified its mount or detached it.
+    pub fn set_workspace_drive_mounted(&mut self, mounted: bool) {
+        self.tree.workspace_drive_mounted = mounted;
+        self.refresh();
+    }
+
     /// Applies listings until nothing is loading or `timeout` passes; returns whether the tree
     /// settled. For callers that need the tree complete, such as tests; the UI polls on its tick.
     pub fn wait_idle(&mut self, timeout: std::time::Duration) -> bool {

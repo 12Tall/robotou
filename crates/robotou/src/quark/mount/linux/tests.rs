@@ -68,6 +68,7 @@ fn quark_full_duplex_reads_only_requested_ranges_and_reuses_one_client_copy() {
         nodes,
         rx,
         since: SystemTime::now(),
+        times: Default::default(),
     };
     assert_eq!(view.children(1).collect::<Vec<_>>(), [(2, "样例.bin")]);
     assert_eq!(view.attr(1).unwrap().perm, 0o500);
@@ -150,6 +151,7 @@ fn quark_manifest_and_response_lengths_are_bounded_and_eof_releases_reads() {
         nodes: manifest(valid.as_bytes()).unwrap(),
         rx,
         since: SystemTime::now(),
+        times: Default::default(),
     };
     assert_eq!(view.range(&mut Vec::new(), 2, 0, 1), Err(libc::EIO));
 }
@@ -647,7 +649,7 @@ fn quark_real_workspace_drive_local_then_ssh_reuses_cloud_folder() {
 
 #[test]
 #[ignore = "requires Linux FUSE and a local SSH test server"]
-fn quark_real_workspace_drive_legacy_ssh_uses_private_mount_and_removes_link() {
+fn quark_real_workspace_drive_legacy_ssh_mounts_and_detaches() {
     exercise_workspace_mount(true);
 }
 
@@ -714,7 +716,38 @@ fn exercise_workspace_mount(legacy: bool) {
             );
             assert!(String::from_utf8_lossy(&run.stdout).contains("notes"));
         }
-        assert_eq!(point.is_symlink(), legacy && !first);
+        let old_helper = legacy && !first && robotou_quark_addon::WORKSPACE_HELPER.is_empty();
+        assert_eq!(point.is_symlink(), old_helper);
+        if !old_helper {
+            let name = if first { "test" } else { "ssh-test" };
+            for args in [
+                vec!["mkdir", name],
+                vec!["touch", "empty.txt"],
+                vec!["touch", "-m", "-d", "@1700000000", "empty.txt"],
+                vec!["touch", name],
+            ] {
+                let out = std::process::Command::new(args[0])
+                    .args(&args[1..])
+                    .current_dir(&point)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let file = fs::metadata(point.join("empty.txt")).unwrap();
+            assert_eq!(file.len(), 0);
+            assert_eq!(file.mtime(), 1700000000);
+            assert!(point.join(name).is_dir());
+            let root = super::super::store::workspace_folder(&*cloud, &stop, project).unwrap();
+            let items = cloud.browse(&root.id, &stop, Instant::now()).unwrap();
+            assert!(items.iter().any(|e| e.dir && e.name == name));
+            assert!(items
+                .iter()
+                .any(|e| !e.dir && e.name == "empty.txt" && e.size == 0));
+        }
         let folder = point.join("notes");
         if first {
             fs::create_dir(point.join("inbox")).unwrap();
@@ -790,7 +823,11 @@ exec "$0.real" "$@"
                     true,
                     |_| panic!("unexpected mount")
                 ),
-                Err(Error::MountLegacyPath)
+                Err(if robotou_quark_addon::WORKSPACE_HELPER.is_empty() {
+                    Error::MountLegacyPath
+                } else {
+                    Error::MountPath
+                })
             );
             assert_eq!(fs::read_link(point).unwrap(), Path::new("absent"));
         }
@@ -926,7 +963,11 @@ fn quark_real_app_ssh_workspace() {
         });
         app.execute(
             "term.run",
-            vec!["ls -la .drive/ && cat .drive/note.txt".into()],
+            vec![if robotou_quark_addon::WORKSPACE_HELPER.is_empty() {
+                "ls -la .drive/ && cat .drive/note.txt"
+            } else {
+                "mkdir .drive/test && touch .drive/test/empty && touch .drive/note.txt && cat .drive/note.txt"
+            }.into()],
         )
         .unwrap();
         wait(&mut app, |app| {
@@ -934,6 +975,10 @@ fn quark_real_app_ssh_workspace() {
                 .recent_output_in("outage (remote)", 50)
                 .is_some_and(|s| s.contains("drive-ok"))
         });
+        if !robotou_quark_addon::WORKSPACE_HELPER.is_empty() {
+            assert_eq!(fs::metadata(point.join("test/empty")).unwrap().len(), 0);
+            assert!(!point.is_symlink());
+        }
         // F5 rechecks the same mount without replacing the session.
         app.quark_workspace.refresh_mount();
         assert!(!app

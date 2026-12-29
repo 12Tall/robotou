@@ -25,7 +25,7 @@ fn opt_in_and_invalid_preferences() {
 #[test]
 fn timer_counts_only_active_time_and_wraps() {
     let mut bg = enabled();
-    bg.select(GROUP - 1);
+    bg.select(PICTURES.len() - 1);
     let secs = Duration::from_secs;
     assert!(!bg.advance(secs(29), true));
     assert!(!bg.advance(secs(60), false));
@@ -229,7 +229,7 @@ fn wide_frames_cover_the_right_edge_without_a_vertical_strip() {
 }
 
 #[test]
-fn both_collections_are_stable_and_rotate_independently() {
+fn all_sources_rotate_together() {
     assert_eq!(PICTURES.len(), 6);
     let mut hashes = std::collections::HashSet::new();
     for (i, pic) in PICTURES.iter().enumerate() {
@@ -243,7 +243,7 @@ fn both_collections_are_stable_and_rotate_independently() {
         bg.pixels(200, 120);
         let old_key = bg.frame_key().unwrap();
         assert!(bg.advance(Duration::from_secs(30), true));
-        let range = collection(i, PICTURES.len());
+        let range = 0..PICTURES.len();
         assert_eq!(
             bg.settings.index,
             if i + 1 == range.end {
@@ -313,7 +313,7 @@ fn keyboard_like_has_no_rating_keys_or_auto_repeat() {
         assert!(bg.input(&Event::Key(k), (0, 0)));
         bg.save_at = None;
     };
-    for _ in 0..8 {
+    for _ in 0..7 {
         press(&mut bg, KeyCode::Tab, KeyEventKind::Press);
     }
     press(&mut bg, KeyCode::Enter, KeyEventKind::Press);
@@ -367,7 +367,7 @@ fn source_click_center_and_lower_edge_do_not_move_the_slider() {
             modifiers: KeyModifiers::NONE,
         })
     };
-    for (y, index) in [(557, GROUP), (565, 0)] {
+    for (y, index) in [(557, 0), (565, 0)] {
         for kind in [Down(Left), Up(Left)] {
             assert!(bg.input(&mouse(kind), (1030, y)));
             bg.save_at = None;
@@ -390,7 +390,7 @@ fn dislikes_skip_likes_scheduled_and_manual_changes_and_survive_restart() {
     assert!(bg.frame.is_none());
     assert_eq!(bg.settings.index, 1);
     bg.exclude_visible(0);
-    assert_eq!(bg.available(), [1, 2, 3]);
+    assert_eq!(bg.available(), [1, 2, 3, 4, 5]);
     for _ in 0..100 {
         assert!(bg.advance(Duration::from_secs(31), true));
         assert_ne!(bg.settings.index, 0);
@@ -403,7 +403,7 @@ fn dislikes_skip_likes_scheduled_and_manual_changes_and_survive_restart() {
     let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
     reopened.input(&key(KeyCode::Left), (0, 0));
     reopened.save_at = None;
-    assert_eq!(reopened.settings.index, GROUP - 1);
+    assert_eq!(reopened.settings.index, PICTURES.len() - 1);
     reopened.input(&key(KeyCode::Right), (0, 0));
     reopened.save_at = None;
     assert_eq!(reopened.settings.index, 1);
@@ -417,6 +417,9 @@ fn dislikes_skip_likes_scheduled_and_manual_changes_and_survive_restart() {
 fn one_or_no_visible_slides_never_reload_a_hidden_original() {
     let mut bg = enabled();
     bg.pixels(640, 360);
+    for i in 0..GROUP {
+        bg.exclude(i);
+    }
     bg.select(GROUP);
     bg.exclude(GROUP);
     bg.save_at = None;
@@ -429,7 +432,7 @@ fn one_or_no_visible_slides_never_reload_a_hidden_original() {
     assert!(!bg.need_load && !bg.need_fetch);
     assert!(!bg.advance(Duration::from_secs(900), true));
     bg.select(0);
-    assert_eq!(bg.last_excluded(), None);
+    assert_eq!(bg.last_excluded(), Some(GROUP + 1));
     bg.select(GROUP);
     assert!(bg.excluded(bg.settings.index));
     bg.open();

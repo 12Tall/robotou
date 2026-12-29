@@ -96,6 +96,8 @@ jobs:
           PY
       - name: Build native Linux desktop
         run: |
+          cargo build --release --locked -p robotou --example quark_workspace
+          export ROBOTOU_QUARK_HELPER="$PWD/target/release/examples/quark_workspace"
           cargo build --release --locked -p robotou --bin robotou
       - name: Package Linux desktop
         id: package

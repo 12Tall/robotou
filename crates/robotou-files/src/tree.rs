@@ -141,6 +141,7 @@ pub struct Tree {
     /// Whether files the ignore rules exclude are listed too.
     show_ignored: bool,
     hide_dotfiles: bool,
+    pub(super) workspace_drive_mounted: bool,
     /// One requested path included even when an ignore rule hides it; not part of saved state.
     included_path: Option<PathBuf>,
     backend: Arc<dyn FileSystemBackend>,
@@ -237,6 +238,7 @@ impl Tree {
             pending_expand: HashSet::new(),
             show_ignored: false,
             hide_dotfiles: false,
+            workspace_drive_mounted: false,
             included_path: None,
             backend,
             watching: Watching::default(),
@@ -598,14 +600,28 @@ impl Tree {
                         .as_ref()
                         .is_some_and(|target| target.starts_with(path.join(&entry.name)))
             })
-            .map(|entry| Node::new(node.path.join(&entry.name), entry.name, entry.is_dir))
+            .map(|entry| {
+                // Legacy hosts report the verified mount as a symlink. Never
+                // infer a directory from a name alone, or follow other links.
+                let mounted = self.workspace_drive_mounted
+                    && dir.as_str().is_empty()
+                    && entry.name == ".drive";
+                Node::new(
+                    node.path.join(&entry.name),
+                    entry.name,
+                    entry.is_dir || mounted,
+                )
+            })
             .collect();
         sort_nodes(&mut fresh);
         if let Some(old) = node.children.take() {
             let mut old: HashMap<PathBuf, Node> =
                 old.into_iter().map(|n| (n.path.clone(), n)).collect();
             for child in &mut fresh {
-                if let Some(prev) = old.remove(&child.path) {
+                if let Some(prev) = old
+                    .remove(&child.path)
+                    .filter(|prev| prev.is_dir && child.is_dir)
+                {
                     child.expanded = prev.expanded;
                     child.children = prev.children;
                     child.loading = prev.loading;
@@ -813,6 +829,39 @@ mod tests {
         assert_eq!(rows[0].depth, 0);
         assert!(rows[0].expanded);
         assert!(rows[1].is_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_verified_root_drive_link_is_expandable() {
+        let tmp = TempDir::new("mounted");
+        let root = &tmp.0;
+        let target = root.join("private");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("note"), "test").unwrap();
+        let point = root.join(".drive");
+        std::os::unix::fs::symlink("private", &point).unwrap();
+        std::os::unix::fs::symlink("private", root.join("other")).unwrap();
+        let mut tree = Tree::new(root);
+        settle(&mut tree);
+        assert!(!find_mut(&mut tree.root, &point).unwrap().is_dir);
+        tree.workspace_drive_mounted = true;
+        tree.refresh();
+        settle(&mut tree);
+        assert!(find_mut(&mut tree.root, &point).unwrap().is_dir);
+        assert!(
+            !find_mut(&mut tree.root, &root.join("other"))
+                .unwrap()
+                .is_dir
+        );
+        tree.set_expanded(&point, true);
+        settle(&mut tree);
+        assert!(names(&tree.rows()).contains(&"note".to_owned()));
+        tree.workspace_drive_mounted = false;
+        tree.refresh();
+        settle(&mut tree);
+        assert!(!find_mut(&mut tree.root, &point).unwrap().is_dir);
+        assert!(!names(&tree.rows()).contains(&"note".to_owned()));
     }
 
     #[test]

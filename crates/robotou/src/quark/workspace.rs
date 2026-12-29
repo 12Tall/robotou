@@ -193,13 +193,13 @@ impl App {
         ));
     }
 
-    fn refresh_workspace_drive(&mut self) {
+    fn refresh_workspace_drive(&mut self, mounted: bool) {
         if let Some(pane) = self
             .panes
             .get_mut(&self.docks.files)
             .and_then(|p| (p.as_mut() as &mut dyn Any).downcast_mut::<FilesPane>())
         {
-            pane.refresh();
+            pane.set_workspace_drive_mounted(mounted);
         }
     }
 
@@ -216,7 +216,7 @@ impl App {
             ));
         }
         drop(active);
-        self.refresh_workspace_drive();
+        self.refresh_workspace_drive(false);
         true
     }
 
@@ -261,7 +261,7 @@ impl App {
                 Ok(event)
             });
             if let Err(error) = event {
-                self.refresh_workspace_drive();
+                self.refresh_workspace_drive(false);
                 self.workspace_mount_failed(if active.ready && error == Error::Mount {
                     Error::MountDisconnected
                 } else {
@@ -272,20 +272,14 @@ impl App {
             self.quark_workspace.active = Some(active);
             match event {
                 Ok(Some(mount::Event::Ready)) => {
-                    self.refresh_workspace_drive();
+                    self.refresh_workspace_drive(true);
                     self.notify(format!(
                         "{} · {}",
                         tr("Quark Drive mounted at .drive"),
                         Target::workspace(self).location()
                     ));
                 }
-                Ok(Some(mount::Event::Failed(path))) => {
-                    let mut warning = Error::Write.text().to_owned();
-                    if let Some(path) = path {
-                        warning.push_str(&format!("  {}  {}", tr("Local draft"), path.display()));
-                    }
-                    self.alert(warning);
-                }
+                Ok(Some(mount::Event::Failed(warning))) => self.alert(warning),
                 _ => return false,
             }
             return true;

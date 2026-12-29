@@ -13,6 +13,7 @@ struct Record {
 pub(crate) struct Memory {
     items: Mutex<Vec<Record>>,
     fail_publish: AtomicBool,
+    hide_new_once: AtomicBool,
     lost_move_reply: AtomicBool,
     fail_rename: AtomicBool,
     fail_after_temp: AtomicBool,
@@ -81,6 +82,7 @@ impl Drive for Memory {
             .unwrap()
             .iter()
             .filter(|r| r.parent == parent)
+            .filter(|r| r.entry.name != "lag" || !self.hide_new_once.swap(false, Ordering::SeqCst))
             .map(|r| r.entry.clone())
             .collect())
     }
@@ -653,4 +655,42 @@ fn workspace_folders_and_picker_organize_without_duplicates_or_overwrite() {
         .unwrap()
         .iter()
         .any(|r| r.entry.id == moved.id));
+}
+
+#[test]
+fn mkdir_and_touch_wait_for_visibility_without_repeating_a_write() {
+    for op in [MKDIR, CREATE] {
+        let drive = Memory::default();
+        let mut src = source(&drive);
+        drive.hide_new_once.store(true, Ordering::Release);
+        let reply = apply(&mut src, &drive, op, 1, 0, b"lag").unwrap();
+        assert_eq!(reply, 2u32.to_be_bytes());
+        if op == CREATE {
+            apply(&mut src, &drive, COMMIT, 2, 0, b"").unwrap();
+        }
+        let items = drive.items.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].entry.dir, op == MKDIR);
+        assert_eq!(items[0].entry.size, 0);
+        assert!(!drive.hide_new_once.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn liked_backgrounds_use_a_single_private_cloud_copy() {
+    let drive = Memory::default();
+    let bytes = include_bytes!("../../../../../../assets/icon/robotou-48.png");
+    save_background(&drive, bytes).unwrap();
+    save_background(&drive, bytes).unwrap();
+    let folder = workspace_folder(&drive, &AtomicBool::default(), "喜欢的背景").unwrap();
+    {
+        let mut records = drive.items.lock().unwrap();
+        assert_eq!(records.len(), 3);
+        let file = records.iter_mut().find(|r| r.parent == folder.id).unwrap();
+        assert_eq!(file.bytes, bytes);
+        assert!(file.entry.name.ends_with(".png"));
+        file.bytes[0] = 0;
+    }
+    assert_eq!(save_background(&drive, bytes), Err(Error::Exists));
+    assert_eq!(drive.items.lock().unwrap().len(), 3);
 }

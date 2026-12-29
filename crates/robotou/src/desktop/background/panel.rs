@@ -29,7 +29,6 @@ enum Control {
     Reset,
     Close,
     Picture,
-    Source,
     Opacity,
     Blur,
     Play,
@@ -43,9 +42,9 @@ enum Control {
     Credits,
 }
 use Control::*;
-const ORDER: [Control; 16] = [
-    Toggle, Reset, Close, Picture, Source, Opacity, Blur, Play, Interval, Previous, Next, Like,
-    Dislike, Undo, Clear, Credits,
+const ORDER: [Control; 15] = [
+    Toggle, Reset, Close, Picture, Opacity, Blur, Play, Interval, Previous, Next, Like, Dislike,
+    Undo, Clear, Credits,
 ];
 #[derive(Default)]
 pub(super) struct Panel {
@@ -131,13 +130,11 @@ impl Background {
                 self.select(i);
             }
             Reset => {
-                // The source is a separate choice and survives a reset.
-                let base = collection(s.index, self.gallery.len()).start;
                 *s = Settings {
                     enabled: s.enabled,
                     ..Settings::default()
                 };
-                self.select(base);
+                self.select(0);
             }
             Close => return self.close(),
             Picture | Next | Previous => {
@@ -152,14 +149,6 @@ impl Background {
                 };
                 self.settings.enabled = true;
                 self.select(next);
-            }
-            Source => {
-                let i = if s.index < GROUP {
-                    GROUP + s.index % (self.gallery.len() - GROUP)
-                } else {
-                    s.index % GROUP
-                };
-                self.select(i);
             }
             Opacity => {
                 s.opacity = absolute.map_or_else(
@@ -256,7 +245,7 @@ impl Background {
             Key::Left | Key::Right => {
                 let delta = if key == Key::Left { -1 } else { 1 };
                 match self.panel.focus {
-                    Picture | Source | Opacity | Blur | Interval => {
+                    Picture | Opacity | Blur | Interval => {
                         self.activate(self.panel.focus, delta, None)
                     }
                     _ => self.step_focus(delta as isize),
@@ -265,9 +254,8 @@ impl Background {
             Key::Enter | Key::Char(' ') => self.activate(self.panel.focus, 1, None),
             Key::F(5) if self.settings.enabled => {
                 self.retry_at = None;
-                if self.settings.index >= GROUP {
-                    self.next_refresh = 0;
-                }
+                self.next_refresh = 0;
+                self.backup.retry();
                 self.select(self.settings.index)
             }
             _ => (),
@@ -333,7 +321,6 @@ impl Background {
                 }
                 return;
             }
-            (1..=44, 6) => Source,
             (12..=37, 7..=8) => Opacity,
             (12..=37, 9..=10) => Blur,
             (1..=14, 11..=12) => Play,
@@ -460,6 +447,15 @@ impl Card<'_, '_> {
         );
         let title = format!("{} · {}", tr("Artwork credits"), catalog::SOURCES[group]);
         self.text(2, 0, &title, ACCENT);
+        if let Some(art) = art.filter(|a| a.wallpaper) {
+            self.text(2, 2, "bz.zzzmh.cn/wallpaper/", FG);
+            self.text(2, 3, &art.slug, FG);
+            self.text(2, 5, &art.artist, FG);
+            self.text(2, 7, tr("For personal desktop wallpaper only"), ACCENT);
+            self.text(2, 9, tr("No redistribution or commercial use"), FG);
+            self.text(2, 14, &format!("Esc  {}", tr("Back")), MUTED);
+            return;
+        }
         let (lines, license) = if group == 0 {
             (
                 [
@@ -521,7 +517,11 @@ impl Background {
         let left = width.saturating_sub((WIDTH + 2) * u);
         let top = height.saturating_sub((HEIGHT * 2 + 5) * u);
         self.panel.pos = (left, top);
-        let group = usize::from(self.settings.index >= GROUP);
+        let group = if self.gallery.picture(self.settings.index).is_wallpaper() {
+            2
+        } else {
+            usize::from(self.settings.index >= GROUP)
+        };
         let visible = self.available();
         let position = visible.iter().position(|&i| i == self.settings.index);
         let start = position.unwrap_or_default() / GROUP * GROUP;
@@ -576,7 +576,7 @@ impl Background {
                 );
             }
             if self.panel.confirm {
-                card.text(3, 4, tr("Clear cached originals for both sources?"), FG);
+                card.text(3, 4, tr("Clear all cached background images?"), FG);
                 card.text(3, 6, tr("Previews and likes are kept."), MUTED);
                 card.focus = if self.panel.yes { Clear } else { Close };
                 card.button(Close, 6, 9, 15, tr("Cancel"));
@@ -614,7 +614,7 @@ impl Background {
             }
             let pic = self.gallery.picture(s.index);
             if visible.is_empty() {
-                card.text(3, 3, tr("All hidden. Restore one or change source."), MUTED);
+                card.text(3, 3, tr("All hidden. Restore a picture."), MUTED);
             } else {
                 card.text(
                     2,
@@ -653,20 +653,11 @@ impl Background {
                 }
             };
             card.text(30, 5, label, MUTED);
-            card.text(
-                2,
-                6,
-                tr("Source"),
-                if card.focus == Source { ACCENT } else { FG },
-            );
-            card.button(
-                Source,
-                13,
-                6,
-                24,
-                &format!("< {} >", catalog::SOURCES[group]),
-            );
-            let count = if self.refreshing.is_some() && group == 1 {
+            card.text(2, 6, catalog::SOURCES[group], MUTED);
+            if let Some(status) = self.backup.status(pic.sha256, &self.likes) {
+                card.text(15, 6, status, FG);
+            }
+            let count = if self.refreshing.is_some() {
                 tr("Sync…").to_string()
             } else {
                 format!("{}/{}", position.map_or(0, |p| p + 1), visible.len())
@@ -709,8 +700,6 @@ impl Background {
                 16,
                 if s.enabled {
                     tr("Tab · ←/→ · Enter · F5 · Esc")
-                } else if group == 0 {
-                    tr("Enable to load originals from GitHub")
                 } else {
                     tr("Enable to load originals online")
                 },

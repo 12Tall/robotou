@@ -288,38 +288,49 @@ can reload the document and discard temporary form input. Changes in the preview
 ### Workspace background
 
 In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
-Use **Enable** or select a thumbnail. This feature is off by default. Choose the Claude or Blue Fat Fish
-collection. Claude includes four landscape previews and Blue Fat Fish includes two.
+Use **Enable** or select a thumbnail. This feature is off by default. All sources share one slideshow.
+The source label identifies the current image. **Artwork credits** shows its attribution and terms.
 The panel and slideshow only use images at least 1.2 times as wide as they are tall.
 This filter also applies to new downloads and previously cached previews.
-When enabled, Robotou checks the local cache before downloading the current image from GitHub or
-[蓝色大肥鱼](https://xn--pssy23gqgbz2d718b.com/). It verifies the original before saving it locally.
+When enabled, Robotou checks the local cache before downloading the current image from GitHub,
+[蓝色大肥鱼](https://xn--pssy23gqgbz2d718b.com/) or [极简壁纸](https://bz.zzzmh.cn/). It verifies the image before saving it locally.
 If offline, a cached image or its preview is shown. Press **F5** in the panel to retry.
 
-While Blue Fat Fish is enabled and visible, Robotou checks the [public index](https://xn--pssy23gqgbz2d718b.com/about)
+While backgrounds are enabled and visible, Robotou checks the [public index](https://xn--pssy23gqgbz2d718b.com/about)
 on first use and every 2–3 days. **F5** also requests a catalog refresh.
 It selects static DeepSeek illustrations marked CC0 and adds up to five previews per check.
-The local gallery holds up to 20 additional previews. A failed check keeps the previous gallery.
+The gallery holds up to 20 such previews. It also checks the
+[厚涂](https://bz.zzzmh.cn/gallery?cat=%E4%BA%8C%E6%AC%A1%E5%85%83&type=%E5%8E%9A%E6%B6%82) and [浓彩](https://bz.zzzmh.cn/gallery?cat=%E4%BA%8C%E6%AC%A1%E5%85%83&type=%E6%B5%93%E5%BD%A9) pages
+for up to four new desktop previews per check, retaining up to twelve.
+A failed check keeps previously cached images. Full desktop images download on demand.
 
 Click the heart to the left of the minimize button to like the visible picture.
 Every click adds another like, including consecutive clicks. Hover to see the total.
 A filled heart means you have liked the picture before. The heart occasionally lights up for 12 seconds.
 Click the slashed circle left of the heart to hide the visible picture immediately.
 The panel, slideshow and manual navigation skip hidden pictures, even offline or after a source refresh.
-**Restore last** brings back the most recently hidden picture from this source, including its likes.
-If all pictures are hidden, the workspace stays plain until you restore one, change source or new pictures arrive.
+**Restore last** brings back the most recently hidden picture across all sources, including its likes.
+If all pictures are hidden, the workspace stays plain until you restore one or new pictures arrive.
 With system window decorations or a keyboard, open the panel and use **Tab** to select **Like**, **Dislike** or **Restore last**.
 Press **Enter** or **Space** once per like.
 
 With three or more pictures, each like increases how often the picture appears, with diminishing returns.
-When a collection has two pictures, they alternate.
+When only two pictures remain, they alternate.
 Other pictures keep their turns. The slideshow never shows the same picture twice in a row.
 Likes and hidden picture IDs stay on this desktop in `config/workspace-hearts.toml`. Previous heart values become starting counts.
+
+When Quark Drive is enabled and signed in, liked backgrounds are saved to
+`/Robotou/喜欢的背景` on the signed-in account. This includes older likes in the gallery and the five retired fixed pictures.
+Retired pictures stay out of the slideshow.
+Robotou uploads the image once per content hash. It keeps like counts and hidden IDs local.
+The background panel shows the save status. **F5** retries failed transfers.
+Hiding an image skips pending backups and leaves any cloud copy intact.
+The local Quark plugin handles the upload even in SSH workspaces, independently of `.drive`.
 
 Drag the opacity and blur sliders, pause the slideshow, or change the interval from 10 seconds to 30 minutes.
 The timer counts focused window time and starts at 30 seconds. **Reset** restores the initial picture
 and adjustments. **Hide** disables the background. **Clear cache** asks before deleting cached originals
-from both collections and keeps previews, likes and hidden picture IDs. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
+from all sources and keeps previews, likes and hidden picture IDs. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
 **Enter** or **Space** to activate and **Esc** to go back. Changes save automatically.
 
 Settings live in `config/workspace-background.toml` and originals in `data/cache/workspace-background/`
@@ -1413,12 +1424,22 @@ Apps and plugins can access `.drive` with ordinary workspace file permissions.
 To keep the mount and compatibility link out of Git, add `/.drive` and
 `/.robotou-quark-*/` to the project's root `.gitignore`.
 
-SSH hosts with Robotou 0.10.5-linux.10 through linux.12 use their existing
-read-write helper and `/usr/bin/python3`. The client mounts in a private
-directory inside the workspace and creates a temporary `.drive` symlink only
-after FUSE starts. The link and private directory are removed on normal
-disconnect. This requires an unused `.drive` name. Existing paths are left
-alone. Newer hosts and local workspaces mount directly at `.drive`.
+For x86_64 SSH hosts running linux.10 through linux.18, the Linux preview
+can send a small FUSE helper over the existing SSH connection. Python 3
+verifies it and starts it in a private temporary directory under `/tmp`.
+The executable is removed after startup. The installed server stays unchanged.
+Quark credentials remain on the client.
+
+When the helper is unavailable, Robotou uses the host's installed helper.
+On linux.10 through linux.12 this requires Python 3 and an unused `.drive`
+name for a temporary link inside the workspace. Files shows the verified
+link as a folder. Older helpers may reject timestamp changes.
+
+Use `mkdir .drive/test` and `touch .drive/test/empty` to create a folder
+and a zero-byte file. Explicit timestamp changes last for the current mount.
+Robotou checks the cloud listing after a write and never repeats a create
+request just because the new item has yet to appear. For an I/O error,
+check workspace notifications for the operation and the reason.
 
 Disable **Settings → Add-ons → Mount Quark Drive at .drive** or set
 `auto_mount = false` under `[addons.quark]` to use only the in-app drive.

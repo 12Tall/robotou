@@ -11,6 +11,7 @@ use std::{
 #[serde(default)]
 pub(super) struct Likes {
     hearts: BTreeMap<String, u32>,
+    saved: std::collections::BTreeSet<String>,
     // Preserve dismissal order for undo, independent of changes in gallery order.
     hidden: Vec<String>,
     #[serde(skip)]
@@ -24,6 +25,14 @@ pub(super) struct Likes {
 }
 
 impl Likes {
+    pub(super) fn saved(&self, id: &str) -> bool {
+        self.saved.contains(id)
+    }
+    pub(super) fn mark_saved(&mut self, id: &str) {
+        self.saved.insert(id.to_owned());
+        self.dirty = true;
+    }
+
     pub(super) fn load() -> Self {
         let mut value = Settings::path()
             .and_then(|p| fs::read_to_string(p.with_file_name("workspace-hearts.toml")).ok())

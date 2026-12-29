@@ -1,7 +1,7 @@
 //! Mount protocol. The helper receives metadata and requests operations by
 //! inode. It cannot supply a cloud ID, local path, or command to the client.
 use super::{drive, App, Drive, Entry, Error, Result, Staged, Target};
-use serde::{Deserialize, Serialize};
+pub(super) mod wire;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -12,13 +12,11 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+use wire::*;
 
 #[cfg(target_os = "linux")]
 mod linux;
 mod shared;
-// RQW3 only. The controller rejected the request before making any change.
-const BUSY_FRAME: u32 = u32::MAX - 1;
-const SHARED_HELLO: &[u8; 4] = b"RQW3";
 #[cfg(target_os = "linux")]
 pub(crate) use linux::usb_drive;
 
@@ -54,7 +52,9 @@ impl From<Vec<Command>> for Helpers {
 // Run through the same server channel as Files. Starting a separate batch
 // SSH login loses the workspace's route and can fail after a successful login.
 // Pass the bundled bridge as a literal argument and the path only over stdin.
-fn workspace_program() -> [String; 5] {
+fn workspace_program() -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let bytes = robotou_quark_addon::WORKSPACE_HELPER;
     let script = concat!(
         r#"bin="$HOME/.robotou/bin/robotou"; "#,
         r#"version=$("$bin" --version </dev/null) || { printf '!VER'; exit 1; }; "#,
@@ -62,32 +62,67 @@ fn workspace_program() -> [String; 5] {
         // ends. Let the FUSE session receive pipe EOF and unmount normally.
         // No background job: setsid waits and keeps the same stdio pipes.
         r#"helper() { if test -x /usr/bin/setsid; then exec /usr/bin/setsid -w "$@"; fi; exec "$@"; }; "#,
-        r#"release=${version%% (*}; case "$release" in 'robotou 0.10.5-linux.1'[012]) "#,
+        r#"release=${version%% (*}; case "$release" in 'robotou 0.10.5-linux.1'[0-8]) "#,
+        r#"if test -n "$2" && test -x /usr/bin/python3 && test "$(uname -m)" = x86_64; then "#,
+        r#"helper /usr/bin/python3 -I -S -c "$1" "$bin" "$2" "${release##*.}"; fi ;; esac; "#,
+        r#"case "$release" in 'robotou 0.10.5-linux.1'[012]) "#,
         r#"test -x /usr/bin/python3 || { printf '!PY3'; exit 1; }; "#,
-        r#"helper /usr/bin/python3 -I -S -c "$1" "$bin" ;; "#,
+        r#"printf PATH; helper /usr/bin/python3 -I -S -c "$1" "$bin" ;; "#,
         r#"'robotou 0.10.5-linux.'*) test "${release##*.}" -ge 13 2>/dev/null && "#,
-        r#"helper "$bin" __quark_workspace_v1 ;; esac; printf '!VER'; exit 1"#,
+        r#"{ printf PATH; helper "$bin" __quark_workspace_v1; } ;; esac; printf '!VER'; exit 1"#,
     );
-    [
-        "/bin/sh",
-        "-c",
-        script,
-        "quark",
-        include_str!("mount/legacy.py"),
+    let hash = if bytes.is_empty() {
+        String::new()
+    } else {
+        format!("{:x}", Sha256::digest(bytes))
+    };
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        script.into(),
+        "quark".into(),
+        include_str!("mount/legacy.py").into(),
+        hash,
     ]
-    .map(String::from)
 }
 
-const HELLO: &[u8; 4] = b"RQD1";
-const READY: &[u8; 4] = b"OPEN";
-// Only fixed status words cross the boundary. Never display helper stderr,
-// SSH banners, workspace paths or arbitrary remote text as a diagnostic.
-const DEVICE: &[u8; 4] = b"!DEV";
-const BAD_ROOT: &[u8; 4] = b"!DIR";
-const BAD_PATH: &[u8; 4] = b"!PTH";
-const OCCUPIED: &[u8; 4] = b"!USE";
-const NOT_EMPTY: &[u8; 4] = b"!DAT";
-const SESSION: &[u8; 4] = b"!MNT";
+// Older Linux helpers reject utimens before the controller sees it. Negotiate
+// before sending the workspace root, under the same cancellation as the mount.
+fn prepare_remote<R: Read + Send + 'static, W: Write + Send + 'static>(
+    mut output: R,
+    mut input: W,
+    stop: &AtomicBool,
+) -> Result<(R, W)> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("quark-helper".into())
+        .spawn(move || {
+            let run = || {
+                let mut word = [0; 4];
+                output
+                    .read_exact(&mut word)
+                    .map_err(|_| Error::MountHelper)?;
+                let bytes = robotou_quark_addon::WORKSPACE_HELPER;
+                match &word {
+                    b"PATH" => (),
+                    b"PACK" if !bytes.is_empty() => {
+                        input
+                            .write_all(&(bytes.len() as u32).to_be_bytes())
+                            .map_err(|_| Error::MountHelper)?;
+                        for chunk in bytes.chunks(32 * 1024) {
+                            input.write_all(chunk).map_err(|_| Error::MountHelper)?;
+                        }
+                        input.flush().map_err(|_| Error::MountHelper)?;
+                    }
+                    _ => return Err(startup_error(Some(&word), false)),
+                }
+                Ok((output, input))
+            };
+            let _ = tx.send(run());
+        })
+        .map_err(|_| Error::Local)?;
+    receive(&rx, stop, Some(Instant::now() + Duration::from_secs(45)))?
+}
 
 fn startup_error(word: Option<&[u8; 4]>, ready: bool) -> Error {
     match word {
@@ -104,27 +139,15 @@ fn startup_error(word: Option<&[u8; 4]>, ready: bool) -> Error {
         _ => Error::MountHelper,
     }
 }
-const CHUNK: u32 = 1024 * 1024;
-const POLL: Duration = Duration::from_millis(100);
 pub(super) const LOCATION: &str = "~/Robotou-Quark";
-
-#[derive(Serialize, Deserialize)]
-struct Node {
-    parent: u32,
-    name: String,
-    size: u64,
-    dir: bool,
-}
 
 mod store;
 pub(super) use store::recovery;
-pub(super) use store::writable_name;
 use store::Source;
-const RW_HELLO: &[u8; 4] = b"RQW2";
-
+pub(super) use wire::writable_name;
 pub(super) enum Event {
     Ready,
-    Failed(Option<std::path::PathBuf>),
+    Failed(String),
 }
 
 pub(crate) struct Mount {
@@ -342,14 +365,8 @@ fn run_helpers(
                     let _ = std::io::copy(&mut errors, &mut std::io::sink());
                 });
             }
-            let result = exchange(
-                vec![(child.stdout, child.stdin)],
-                drive,
-                item,
-                stop,
-                writable,
-                report,
-            );
+            let result = prepare_remote(child.stdout, child.stdin, stop)
+                .and_then(|stream| exchange(vec![stream], drive, item, stop, writable, report));
             // Dropping the writer sends EOF. Give FUSE and the legacy bridge
             // time to unmount and remove only the paths they created.
             let until = Instant::now() + Duration::from_secs(10);
@@ -579,9 +596,29 @@ fn exchange(
         let size = match &bytes {
             Ok(data) => data.len() as u32,
             Err(Error::Busy) if paired_write => BUSY_FRAME,
-            Err(_) => {
-                if mutation && u32::from(request[0] >> 4) < store::SYNC {
-                    report(Event::Failed(source.draft_path(request)));
+            Err(err) => {
+                if mutation && u32::from(request[0] >> 4) < SYNC {
+                    let op = match u32::from(request[0] >> 4) {
+                        MKDIR => "mkdir",
+                        CREATE => "create",
+                        WRITE => "write",
+                        COMMIT => "flush",
+                        RESIZE => "truncate",
+                        RENAME => "rename",
+                        UNLINK => "unlink",
+                        RMDIR => "rmdir",
+                        _ => "FUSE",
+                    };
+                    let mut warning =
+                        format!("{} · {op} · {}", super::tr("Quark Drive"), err.text());
+                    if let Some(path) = source.draft_path(request) {
+                        warning.push_str(&format!(
+                            "  {}  {}",
+                            super::tr("Local draft"),
+                            path.display()
+                        ));
+                    }
+                    report(Event::Failed(warning));
                 }
                 u32::MAX
             }
@@ -609,4 +646,9 @@ pub(crate) fn helper(writable: bool, shared: bool) -> std::io::Result<()> {
         let _ = (writable, shared);
         Err(std::io::ErrorKind::Unsupported.into())
     }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn save_background(client: &robotou_quark_addon::Client, bytes: &[u8]) -> bool {
+    store::save_background(client, bytes).is_ok()
 }

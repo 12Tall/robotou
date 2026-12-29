@@ -13,6 +13,7 @@ impl From<Failure> for Error {
             Failure::Limit => Self::Limit,
             Failure::Protocol => Self::Protocol,
             Failure::Changed => Self::Changed,
+            Failure::Exists => Self::Exists,
             Failure::Interrupted => Self::Interrupted,
         }
     }

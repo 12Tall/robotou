@@ -1,4 +1,5 @@
 """SSH bridge for the fixed Robotou-Quark mount on linux.10 through linux.12."""
+import hashlib
 import os
 import signal
 import subprocess
@@ -98,4 +99,36 @@ def main(binary):
         return 1
 
 
+def bundled(expected):
+    # Only the client build's own executable travels over the existing SSH
+    # channel. Never run anything from the workspace or overwrite the server.
+    os.write(1, b"PACK")
+    length = int.from_bytes(read_exact(0, 4), "big")
+    if not 1 <= length <= 8 * 1024 * 1024:
+        raise ValueError
+    data = read_exact(0, length)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError
+    try:
+        with tempfile.TemporaryDirectory(prefix="robotou-fuse-", dir="/tmp") as private:
+            path = os.path.join(private, "workspace")
+            with open(path, "xb") as out:
+                out.write(data)
+            os.chmod(path, 0o700)
+            # A newer glibc may be required. Probe before handing over stdin.
+            if subprocess.call([path, "--probe"], stdin=subprocess.DEVNULL) != 0:
+                return None
+            child = subprocess.Popen([path])
+    except OSError:
+        # E.g. noexec /tmp. Stdin still starts with the workspace frame.
+        return None
+    return child.wait()
+
+
+if len(sys.argv) == 4:
+    status = bundled(sys.argv[2])
+    if status is not None:
+        sys.exit(status)
+    if int(sys.argv[3]) >= 13:
+        os.execv(sys.argv[1], [sys.argv[1], "__quark_workspace_v1"])
 sys.exit(main(sys.argv[1]))

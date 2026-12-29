@@ -1,9 +1,11 @@
 //! One local wallpaper per desktop window, independent of SSH, workspace
 //! switches, terminal state and the separate desktop calendar.
+mod backup;
 mod cache;
 mod catalog;
 mod discovery;
 mod likes;
+mod minimal;
 mod panel;
 mod render;
 #[cfg(test)]
@@ -30,17 +32,8 @@ const INTERVALS: [u64; 6] = [10, 30, 60, 300, 600, 1800];
 /// After a failed download only the disk cache is consulted until F5 or expiry.
 const RETRY: Duration = Duration::from_secs(120);
 
-/// Step within the group of `index`, never into another source.
-fn collection(index: usize, total: usize) -> std::ops::Range<usize> {
-    if index < GROUP {
-        0..GROUP
-    } else {
-        GROUP..total
-    }
-}
 fn cycle(index: usize, delta: i32, total: usize) -> usize {
-    let range = collection(index, total);
-    range.start + ((index - range.start) as i32 + delta).rem_euclid(range.len() as i32) as usize
+    (index as i32 + delta).rem_euclid(total as i32) as usize
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +121,7 @@ pub(super) struct Background {
     refreshing: Option<Receiver<Option<Gallery>>>,
     next_refresh: u64,
     likes: likes::Likes,
+    backup: backup::Backup,
     last: Instant,
     elapsed: Duration,
     save_at: Option<Instant>,
@@ -169,6 +163,7 @@ impl Background {
             refreshing: None,
             next_refresh: 0,
             likes: Default::default(),
+            backup: Default::default(),
             last: Instant::now(),
             elapsed: Duration::ZERO,
             save_at: None,
@@ -228,14 +223,14 @@ impl Background {
     }
 
     fn available(&self) -> Vec<usize> {
-        collection(self.settings.index, self.gallery.len())
+        (0..self.gallery.len())
             .filter(|&i| !self.excluded(i))
             .collect()
     }
 
     fn next_allowed(&self, index: usize, step: i32) -> Option<usize> {
         let mut i = index;
-        for _ in collection(index, self.gallery.len()) {
+        for _ in 0..self.gallery.len() {
             if !self.excluded(i) {
                 return Some(i);
             }
@@ -255,10 +250,9 @@ impl Background {
     }
 
     fn last_excluded(&self) -> Option<usize> {
-        let range = collection(self.settings.index, self.gallery.len());
         self.likes
             .last_hidden()
-            .find_map(|id| self.gallery.index_of(id).filter(|i| range.contains(i)))
+            .find_map(|id| self.gallery.index_of(id))
     }
 
     fn restore_last(&mut self) {
@@ -281,10 +275,6 @@ impl Background {
     fn select(&mut self, index: usize) {
         if self.likes.asking() {
             self.likes.later();
-        }
-        if (index < GROUP) != (self.settings.index < GROUP) {
-            self.likes.reset_order();
-            self.retry_at = None;
         }
         let allowed = self.next_allowed(index, 1);
         self.settings.index = allowed.unwrap_or(index);
@@ -369,7 +359,7 @@ impl Background {
                     Err(TryRecvError::Empty) => self.work = Some(work),
                     result => {
                         let loaded = result.ok().flatten();
-                        if loaded.is_none() && (*index < GROUP) == (self.settings.index < GROUP) {
+                        if loaded.is_none() && self.wants(*index) {
                             self.retry_at = Some(Instant::now() + RETRY);
                         }
                         if self.wants(*index) && !self.clear_pending {
@@ -395,7 +385,7 @@ impl Background {
         // Serialize cache mutations. A late download cannot recreate an
         // entry after Clear, and repeated clicks cannot spawn a request storm.
         if self.work.is_none() {
-            if std::mem::take(&mut self.clear_pending) {
+            if self.backup.active.is_none() && std::mem::take(&mut self.clear_pending) {
                 let (tx, rx) = mpsc::channel();
                 self.work = Some(Work::Clear(rx));
                 let gallery = self.gallery.clone();
@@ -407,6 +397,7 @@ impl Background {
                         );
                     });
             } else if visible
+                && !self.clear_pending
                 && self.settings.enabled
                 && self.reading.is_none()
                 && !self.need_load
@@ -510,6 +501,7 @@ impl Background {
             self.persist();
             dirty = true;
         }
+        dirty |= self.poll_backup(visible);
         dirty |= self.poll_discovery(visible);
         dirty |= self.poll_io(visible);
         dirty |= self.poll_frame(visible);

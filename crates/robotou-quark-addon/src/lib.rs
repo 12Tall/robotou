@@ -10,6 +10,8 @@ use std::{
 
 mod client;
 pub use client::{Client, Failure};
+/// Optional Linux helper bundled by the desktop release build.
+pub const WORKSPACE_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quark-workspace"));
 
 #[derive(Default)]
 struct Lifecycle(Mutex<Option<PathBuf>>);

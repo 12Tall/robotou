@@ -16,6 +16,7 @@ pub enum Failure {
     WebRequest,
     Protocol,
     Changed,
+    Exists,
     Limit,
     Interrupted,
 }
@@ -302,6 +303,7 @@ impl Client {
                             Some(4) => Err(Error::Limit),
                             Some(5) => Err(Error::Changed),
                             Some(6) => Err(Error::Protocol),
+                            Some(7) => Err(Error::Exists),
                             Some(_) => Err(Error::WebRequest),
                             None if response.get("ok").is_some() => Ok(response["ok"].take()),
                             None => Err(Error::Protocol),

@@ -7,7 +7,7 @@ const FIXTURE: &str = r#"#!/usr/bin/python3 -I
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
-from quarkpan import auth, QuarkClient, NotLoggedIn
+from quarkpan import auth, QuarkClient, NotLoggedIn, QuarkError
 import requests
 class Response:
     status_code = 200
@@ -35,6 +35,10 @@ def get(self, url, params):
 auth.QRLogin._get = get
 provider_request = QuarkClient.request
 def config(self, method, path, *args, **kwargs):
+    if path == "/file":
+        if kwargs["body"]["file_name"] == "duplicate":
+            raise QuarkError(23008, "test duplicate")
+        return {"fid": "created"}
     if path != "/config":
         return provider_request(self, method, path, *args, **kwargs)
     assert method == "GET"
@@ -105,6 +109,14 @@ fn scan_refresh_confirm_read_write_keepalive_and_reopen() {
         0o600
     );
     assert_eq!(call(&client, list.clone()).unwrap()[0]["filename"], "note");
+    assert_eq!(
+        call(&client, json!({"op":"mkdir","fid":"0","name":"test"})).unwrap(),
+        "created"
+    );
+    assert_eq!(
+        call(&client, json!({"op":"mkdir","fid":"0","name":"duplicate"})),
+        Err(Error::Exists)
+    );
     let copy = root.join("copy");
     call(
         &client,

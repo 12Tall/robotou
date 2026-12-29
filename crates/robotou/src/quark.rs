@@ -1104,12 +1104,8 @@ impl App {
         if event.is_ok() {
             self.quark_mount = Some(active);
         }
-        if let Ok(Some(mount::Event::Failed(path))) = &event {
-            let mut warning = Error::Write.text().to_owned();
-            if let Some(path) = path {
-                warning.push_str(&format!("  {}  {}", tr("Local draft"), path.display()));
-            }
-            self.alert(warning);
+        if let Ok(Some(mount::Event::Failed(warning))) = &event {
+            self.alert(warning.clone());
             return true;
         }
         if matches!(event, Ok(None)) {

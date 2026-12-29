@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path.cwd()))
 profile = Path(sys.argv[1]) / "session.json"
 try:
-    from quarkpan import NotLoggedIn, QuarkClient
+    from quarkpan import NotLoggedIn, QuarkClient, QuarkError
 except ImportError:
     sys.exit(2)
 
@@ -123,6 +123,9 @@ for line in sys.stdin.buffer:
         # The picker starts a new scan for interactive reads only.
         client = None
         reply = '{"error":3}'
+    except QuarkError as exc:
+        # Send only a fixed error category, never the provider's response.
+        reply = '{"error":7}' if exc.code == 23008 else '{"error":1}'
     except OverflowError:
         reply = '{"error":4}'
     except Changed:

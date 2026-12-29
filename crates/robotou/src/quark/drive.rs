@@ -1,5 +1,6 @@
 //! Shared drive contract and Quark plugin adapter.
 pub(super) mod webapi;
+pub(super) use super::mount::wire::{normal_name, MAX_COPY, MAX_ITEMS};
 use super::{Entry, Error, Result};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -13,8 +14,6 @@ pub(super) fn connect() -> Result<Box<dyn Drive>> {
 }
 
 const MAX_ROWS: usize = 20_000;
-pub(super) const MAX_COPY: u64 = 256 * 1024 * 1024;
-pub(super) const MAX_ITEMS: usize = 512;
 pub(super) const MAX_DEPTH: usize = 32;
 
 fn check(cancel: &AtomicBool, end: Instant) -> Result<()> {
@@ -30,16 +29,6 @@ fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or(Error::Protocol)
-}
-
-pub(super) fn normal_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control)
-        && !matches!(name, "." | "..")
-        && !name.eq_ignore_ascii_case(".git")
-        && !name.ends_with(['.', ' '])
 }
 
 fn valid_id(s: &str) -> bool {

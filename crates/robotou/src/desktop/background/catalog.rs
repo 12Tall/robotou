@@ -4,7 +4,7 @@
 //! A `path` that is an absolute HTTPS URL is used verbatim.
 pub(super) const REVISION: &str = "a7e01f61af5e7963c1616cca8bd4101ec5d959d1";
 pub(super) const GROUP: usize = 4;
-pub(super) const SOURCES: [&str; 2] = ["Claude", "蓝色大肥鱼"];
+pub(super) const SOURCES: [&str; 3] = ["Claude", "蓝色大肥鱼", "极简壁纸"];
 
 /// Reject square and near-square art as well as portrait shots.
 pub(super) fn landscape(width: u32, height: u32) -> bool {
@@ -21,6 +21,12 @@ pub(super) struct Picture<'a> {
     pub size: (u32, u32),
     pub center: f32,
     pub flip: bool,
+}
+
+impl Picture<'_> {
+    pub(super) fn is_wallpaper(&self) -> bool {
+        super::minimal::key(self.path).as_deref() == Some(self.sha256)
+    }
 }
 
 pub(super) const PICTURES: &[Picture<'static>] = &[
@@ -79,5 +85,50 @@ pub(super) const PICTURES: &[Picture<'static>] = &[
         bytes: 1935485,
         size: (1402, 1122),
         center: 0.5, flip: false,
+    },
+];
+
+// Previous fixed pictures are eligible for one-time backfill only. They
+// have no bundled preview and never enter the desktop gallery.
+pub(super) const RETIRED: &[Picture<'static>] = &[
+    Picture {
+        path: "full-body/pose_headphones.png",
+        sha256: "5465d7980fa038e9539ee739ee27ec3b88318f7ea8b84467a8aaade315007d37",
+        bytes: 2366898,
+        size: (1024, 1536),
+        thumbnail: &[],
+        ..PICTURES[0]
+    },
+    Picture {
+        path: "re0/react_gentle.png",
+        sha256: "d19c6141b56fc2fa9509b74153f83eec0b00dae236627aff73d4a3603e97b4e1",
+        bytes: 2738944,
+        size: (1254, 1254),
+        thumbnail: &[],
+        ..PICTURES[0]
+    },
+    Picture {
+        path: "https://img.xn--pssy23gqgbz2d718b.com/originals/a5/a5051bf01a700be27b65a5529c1099db4e6ee27cb3a2093e41a807391aba840d.png",
+        sha256: "a5051bf01a700be27b65a5529c1099db4e6ee27cb3a2093e41a807391aba840d",
+        bytes: 2234751,
+        size: (1086, 1448),
+        thumbnail: &[],
+        ..PICTURES[0]
+    },
+    Picture {
+        path: "https://img.xn--pssy23gqgbz2d718b.com/originals/92/925e3c3f7157e1d85f4379862b7c0c21daf8f3015bec28d44688a2b7e4dc9de9.png",
+        sha256: "925e3c3f7157e1d85f4379862b7c0c21daf8f3015bec28d44688a2b7e4dc9de9",
+        bytes: 2227768,
+        size: (1086, 1448),
+        thumbnail: &[],
+        ..PICTURES[0]
+    },
+    Picture {
+        path: "https://img.xn--pssy23gqgbz2d718b.com/originals/2f/2fca9b71f04224d4015b059e3206093b5d1529ed78c0b9c938a3715fb39e63e2.png",
+        sha256: "2fca9b71f04224d4015b059e3206093b5d1529ed78c0b9c938a3715fb39e63e2",
+        bytes: 1573887,
+        size: (1024, 1536),
+        thumbnail: &[],
+        ..PICTURES[0]
     },
 ];

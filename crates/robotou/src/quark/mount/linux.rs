@@ -1,5 +1,5 @@
 //! Linux end of the private, single-session stdio protocol.
-use super::{drive, store::*, Node, CHUNK, HELLO, READY, RW_HELLO};
+use super::wire::*;
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyEntry, ReplyOpen, Request, Session,
@@ -29,7 +29,7 @@ fn invalid() -> io::Error {
 
 #[cfg(test)]
 fn manifest(reader: impl BufRead) -> io::Result<Vec<Node>> {
-    read_nodes(reader, drive::MAX_ITEMS, drive::MAX_COPY)
+    read_nodes(reader, MAX_ITEMS, MAX_COPY)
 }
 
 fn read_nodes(mut reader: impl BufRead, limit: usize, mut remaining: u64) -> io::Result<Vec<Node>> {
@@ -49,7 +49,7 @@ fn read_nodes(mut reader: impl BufRead, limit: usize, mut remaining: u64) -> io:
     }
     let mut names = std::collections::HashSet::new();
     for (index, node) in nodes.iter().enumerate() {
-        if !drive::normal_name(&node.name)
+        if !normal_name(&node.name)
             || (node.dir && node.size != 0)
             || (index > 0
                 && (node.parent == 0
@@ -156,14 +156,14 @@ pub(super) fn run(writable: bool, shared: bool) -> io::Result<()> {
         "Robotou-Quark",
         writable,
         if shared {
-            super::SHARED_HELLO
+            SHARED_HELLO
         } else if writable {
             RW_HELLO
         } else {
             HELLO
         },
-        drive::MAX_ITEMS,
-        drive::MAX_COPY,
+        MAX_ITEMS,
+        MAX_COPY,
     )
 }
 
@@ -174,23 +174,15 @@ fn startup_failure(code: &[u8; 4], error: io::Error) -> io::Error {
 }
 
 pub(super) fn workspace() -> io::Result<()> {
-    let root =
-        read_workspace_root(io::stdin().lock()).map_err(|e| startup_failure(super::BAD_ROOT, e))?;
+    let root = read_workspace_root(io::stdin().lock()).map_err(|e| startup_failure(BAD_ROOT, e))?;
     if root.parent().is_none()
         || !fs::canonicalize(&root).is_ok_and(|p| p == root)
         || !fs::metadata(&root).is_ok_and(|m| m.is_dir() && m.mode() & 0o002 == 0)
     {
-        return Err(startup_failure(super::BAD_ROOT, invalid()));
+        return Err(startup_failure(BAD_ROOT, invalid()));
     }
     let path = root.join(".drive");
-    serve_at(
-        &root,
-        &path,
-        true,
-        RW_HELLO,
-        drive::MAX_ITEMS,
-        drive::MAX_COPY,
-    )
+    serve_at(&root, &path, true, RW_HELLO, MAX_ITEMS, MAX_COPY)
 }
 
 pub(crate) fn usb_drive() -> io::Result<()> {
@@ -226,7 +218,7 @@ fn serve_at(
         .read(true)
         .write(true)
         .open("/dev/fuse")
-        .map_err(|e| report(super::DEVICE, e))?;
+        .map_err(|e| report(DEVICE, e))?;
     // The previous session may still be unmounting after a workspace switch.
     // Wait here, before the greeting and before any cloud operation.
     let mut attempts = if workspace { 15 } else { 0 };
@@ -234,16 +226,16 @@ fn serve_at(
         match prepare(parent, path) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock && attempts > 0 => {
                 attempts -= 1;
-                std::thread::sleep(super::POLL);
+                std::thread::sleep(POLL);
             }
             result => break result,
         }
     }
     .map_err(|e| {
         let code = match e.kind() {
-            io::ErrorKind::WouldBlock => super::OCCUPIED,
-            io::ErrorKind::DirectoryNotEmpty => super::NOT_EMPTY,
-            _ => super::BAD_PATH,
+            io::ErrorKind::WouldBlock => OCCUPIED,
+            io::ErrorKind::DirectoryNotEmpty => NOT_EMPTY,
+            _ => BAD_PATH,
         };
         report(code, e)
     })?;
@@ -253,17 +245,18 @@ fn serve_at(
     let nodes = read_nodes(io::stdin().lock(), limit, bytes)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let fs = View {
-        generation: (greeting == super::SHARED_HELLO).then_some(0),
+        generation: (greeting == SHARED_HELLO).then_some(0),
         writable,
         nodes,
         rx,
         since: SystemTime::now(),
+        times: Default::default(),
     };
     let mut options = OPTIONS.to_vec();
     if writable {
         options[0] = MountOption::RW;
     }
-    let mut session = Session::new(fs, path, &options).map_err(|e| report(super::SESSION, e))?;
+    let mut session = Session::new(fs, path, &options).map_err(|e| report(SESSION, e))?;
     let mut unmount = session.unmount_callable();
     // Watch stdin even while the kernel is idle. Closing the controlling pipe
     // releases a pending read and detaches this mount, including on SSH EOF.
@@ -289,7 +282,7 @@ fn frame(input: &mut impl Read) -> io::Result<Result<Vec<u8>, i32>> {
     if size == u32::MAX {
         return Ok(Err(libc::EIO));
     }
-    if size == super::BUSY_FRAME {
+    if size == BUSY_FRAME {
         return Ok(Err(libc::EBUSY));
     }
     if size > CHUNK {
@@ -306,6 +299,9 @@ struct View {
     nodes: Vec<Node>,
     rx: Receiver<Result<Vec<u8>, i32>>,
     since: SystemTime,
+    // Quark has no utimens operation. Keep explicit access and modification
+    // times for this mount only. Inodes are never reused within a session.
+    times: std::collections::HashMap<u64, (SystemTime, SystemTime, SystemTime)>,
 }
 
 impl View {
@@ -326,13 +322,11 @@ impl View {
             let (updated, nodes): (u64, Vec<Node>) =
                 serde_json::from_slice(&bytes).map_err(|_| libc::EIO)?;
             if nodes.len() < self.nodes.len()
-                || nodes.len() > drive::MAX_ITEMS
+                || nodes.len() > MAX_ITEMS
                 || !nodes[0].dir
                 || nodes[0].parent != 1
                 || nodes.iter().any(|n| {
-                    n.parent as usize > nodes.len()
-                        || !drive::normal_name(&n.name)
-                        || n.size > drive::MAX_COPY
+                    n.parent as usize > nodes.len() || !normal_name(&n.name) || n.size > MAX_COPY
                 })
             {
                 return Err(libc::EIO);
@@ -348,15 +342,39 @@ impl View {
             .get(usize::try_from(ino.checked_sub(1)?).ok()?)
             .filter(|node| node.parent != 0)
     }
+    fn set_times(&mut self, ino: u64, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) {
+        let now = SystemTime::now();
+        let times = self
+            .times
+            .entry(ino)
+            .or_insert((self.since, self.since, self.since));
+        let resolve = |time| match time {
+            TimeOrNow::Now => now,
+            TimeOrNow::SpecificTime(t) => t,
+        };
+        if let Some(t) = atime {
+            times.0 = resolve(t);
+        }
+        if let Some(t) = mtime {
+            times.1 = resolve(t);
+        }
+        times.2 = now;
+    }
+
     fn attr(&self, ino: u64) -> Option<FileAttr> {
         let n = self.node(ino)?;
+        let (atime, mtime, ctime) = self
+            .times
+            .get(&ino)
+            .copied()
+            .unwrap_or((self.since, self.since, self.since));
         Some(FileAttr {
             ino,
             size: n.size,
             blocks: n.size.div_ceil(512),
-            atime: self.since,
-            mtime: self.since,
-            ctime: self.since,
+            atime,
+            mtime,
+            ctime,
             crtime: self.since,
             kind: if n.dir {
                 FileType::Directory
@@ -428,7 +446,7 @@ impl View {
         {
             return Err(libc::EEXIST);
         }
-        if self.nodes.len() >= drive::MAX_ITEMS {
+        if self.nodes.len() >= MAX_ITEMS {
             return Err(libc::ENOSPC);
         }
         let answer = self.change(if dir { MKDIR } else { CREATE }, parent, 0, name.as_bytes())?;
@@ -442,6 +460,7 @@ impl View {
             size: 0,
             dir,
         });
+        self.set_times(ino.into(), Some(TimeOrNow::Now), Some(TimeOrNow::Now));
         self.attr(ino.into()).ok_or(libc::EIO)
     }
     fn rename_child(
@@ -541,6 +560,7 @@ impl View {
     fn resize(&mut self, ino: u64, size: u64) -> Result<(), i32> {
         self.change(RESIZE, ino, size, &[])?;
         self.nodes[ino as usize - 1].size = size;
+        self.set_times(ino, None, Some(TimeOrNow::Now));
         Ok(())
     }
     fn sync(&self, ino: u64, reply: ReplyEmpty) {
@@ -739,6 +759,7 @@ impl Filesystem for View {
             Ok(_) => {
                 let n = &mut self.nodes[ino as usize - 1];
                 n.size = n.size.max(off + data.len() as u64);
+                self.set_times(ino, None, Some(TimeOrNow::Now));
                 reply.written(data.len() as u32);
             }
             Err(e) => reply.error(e),
@@ -752,8 +773,8 @@ impl Filesystem for View {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        _: Option<TimeOrNow>,
-        _: Option<TimeOrNow>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _: Option<SystemTime>,
         fh: Option<u64>,
         _: Option<SystemTime>,
@@ -768,6 +789,12 @@ impl Filesystem for View {
         if mode.is_some() || uid.is_some() || gid.is_some() {
             return reply.error(libc::EPERM);
         }
+        if let Err(e) = self.refresh() {
+            return reply.error(e);
+        }
+        if self.node(ino).is_none() {
+            return reply.error(libc::ENOENT);
+        }
         if let Some(size) = size {
             if let Err(e) = self.resize(ino, size) {
                 return reply.error(e);
@@ -777,8 +804,11 @@ impl Filesystem for View {
                     return reply.error(e);
                 }
             }
-        } else {
+        } else if atime.is_none() && mtime.is_none() {
             return reply.error(libc::EOPNOTSUPP);
+        }
+        if atime.is_some() || mtime.is_some() {
+            self.set_times(ino, atime, mtime);
         }
         match self.attr(ino) {
             Some(a) => reply.attr(&self.ttl(), &a),

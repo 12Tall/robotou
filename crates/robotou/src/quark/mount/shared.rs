@@ -1,6 +1,6 @@
 //! Both FUSE views share inode numbers. A view must refresh before changing
 //! the namespace. A writer owns its inode until the last handle is released.
-use super::{store::*, *};
+use super::*;
 use std::collections::HashMap;
 
 #[derive(Default)]

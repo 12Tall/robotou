@@ -37,3 +37,14 @@ Each link below points to the corresponding source and license record.
 
 - [一些肥鱼 · 06](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200010.html) · `fish_sea.webp`
 - [一些肥鱼 · 08](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200012.html) · `fish_desk.webp`
+
+## 极简壁纸 · bz.zzzmh.cn
+
+[厚涂](https://bz.zzzmh.cn/gallery?cat=%E4%BA%8C%E6%AC%A1%E5%85%83&type=%E5%8E%9A%E6%B6%82) · [浓彩](https://bz.zzzmh.cn/gallery?cat=%E4%BA%8C%E6%AC%A1%E5%85%83&type=%E6%B5%93%E5%BD%A9)
+
+Images © 上海藏原羚信息技术工作室. Robotou includes no images from this site in its distribution.
+The desktop loads public previews on demand for personal wallpaper use only.
+No redistribution, commercial use, resale or AI training. See each wallpaper page for terms.
+
+图片版权归上海藏原羚信息技术工作室所有。Robotou 安装包不含本站图片。
+图片仅供个人桌面壁纸使用，禁止转载、二次分发、商用、转售及用于训练人工智能模型。详见各壁纸原页。

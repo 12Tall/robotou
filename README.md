@@ -15,10 +15,11 @@ A desktop and terminal workspace for coding, AI agents and SQL, written in Rust.
 
 ## Linux desktop
 
-Enable [Workspace background](docs/usage.md#workspace-background) from **View** to choose Claude or Blue Fat Fish.
+Enable [Workspace background](docs/usage.md#workspace-background) from **View** to rotate Claude, Blue Fat Fish and bz.zzzmh.cn pictures together.
 Click the title bar heart to like the current picture. Each click adds a like. The slideshow only uses landscape pictures.
 Click the slashed circle next to the heart to hide a picture. Choose **Restore last** in the background panel to undo.
-Blue Fat Fish refreshes automatically. Cached pictures and previews remain available offline.
+With Quark Drive enabled and signed in, liked pictures are backed up to `/Robotou/喜欢的背景`.
+Online galleries refresh automatically. Cached pictures and previews remain available offline.
 
 Review an agent’s proposed edits in the editor and choose which files to update on the SSH host.
 

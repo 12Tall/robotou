@@ -1,9 +1,9 @@
-//! Refresh the public artwork index only for the enabled Blue Fat Fish source.
+//! Refresh public artwork indexes only while backgrounds are enabled.
 //! All network addresses and disk names are constructed from validated digests.
 use super::{
     atomic_write, cache,
     catalog::{landscape, Picture, PICTURES},
-    AtomicWrite, Deserialize, Serialize,
+    minimal, AtomicWrite, Deserialize, Serialize,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -17,9 +17,9 @@ use std::{
 
 const HOST: &str = "https://img.xn--pssy23gqgbz2d718b.com";
 const INDEX: &str = "https://xn--pssy23gqgbz2d718b.com/open-api/v1/works.json";
-pub(super) const LIMIT: usize = 20;
+pub(super) const LIMIT: usize = 20 + minimal::LIMIT;
 const MAX_THUMB: usize = 160 * 1024;
-const MAX_SAVED: u64 = 5 * 1024 * 1024;
+const MAX_SAVED: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub(super) struct Gallery {
@@ -29,6 +29,8 @@ pub(super) struct Gallery {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Artwork {
+    #[serde(default)]
+    pub wallpaper: bool,
     name: String,
     pub artist: String,
     pub slug: String,
@@ -72,7 +74,10 @@ fn valid_text(s: &str, max: usize) -> bool {
 impl Artwork {
     fn valid(&self) -> bool {
         let (w, h) = self.size;
-        self.digest.len() == 64
+        (!self.wallpaper
+            || (minimal::key(&self.slug).as_ref() == Some(&self.digest)
+                && self.bytes == minimal::MAX_BYTES))
+            && self.digest.len() == 64
             && self
                 .digest
                 .bytes()
@@ -110,6 +115,7 @@ impl Artwork {
             return None;
         }
         let art = Self {
+            wallpaper: false,
             name: item["name"].as_str()?.into(),
             artist: item["author"]["name"].as_str()?.into(),
             slug: item["slug"].as_str()?.into(),
@@ -130,6 +136,23 @@ impl Artwork {
         Some(art)
     }
 
+    pub(super) fn wallpaper(id: &str, name: &str, thumb: Vec<u8>) -> Option<Self> {
+        let art = Self {
+            wallpaper: true,
+            name: name.into(),
+            artist: "上海藏原羚信息技术工作室".into(),
+            slug: id.into(),
+            digest: minimal::key(id)?,
+            size: (1920, 1200),
+            bytes: minimal::MAX_BYTES,
+            thumb,
+        };
+        (art.valid()
+            && art.valid_preview()
+            && image::load_from_memory_with_format(&art.thumb, image::ImageFormat::WebP).is_ok())
+        .then_some(art)
+    }
+
     fn preview_url(&self) -> String {
         format!("{HOST}/thumbs/{}/{}.webp", &self.digest[..2], self.digest)
     }
@@ -148,7 +171,7 @@ pub(super) fn original(digest: &str) -> String {
     format!("{HOST}/originals/{}/{}.png", &digest[..2], digest)
 }
 
-fn get(url: &str, max: usize, seconds: u64) -> Option<Vec<u8>> {
+pub(super) fn get(url: &str, max: usize, seconds: u64) -> Option<Vec<u8>> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(seconds)))
@@ -182,7 +205,7 @@ impl Gallery {
         let art = &self.items[i - PICTURES.len()];
         Picture {
             name: &art.name,
-            path: "",
+            path: if art.wallpaper { &art.slug } else { "" },
             thumbnail: &art.thumb,
             sha256: &art.digest,
             bytes: art.bytes,
@@ -214,18 +237,19 @@ impl Gallery {
 
     fn from_cache(data: &[u8]) -> Option<Self> {
         let (refreshed, mut items): (u64, Vec<Artwork>) = serde_json::from_slice(data).ok()?;
-        if items.len() > LIMIT {
+        if items.len() > LIMIT || items.iter().filter(|a| a.wallpaper).count() > minimal::LIMIT {
             return None;
         }
         // Keep fitting previews from previous versions available even offline.
-        items.retain(|a| a.valid() && a.valid_preview());
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|a| a.valid() && a.valid_preview() && seen.insert(a.digest.clone()));
         Some(Self {
             refreshed,
             items: Arc::new(items),
         })
     }
 
-    pub(super) fn refresh(&self) -> Option<Self> {
+    fn fish(&self) -> Option<Vec<Artwork>> {
         let data = get(INDEX, 20 * 1024 * 1024, 25)?;
         let json: Value = serde_json::from_slice(&data).ok()?;
         let list = json["items"].as_array()?;
@@ -254,16 +278,58 @@ impl Gallery {
                 }
             }
             items.push(art);
-            if items.len() == LIMIT {
+            if items.len() == LIMIT - minimal::LIMIT {
                 break;
             }
         }
         // Treat an unexpected schema change or incomplete index as a failed
         // refresh. Never replace a usable offline collection with an empty one.
-        if items.is_empty() && !self.items.is_empty() {
+        if items.is_empty() && self.items.iter().any(|a| !a.wallpaper) {
             return None;
         }
+        Some(items)
+    }
+
+    fn refresh(&self, keep: &[String]) -> Option<Self> {
         let refreshed = now();
+        let fresh = minimal::discover(&self.items, refreshed / 86400);
+        let fish = self.fish();
+        if fish.is_none() && fresh.is_none() {
+            return None;
+        }
+        let mut items = self
+            .items
+            .iter()
+            .filter(|a| keep.contains(&a.digest))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut add = |art: Artwork, limit: usize| {
+            if items
+                .iter()
+                .filter(|a| a.wallpaper == art.wallpaper)
+                .count()
+                < limit
+                && !items.iter().any(|a| a.digest == art.digest)
+            {
+                items.push(art);
+            }
+        };
+        for art in fresh
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.items.iter().filter(|a| a.wallpaper).cloned())
+        {
+            add(art, minimal::LIMIT);
+        }
+        for art in fish.unwrap_or_else(|| {
+            self.items
+                .iter()
+                .filter(|a| !a.wallpaper)
+                .cloned()
+                .collect()
+        }) {
+            add(art, LIMIT - minimal::LIMIT);
+        }
         let saved = serde_json::to_vec(&(refreshed, &items)).ok()?;
         let dest = path()?;
         atomic_write(&dest, &saved, AtomicWrite::Replace).ok()?;
@@ -280,7 +346,7 @@ impl Gallery {
     fn prune_retired(&self, dir: &std::path::Path, next: &Self) {
         for old in self.items.iter() {
             if next.index_of(&old.digest).is_none() {
-                let _ = fs::remove_file(dir.join(format!("{}.png", old.digest)));
+                let _ = cache::remove(dir, &old.digest, old.wallpaper);
             }
         }
     }
@@ -319,6 +385,7 @@ impl super::Background {
             self.next_refresh = now() + 1800;
             if let Some(gallery) = gallery {
                 let old = self.settings.index;
+                let was_hidden = self.excluded(old);
                 let index = gallery.index_of(self.gallery.picture(old).sha256);
                 self.next_refresh = gallery.due();
                 // While a slide is loading, the previous frame may still point
@@ -329,7 +396,7 @@ impl super::Background {
                 self.gallery = gallery;
                 self.panel.thumbs.clear();
                 self.likes.reset_order();
-                if index != Some(old) || self.excluded(old) {
+                if index != Some(old) || was_hidden || self.excluded(old) {
                     self.frame = None;
                     self.select(index.unwrap_or(super::GROUP));
                 }
@@ -338,7 +405,7 @@ impl super::Background {
         }
         if !visible
             || !self.settings.enabled
-            || self.settings.index < super::GROUP
+            || self.backup.active.is_some()
             || self.offline()
             || now() < self.next_refresh
         {
@@ -346,11 +413,17 @@ impl super::Background {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let gallery = self.gallery.clone();
+        let keep = gallery
+            .items
+            .iter()
+            .filter(|art| self.likes.count(&art.digest) > 0 && !self.likes.hidden(&art.digest))
+            .map(|art| art.digest.clone())
+            .collect::<Vec<_>>();
         self.refreshing = Some(rx);
         let _ = std::thread::Builder::new()
             .name("background-gallery".into())
             .spawn(move || {
-                let _ = tx.send(gallery.refresh());
+                let _ = tx.send(gallery.refresh(&keep));
             });
         true
     }
@@ -392,7 +465,7 @@ mod tests {
 
     #[test]
     fn dynamic_gallery_switches_pages_and_preserves_likes() {
-        use super::super::{cycle, Background, Settings, GROUP};
+        use super::super::{cycle, Background, Settings};
         let mut art = Artwork::candidate(&record()).unwrap();
         art.thumb = PICTURES[5].thumbnail.to_vec();
         assert!(art.valid_preview());
@@ -400,8 +473,8 @@ mod tests {
         bg.gallery.items = Arc::new(vec![art.clone()]);
         let i = PICTURES.len();
         bg.select(i);
-        assert_eq!(cycle(i, 1, bg.gallery.len()), GROUP);
-        assert_eq!(cycle(GROUP, -1, bg.gallery.len()), i);
+        assert_eq!(cycle(i, 1, bg.gallery.len()), 0);
+        assert_eq!(cycle(0, -1, bg.gallery.len()), i);
         bg.likes.add(&art.digest);
         let mut new = art.clone();
         new.digest = "c".repeat(64);

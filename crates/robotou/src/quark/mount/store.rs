@@ -3,29 +3,55 @@
 mod moving;
 pub(in crate::quark) mod recovery;
 use super::*;
-use crate::quark::drive::{normal_name, Change, MAX_COPY, MAX_ITEMS};
+use crate::quark::drive::Change;
 use std::time::SystemTime;
 
 static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(super) const RECOVERY: &str = "Robotou-Recovery";
-pub(super) const CREATE: u32 = 1;
-pub(super) const WRITE: u32 = 2;
-pub(super) const RESIZE: u32 = 3;
-pub(super) const COMMIT: u32 = 4;
-pub(super) const UNLINK: u32 = 5;
-pub(super) const MKDIR: u32 = 6;
-pub(super) const RMDIR: u32 = 7;
-pub(super) const RENAME: u32 = 8;
-pub(super) const SYNC: u32 = 9;
-pub(super) const ACQUIRE: u32 = 10;
-pub(super) const RELEASE: u32 = 11;
-pub(super) const MASK: u32 = (1 << 28) - 1;
-
-pub(in crate::quark) fn writable_name(name: &str) -> bool {
-    normal_name(name)
-        && !name.eq_ignore_ascii_case(RECOVERY)
-        && !name.contains(['*', '?', '"', '|', '<', '>'])
+// Use the local authenticated client even for SSH workspaces.
+#[cfg(any(feature = "desktop", test))]
+pub(super) fn save_background(drive: &dyn Drive, bytes: &[u8]) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let ext = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "webp"
+    } else {
+        return Err(Error::Protocol);
+    };
+    if bytes.len() as u64 > MAX_COPY {
+        return Err(Error::Limit);
+    }
+    let name = format!("{:x}.{ext}", Sha256::digest(bytes));
+    let stop = AtomicBool::default();
+    let temp = drive::private_dir()?;
+    let path = temp.path().join(&name);
+    std::fs::write(&path, bytes).map_err(|_| Error::Local)?;
+    let _guard = WRITE_LOCK.lock().map_err(|_| Error::Write)?;
+    let cloud = Cloud {
+        drive,
+        stop: &stop,
+        end: Instant::now() + Duration::from_secs(180),
+    };
+    let folder = ensure_folder(&cloud, "喜欢的背景")?;
+    if let Some(found) = cloud.find(&folder.id, &name)? {
+        if found.dir || found.size != bytes.len() as u64 {
+            return Err(Error::Exists);
+        }
+        let saved = drive::stage(drive, found, &stop)?;
+        return if std::fs::read(saved.source).map_err(|_| Error::Local)? == bytes {
+            Ok(())
+        } else {
+            Err(Error::Exists)
+        };
+    }
+    cloud.apply(
+        &folder.id,
+        &name,
+        Change::Upload(&path),
+        false,
+        bytes.len() as u64,
+    )?;
+    Ok(())
 }
 
 // Never replace a file, accept ambiguous case variants or replay a failed mkdir.
@@ -39,6 +65,10 @@ pub(super) fn workspace_folder(drive: &dyn Drive, stop: &AtomicBool, name: &str)
         stop,
         end: Instant::now() + Duration::from_secs(90),
     };
+    ensure_folder(&cloud, name)
+}
+
+fn ensure_folder(cloud: &Cloud<'_>, name: &str) -> Result<Entry> {
     let ensure = |parent: &str, label: &str| match cloud.find(parent, label)? {
         Some(entry) if entry.dir && entry.id != parent && entry.id != "0" => Ok(entry),
         Some(_) => Err(Error::Changed),
@@ -154,9 +184,23 @@ impl Cloud<'_> {
             return Err(Error::Changed);
         }
         let id = self.drive.change(parent, op, self.stop, self.end)?;
-        self.find(parent, name)?
-            .filter(|e| e.id == id && e.dir == dir && e.size == size)
-            .ok_or(Error::Write)
+        // The write response can precede visibility in /file/sort. Only
+        // repeat reads. A different ID is a conflict, never our new file.
+        for delay in [0, 100, 200, 400, 800] {
+            let wait = Duration::from_millis(delay);
+            if self.stop.load(Ordering::Acquire) || Instant::now() + wait >= self.end {
+                return Err(Error::Interrupted);
+            }
+            std::thread::sleep(wait);
+            match self.find(parent, name) {
+                Ok(Some(e)) if e.id != id || e.dir != dir => return Err(Error::Changed),
+                Ok(Some(e)) if e.size == size => return Ok(e),
+                Ok(_) => (),
+                Err(Error::WebRequest) if delay < 800 => (),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Write)
     }
     fn folder(&self, parent: &str, name: &str) -> Result<Entry> {
         self.apply(parent, name, Change::Folder(name), true, 0)
