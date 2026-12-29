@@ -2,7 +2,7 @@
 //! All network addresses and disk names are constructed from validated digests.
 use super::{
     atomic_write, cache,
-    catalog::{Layout, Picture, PICTURES},
+    catalog::{landscape, Picture, PICTURES},
     AtomicWrite, Deserialize, Serialize,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -80,7 +80,7 @@ impl Artwork {
             && (1024..=4096).contains(&w)
             && (900..=4096).contains(&h)
             && w * h <= 8_000_000
-            && w * 2 >= h
+            && landscape(w, h)
             && h * 2 >= w
             && (1..=5 * 1024 * 1024).contains(&self.bytes)
             && valid_text(&self.name, 60)
@@ -138,7 +138,9 @@ impl Artwork {
         self.thumb.len() <= MAX_THUMB
             && image::ImageReader::with_format(Cursor::new(&self.thumb), image::ImageFormat::WebP)
                 .into_dimensions()
-                .is_ok_and(|(w, h)| (64..=640).contains(&w) && (64..=640).contains(&h))
+                .is_ok_and(|(w, h)| {
+                    (64..=640).contains(&w) && (64..=640).contains(&h) && landscape(w, h)
+                })
     }
 }
 
@@ -185,11 +187,8 @@ impl Gallery {
             sha256: &art.digest,
             bytes: art.bytes,
             size: art.size,
-            layout: if art.size.0 > art.size.1 {
-                Layout::Landscape(0.55, false)
-            } else {
-                Layout::Full
-            },
+            center: 0.55,
+            flip: false,
         }
     }
 
@@ -208,16 +207,22 @@ impl Gallery {
             if data.len() as u64 > MAX_SAVED {
                 return None;
             }
-            let (refreshed, items): (u64, Vec<Artwork>) = serde_json::from_slice(&data).ok()?;
-            if items.len() > LIMIT || !items.iter().all(|a| a.valid() && a.valid_preview()) {
-                return None;
-            }
-            Some(Self {
-                refreshed,
-                items: Arc::new(items),
-            })
+            Self::from_cache(&data)
         };
         read().unwrap_or_default()
+    }
+
+    fn from_cache(data: &[u8]) -> Option<Self> {
+        let (refreshed, mut items): (u64, Vec<Artwork>) = serde_json::from_slice(data).ok()?;
+        if items.len() > LIMIT {
+            return None;
+        }
+        // Keep fitting previews from previous versions available even offline.
+        items.retain(|a| a.valid() && a.valid_preview());
+        Some(Self {
+            refreshed,
+            items: Arc::new(items),
+        })
     }
 
     pub(super) fn refresh(&self) -> Option<Self> {
@@ -324,7 +329,7 @@ impl super::Background {
                 self.gallery = gallery;
                 self.panel.thumbs.clear();
                 self.likes.reset_order();
-                if index != Some(old) {
+                if index != Some(old) || self.excluded(old) {
                     self.frame = None;
                     self.select(index.unwrap_or(super::GROUP));
                 }
@@ -359,7 +364,7 @@ mod tests {
         serde_json::json!({
             "name":"Blue", "slug":"whale-2","characterIds":["deepseek"],
             "license":{"type":"cc0"},"categoryIds":["standing"],"author":{"name":"Author"},
-            "image":{"width":1280,"height":1200,"bytes":2500,"animated":false,"format":"png",
+            "image":{"width":1600,"height":1000,"bytes":2500,"animated":false,"format":"png",
             "sha256":digest,"originalUrl":original(&digest),
             "thumbnailUrl":format!("{HOST}/thumbs/ab/{digest}.webp")}
         })
@@ -451,5 +456,25 @@ mod tests {
         assert!(bg.heart().is_none());
         bg.like_visible(PICTURES.len());
         assert!(bg.save_at.is_none());
+    }
+
+    #[test]
+    fn old_gallery_keeps_wide_previews_and_drops_portrait_and_square_entries() {
+        let mut wide = Artwork::candidate(&record()).unwrap();
+        wide.thumb = PICTURES[super::super::GROUP].thumbnail.to_vec();
+        let mut entries = vec![wide];
+        for (w, h) in [(1086, 1448), (1254, 1254), (1200, 1150)] {
+            let mut item = record();
+            item["image"]["width"] = w.into();
+            item["image"]["height"] = h.into();
+            assert!(Artwork::candidate(&item).is_none());
+            let mut old = entries[0].clone();
+            old.size = (w, h);
+            entries.push(old);
+        }
+        let data = serde_json::to_vec(&(125u64, entries)).unwrap();
+        let gallery = Gallery::from_cache(&data).unwrap();
+        assert_eq!(gallery.items.len(), 1);
+        assert_eq!(gallery.items[0].size, (1600, 1000));
     }
 }

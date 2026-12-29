@@ -47,7 +47,7 @@ fn cycle(index: usize, delta: i32, total: usize) -> usize {
 #[serde(default)]
 struct Settings {
     enabled: bool,
-    /// Catalog index, with the dynamic selection also saved by digest.
+    /// Runtime index. Persist all selections by digest across catalog updates.
     index: usize,
     opacity: u8,
     blur: u8,
@@ -82,16 +82,34 @@ impl Settings {
         }
         s
     }
+    fn restore(text: &str, gallery: &Gallery) -> Self {
+        let mut s = Self::parse(text);
+        let saved = toml::from_str::<toml::Table>(text).ok();
+        s.index = if let Some(id) = saved.as_ref().and_then(|t| t.get("picture")?.as_str()) {
+            gallery
+                .index_of(id)
+                .unwrap_or(if s.index >= GROUP { GROUP } else { 0 })
+        } else {
+            // linux.16/17 used five fixed slots for each source. A removed
+            // picture falls back to the first landscape from the same source.
+            match s.index {
+                0..=2 => s.index,
+                8 => GROUP + 1,
+                5.. => GROUP,
+                _ => 0,
+            }
+        };
+        s
+    }
+
     fn save(self, gallery: &Gallery) -> bool {
         let Ok(mut text) = toml::to_string(&self) else {
             return false;
         };
-        if self.index >= PICTURES.len() {
-            text.push_str(&format!(
-                "picture = {:?}\n",
-                gallery.picture(self.index).sha256
-            ));
-        }
+        text.push_str(&format!(
+            "picture = {:?}\n",
+            gallery.picture(self.index).sha256
+        ));
         Self::path()
             .is_some_and(|p| atomic_write(&p, text.as_bytes(), AtomicWrite::Replace).is_ok())
     }
@@ -133,18 +151,13 @@ impl Background {
         let text = Settings::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
-        let mut settings = Settings::parse(&text);
         let gallery = Gallery::load();
-        if settings.index >= PICTURES.len() {
-            settings.index = toml::from_str::<toml::Table>(&text)
-                .ok()
-                .and_then(|v| gallery.index_of(v.get("picture")?.as_str()?))
-                .unwrap_or(GROUP);
-        }
+        let settings = Settings::restore(&text, &gallery);
         let mut bg = Self::with_settings(settings);
         bg.next_refresh = gallery.due();
         bg.gallery = gallery;
         bg.likes = likes::Likes::load();
+        bg.select(settings.index);
         bg
     }
 
@@ -204,7 +217,62 @@ impl Background {
         }
     }
 
+    pub(super) fn exclude_visible(&mut self, index: usize) {
+        if self.heart().is_some_and(|h| h.index == index) && !self.panel.confirming() {
+            self.exclude(index);
+        }
+    }
+
+    fn excluded(&self, index: usize) -> bool {
+        self.likes.hidden(self.gallery.picture(index).sha256)
+    }
+
+    fn available(&self) -> Vec<usize> {
+        collection(self.settings.index, self.gallery.len())
+            .filter(|&i| !self.excluded(i))
+            .collect()
+    }
+
+    fn next_allowed(&self, index: usize, step: i32) -> Option<usize> {
+        let mut i = index;
+        for _ in collection(index, self.gallery.len()) {
+            if !self.excluded(i) {
+                return Some(i);
+            }
+            i = cycle(i, step, self.gallery.len());
+        }
+        None
+    }
+
+    fn exclude(&mut self, index: usize) {
+        if self.excluded(index) {
+            return;
+        }
+        self.likes.hide(self.gallery.picture(index).sha256);
+        self.frame = None;
+        self.select(self.settings.index);
+        self.changed();
+    }
+
+    fn last_excluded(&self) -> Option<usize> {
+        let range = collection(self.settings.index, self.gallery.len());
+        self.likes
+            .last_hidden()
+            .find_map(|id| self.gallery.index_of(id).filter(|i| range.contains(i)))
+    }
+
+    fn restore_last(&mut self) {
+        if let Some(i) = self.last_excluded() {
+            self.likes.restore(self.gallery.picture(i).sha256);
+            self.select(i);
+            self.changed();
+        }
+    }
+
     fn like(&mut self, index: usize) {
+        if self.excluded(index) {
+            return;
+        }
         self.likes.add(self.gallery.picture(index).sha256);
         self.elapsed = Duration::ZERO;
         self.changed();
@@ -218,21 +286,22 @@ impl Background {
             self.likes.reset_order();
             self.retry_at = None;
         }
-        self.settings.index = index;
+        let allowed = self.next_allowed(index, 1);
+        self.settings.index = allowed.unwrap_or(index);
         self.elapsed = Duration::ZERO;
         self.last = Instant::now();
         self.clear_result = None;
         self.image = None;
         self.origin = Origin::Preview;
-        self.need_load = self.settings.enabled;
+        self.need_load = self.settings.enabled && allowed.is_some();
         self.need_fetch = false;
-        if !self.settings.enabled {
+        if !self.need_load {
             self.frame = None
         }
     }
 
     fn wants(&self, index: usize) -> bool {
-        self.settings.enabled && index == self.settings.index
+        self.settings.enabled && index == self.settings.index && !self.excluded(index)
     }
 
     fn offline(&self) -> bool {
@@ -255,13 +324,21 @@ impl Background {
         if self.elapsed < Duration::from_secs(self.settings.seconds) {
             return false;
         }
-        let range = collection(self.settings.index, self.gallery.len());
-        let start = range.start;
-        let counts = range
-            .map(|i| self.likes.count(self.gallery.picture(i).sha256))
+        let available = self.available();
+        if available.len() < 2 {
+            self.elapsed = Duration::ZERO;
+            return false;
+        }
+        let counts = available
+            .iter()
+            .map(|&i| self.likes.count(self.gallery.picture(i).sha256))
             .collect::<Vec<_>>();
-        let next = self.likes.next(self.settings.index - start, &counts);
-        self.select(start + next);
+        let current = available
+            .iter()
+            .position(|&i| i == self.settings.index)
+            .unwrap_or(0);
+        let next = self.likes.next(current, &counts);
+        self.select(available[next]);
         true
     }
 
@@ -370,7 +447,7 @@ impl Background {
     fn frame_key(&self) -> Option<Frame> {
         let (width, height) = self.size;
         let s = self.settings;
-        if !s.enabled
+        if !self.wants(s.index)
             || s.opacity == 0
             || width == 0
             || height == 0

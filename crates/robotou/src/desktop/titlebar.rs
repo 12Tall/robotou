@@ -22,6 +22,7 @@ pub(super) struct Heart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Like(usize),
+    Dislike(usize),
     Minimize,
     Maximize,
     Close,
@@ -68,30 +69,43 @@ impl Bar {
         self.height = ((32. * scale).round() as usize).max(cell.1 as usize);
         self.padding = self.height - cell.1 as usize;
         self.heart = heart;
-        if matches!(self.hover, Target::Control(Action::Like(_))) {
-            self.hover = heart.map_or(Target::Client, |h| Target::Control(Action::Like(h.index)));
+        if matches!(
+            self.hover,
+            Target::Control(Action::Like(_) | Action::Dislike(_))
+        ) {
+            self.hover =
+                if self.pos.x < self.start() as f64 && self.heart.is_some() && self.button > 0 {
+                    self.interior(self.pos.x as usize, self.pos.y as usize)
+                } else {
+                    Target::Client
+                };
         }
         (self.width - self.controls_start() + self.edge).div_ceil(cell.0 as usize) as u16
     }
 
     fn controls_start(&self) -> usize {
-        self.start() - self.button * usize::from(self.heart.is_some())
+        self.start() - 2 * self.button * usize::from(self.heart.is_some())
     }
 
-    pub fn like_tip(&self, painter: &mut Painter, pixels: &mut [u32], cell: (u16, u16)) {
+    pub fn background_tip(&self, painter: &mut Painter, pixels: &mut [u32], cell: (u16, u16)) {
         let Some(heart) = self.heart else { return };
-        if self.hover != Target::Control(Action::Like(heart.index)) {
-            return;
-        }
-        let label = format!("{}  ·  {}", tr("Like this picture"), heart.count);
+        let (center, label) = match self.hover {
+            Target::Control(Action::Like(_)) => (
+                self.start() - self.button / 2,
+                format!("{}  ·  {}", tr("Like this picture"), heart.count),
+            ),
+            Target::Control(Action::Dislike(_)) => (
+                self.controls_start() + self.button / 2,
+                tr("Dislike and hide this picture").to_string(),
+            ),
+            _ => return,
+        };
         let (cw, ch) = (usize::from(cell.0), usize::from(cell.1));
         let width = (unicode_width::UnicodeWidthStr::width(label.as_str()) + 2) * cw;
         if width > self.width || self.width * (self.height + ch + 8) > pixels.len() {
             return;
         }
-        let left = (self.start() - self.button / 2)
-            .saturating_sub(width / 2)
-            .min(self.width - width);
+        let left = center.saturating_sub(width / 2).min(self.width - width);
         let mut buf = Canvas::new(pixels, self.width, cell);
         buf.rect(left, self.height + 2, width, ch + 6, 0x503848);
         buf.rect(left + 1, self.height + 3, width - 2, ch + 4, 0x282434);
@@ -152,6 +166,29 @@ impl Bar {
         );
         if let Some(heart) = self.heart {
             let x = self.controls_start();
+            let avoid = Action::Dislike(heart.index);
+            let hot = self.hover == Target::Control(avoid);
+            let pressed = self.pressed == Some(avoid);
+            let inset = self.height / 8;
+            buf.rect(x, 0, self.button, self.height, BAR);
+            if hot {
+                buf.rect(
+                    x + 2,
+                    inset,
+                    self.button - 5,
+                    self.height - 2 * inset,
+                    if pressed { 0x813645 } else { 0x503342 },
+                );
+            }
+            let size = (icon * 3 / 4).max(4);
+            draw_exclude(
+                &mut buf,
+                x + (self.button - size) / 2,
+                (self.height - size) / 2 + usize::from(pressed),
+                size,
+                if hot { 0xff948a } else { 0xb3bfd1 },
+            );
+            let x = x + self.button;
             let action = Action::Like(heart.index);
             let hover = self.hover == Target::Control(action);
             let down = self.pressed == Some(action);
@@ -244,8 +281,11 @@ impl Bar {
             return Target::Control(BUTTONS[(x - self.start()) / self.button]);
         }
         if let Some(heart) = self.heart {
-            if x >= self.controls_start() {
+            if x >= self.start() - self.button {
                 return Target::Control(Action::Like(heart.index));
+            }
+            if x >= self.controls_start() {
+                return Target::Control(Action::Dislike(heart.index));
             }
         }
         if self.drag.contains(&x) {
@@ -312,6 +352,22 @@ impl Bar {
                 );
             }
         }
+        // After a slide change the pointer may still be over a control,
+        // even when there was no intervening motion event.
+        if down
+            && self.hover == Target::Client
+            && self.heart.is_some()
+            && self.button > 0
+            && self.pos.x < self.start() as f64
+        {
+            let target = self.interior(self.pos.x as usize, self.pos.y as usize);
+            if matches!(
+                target,
+                Target::Control(Action::Like(_) | Action::Dislike(_))
+            ) {
+                self.hover = target;
+            }
+        }
         if self.hover == Target::Client {
             if down {
                 self.last = None;
@@ -347,6 +403,25 @@ impl Bar {
             }
         }
         (true, None)
+    }
+}
+
+// A slashed circle stays distinct from both the heart and the window close button.
+fn draw_exclude(buf: &mut Canvas<'_>, left: usize, top: usize, size: usize, color: u32) {
+    let mid = size as f32 / 2.;
+    let radius = mid * 0.75;
+    let half_stroke = (mid * 0.09).max(0.7);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - mid;
+            let dy = y as f32 + 0.5 - mid;
+            let d = dx.hypot(dy) - radius;
+            let slash = ((dx - dy).abs() * std::f32::consts::FRAC_1_SQRT_2).max(d);
+            let alpha = ((half_stroke + 0.5 - d.abs().min(slash)).clamp(0., 1.) * 255.) as u8;
+            if alpha > 0 {
+                buf.pixel(left + x, top + y, color, alpha);
+            }
+        }
     }
 }
 
@@ -504,6 +579,10 @@ mod tests {
             assert_eq!(
                 bar.target(start + bar.button / 2, bar.height / 2, 480, false),
                 Target::Control(Action::Minimize)
+            );
+            assert_eq!(
+                bar.target(center - bar.button, bar.height / 2, 480, false),
+                Target::Control(Action::Dislike(7))
             );
             let mut pixels = vec![BAR; bar.width * bar.height];
             bar.paint(&mut pixels, cell, 0..1);

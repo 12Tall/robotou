@@ -12,10 +12,9 @@
 - `re0/mv_serious.png`
 - `re0/mv_keyvisual.png`
 - `re0/mv_diary.png`
-- `full-body/pose_headphones.png`
-- `re0/react_gentle.png`
+- `re0/mv_aesthetic.png`
 
-The five bundled WebP previews are downscaled copies of the above artwork.
+The four bundled WebP previews are downscaled copies of the above artwork.
 Robotou may crop, mirror, blur and blend images for display.
 These images and their adaptations are available under CC BY-NC-SA 4.0.
 Credit the creators, indicate changes, use only for non-commercial purposes and
@@ -33,11 +32,8 @@ The following works by @MX1951 are marked [CC0](https://creativecommons.org/publ
 The bundled WebP files are the site's thumbnails. Originals are downloaded on demand.
 Each link below points to the corresponding source and license record.
 
-以下五张作品来自 @MX1951，投稿者在各自详情页标注为 CC0。
+以下两张作品来自 @MX1951，投稿者在各自详情页标注为 CC0。
 内置预览图采用站点提供的 WebP 缩略图，原图按需从站点下载。
 
 - [一些肥鱼 · 06](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200010.html) · `fish_sea.webp`
-- [一些肥鱼 · 09](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200013.html) · `fish_plush.webp`
-- [一些肥鱼 · 01](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200005.html) · `fish_cookie.webp`
 - [一些肥鱼 · 08](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200012.html) · `fish_desk.webp`
-- [一些肥鱼 · 03](https://xn--pssy23gqgbz2d718b.com/works/deepseek202609200007.html) · `fish_hoodie.webp`

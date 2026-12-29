@@ -10,6 +10,12 @@ use unicode_width::UnicodeWidthChar;
 
 const WIDTH: usize = 46;
 const HEIGHT: usize = 18;
+const THUMB: usize = 10;
+const STEP: usize = THUMB + 1;
+fn thumb_left(count: usize) -> usize {
+    (WIDTH + 1 - count * STEP) / 2
+}
+
 const FG: u32 = 0xe9eafa;
 const MUTED: u32 = 0xb1b9ce;
 const ACCENT: u32 = 0xc5acff;
@@ -31,13 +37,15 @@ enum Control {
     Previous,
     Next,
     Like,
+    Dislike,
+    Undo,
     Clear,
     Credits,
 }
 use Control::*;
-const ORDER: [Control; 14] = [
+const ORDER: [Control; 16] = [
     Toggle, Reset, Close, Picture, Source, Opacity, Blur, Play, Interval, Previous, Next, Like,
-    Clear, Credits,
+    Dislike, Undo, Clear, Credits,
 ];
 #[derive(Default)]
 pub(super) struct Panel {
@@ -50,7 +58,7 @@ pub(super) struct Panel {
     yes: bool,
     pos: (usize, usize),
     cell: usize,
-    group: usize,
+    indices: Vec<usize>,
     pub(super) thumbs: Vec<Vec<u32>>,
 }
 impl Panel {
@@ -74,7 +82,9 @@ impl Background {
             self.likes.later();
         }
         self.panel.open = true;
-        self.panel.focus = if self.settings.enabled {
+        self.panel.focus = if self.excluded(self.settings.index) {
+            Undo
+        } else if self.settings.enabled {
             Picture
         } else {
             Toggle
@@ -91,7 +101,27 @@ impl Background {
         self.persist();
     }
 
+    fn available_control(&self, control: Control) -> bool {
+        match control {
+            Like | Dislike | Picture | Previous | Next => !self.excluded(self.settings.index),
+            Undo => self.last_excluded().is_some(),
+            _ => true,
+        }
+    }
+
+    fn step_focus(&mut self, delta: isize) {
+        loop {
+            self.panel.step(delta);
+            if self.available_control(self.panel.focus) {
+                break;
+            }
+        }
+    }
+
     fn activate(&mut self, control: Control, step: i32, absolute: Option<usize>) {
+        if !self.available_control(control) {
+            return;
+        }
         let s = &mut self.settings;
         self.panel.focus = control;
         match control {
@@ -117,12 +147,15 @@ impl Background {
                     _ => step,
                 };
                 let i = absolute.unwrap_or_else(|| cycle(s.index, offset, self.gallery.len()));
-                s.enabled = true;
-                self.select(i);
+                let Some(next) = self.next_allowed(i, if offset < 0 { -1 } else { 1 }) else {
+                    return;
+                };
+                self.settings.enabled = true;
+                self.select(next);
             }
             Source => {
                 let i = if s.index < GROUP {
-                    s.index + GROUP
+                    GROUP + s.index % (self.gallery.len() - GROUP)
                 } else {
                     s.index % GROUP
                 };
@@ -158,6 +191,16 @@ impl Background {
                 self.elapsed = Duration::ZERO;
             }
             Like => return self.like(self.settings.index),
+            Dislike => {
+                self.exclude(self.settings.index);
+                self.panel.focus = Undo;
+                return;
+            }
+            Undo => {
+                self.restore_last();
+                self.panel.focus = Picture;
+                return;
+            }
             Clear => {
                 self.panel.confirm = true;
                 self.panel.yes = false;
@@ -208,15 +251,15 @@ impl Background {
         }
         match key {
             Key::Esc => self.close(),
-            Key::Tab | Key::Down => self.panel.step(1),
-            Key::BackTab | Key::Up => self.panel.step(-1),
+            Key::Tab | Key::Down => self.step_focus(1),
+            Key::BackTab | Key::Up => self.step_focus(-1),
             Key::Left | Key::Right => {
                 let delta = if key == Key::Left { -1 } else { 1 };
                 match self.panel.focus {
                     Picture | Source | Opacity | Blur | Interval => {
                         self.activate(self.panel.focus, delta, None)
                     }
-                    _ => self.panel.step(delta as isize),
+                    _ => self.step_focus(delta as isize),
                 }
             }
             Key::Enter | Key::Char(' ') => self.activate(self.panel.focus, 1, None),
@@ -278,10 +321,15 @@ impl Background {
             (33..=40, 0) => Reset,
             (41.., 0) => Close,
             (1..=44, 1..=5) => {
-                let i = ((x - 1) / 9).min(GROUP - 1);
-                let base = self.settings.index - self.settings.index % GROUP;
-                if base + i < self.gallery.len() {
-                    self.activate(Picture, 0, Some(base + i));
+                if let Some(dx) = x.checked_sub(thumb_left(self.panel.indices.len())) {
+                    if let Some(&i) = self
+                        .panel
+                        .indices
+                        .get(dx / STEP)
+                        .filter(|_| dx % STEP < THUMB)
+                    {
+                        self.activate(Picture, 0, Some(i));
+                    }
                 }
                 return;
             }
@@ -292,7 +340,9 @@ impl Background {
             (15..=27, 11..=12) => Interval,
             (28..=35, 11..=12) => Previous,
             (36..=44, 11..=12) => Next,
-            (2..=25, 13) => Like,
+            (2..=16, 13) => Like,
+            (18..=28, 13) => Dislike,
+            (30..=43, 13) => Undo,
             (1..=20, 15) => Clear,
             (23..=44, 15) => Credits,
             _ => return,
@@ -471,17 +521,27 @@ impl Background {
         let left = width.saturating_sub((WIDTH + 2) * u);
         let top = height.saturating_sub((HEIGHT * 2 + 5) * u);
         self.panel.pos = (left, top);
-        let page = self.settings.index / GROUP;
-        let group = page.min(1);
-        let start = page * GROUP;
-        if self.panel.cell != u || self.panel.group != page || self.panel.thumbs.is_empty() {
+        let group = usize::from(self.settings.index >= GROUP);
+        let visible = self.available();
+        let position = visible.iter().position(|&i| i == self.settings.index);
+        let start = position.unwrap_or_default() / GROUP * GROUP;
+        let page = &visible[start..(start + GROUP).min(visible.len())];
+        if self.panel.cell != u
+            || self.panel.indices != page
+            || self.panel.thumbs.len() != page.len()
+        {
             self.panel.cell = u;
-            self.panel.group = page;
-            self.panel.thumbs = (start..(start + GROUP).min(self.gallery.len()))
-                .map(|i| {
-                    render::thumbnail(&self.gallery.picture(i), (8 * u) as u32, (6 * u) as u32)
+            self.panel.indices = page.to_vec();
+            self.panel.thumbs = page
+                .iter()
+                .map(|&i| {
+                    render::thumbnail(&self.gallery.picture(i), (THUMB * u) as u32, (6 * u) as u32)
                 })
                 .collect();
+        }
+        let can_restore = self.last_excluded().is_some();
+        if !self.available_control(self.panel.focus) {
+            self.panel.focus = if visible.is_empty() { Undo } else { Picture };
         }
         let mut paint = |painter: &mut Painter| {
             painter.set_cell(u, u * 2);
@@ -535,17 +595,17 @@ impl Background {
             card.button(Reset, 34, 0, 7, tr("Reset"));
             card.button(Close, 42, 0, 3, "×");
             for (i, thumb) in self.panel.thumbs.iter().enumerate() {
-                let x = (1 + i * 9) * u;
+                let x = (thumb_left(self.panel.thumbs.len()) + i * STEP) * u;
                 let y = 4 * u;
-                if i == s.index % GROUP {
+                if self.panel.indices[i] == s.index {
                     let border = if self.panel.focus == Picture {
                         0xe0d5ff
                     } else {
                         ACCENT
                     };
-                    card.rect(x.saturating_sub(2), y - 2, 8 * u + 4, 6 * u + 4, border);
+                    card.rect(x.saturating_sub(2), y - 2, THUMB * u + 4, 6 * u + 4, border);
                 }
-                for (row, pixels) in thumb.chunks_exact(8 * u).enumerate() {
+                for (row, pixels) in thumb.chunks_exact(THUMB * u).enumerate() {
                     for (col, pixel) in pixels.iter().enumerate() {
                         card.canvas
                             .pixel(left + x + col, top + y + row, *pixel, 255);
@@ -553,17 +613,21 @@ impl Background {
                 }
             }
             let pic = self.gallery.picture(s.index);
-            card.text(
-                2,
-                5,
-                &format!(
-                    "{}  {}×{}",
-                    robotou_core::cells::cut(tr(pic.name), 15),
-                    pic.size.0,
-                    pic.size.1
-                ),
-                FG,
-            );
+            if visible.is_empty() {
+                card.text(3, 3, tr("All hidden. Restore one or change source."), MUTED);
+            } else {
+                card.text(
+                    2,
+                    5,
+                    &format!(
+                        "{}  {}×{}",
+                        robotou_core::cells::cut(tr(pic.name), 15),
+                        pic.size.0,
+                        pic.size.1
+                    ),
+                    FG,
+                );
+            }
             let label = if self.save_failed {
                 tr("Save failed")
             } else if self.clear_pending || matches!(self.work, Some(Work::Clear(_))) {
@@ -574,6 +638,8 @@ impl Background {
                 } else {
                     tr("Clear failed")
                 }
+            } else if visible.is_empty() {
+                ""
             } else if !s.enabled {
                 tr("Off")
             } else if self.image.is_none() && self.loading() {
@@ -600,11 +666,10 @@ impl Background {
                 24,
                 &format!("< {} >", catalog::SOURCES[group]),
             );
-            let range = collection(s.index, self.gallery.len());
             let count = if self.refreshing.is_some() && group == 1 {
                 tr("Sync…").to_string()
             } else {
-                format!("{}/{}", s.index + 1 - range.start, range.len())
+                format!("{}/{}", position.map_or(0, |p| p + 1), visible.len())
             };
             card.text(39, 6, &count, MUTED);
             card.slider(Opacity, 7, tr("Opacity"), s.opacity, 100, "%");
@@ -628,9 +693,14 @@ impl Background {
             card.button(Interval, 15, 11, 12, &format!("< {time} >"));
             card.button(Previous, 29, 11, 7, "←");
             card.button(Next, 37, 11, 7, "→");
-            let count = self.likes.count(pic.sha256);
-            card.button(Like, 2, 13, 24, tr("Like this picture"));
-            card.text(28, 13, &format!("{} {count}", tr("Likes")), 0xff94ac);
+            if !visible.is_empty() {
+                let count = self.likes.count(pic.sha256);
+                card.button(Like, 2, 13, 15, &format!("{} {count}", tr("Like")));
+                card.button(Dislike, 18, 13, 11, tr("Dislike"));
+            }
+            if can_restore {
+                card.button(Undo, 30, 13, 14, tr("Restore last"));
+            }
             card.rect(2 * u, 30 * u, (WIDTH - 4) * u, 1, 0x363e57);
             card.button(Clear, 2, 15, 18, tr("Clear cache"));
             card.button(Credits, 23, 15, 21, tr("Artwork credits"));

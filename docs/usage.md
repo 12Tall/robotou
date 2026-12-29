@@ -75,7 +75,8 @@ command = "keys.prefix"
 | Retry only failed modules | Click **Retry failed** in the status bar or run `sync.retry` |
 | Complete or reopen tasks in Todo, complete linked tasks in Calendar | Click the checkbox or choose **Done** or **Reopen** |
 | Open a notification source or copy its details in Alt+M | Enter / Ctrl+C |
-| Like a workspace background / refresh its source in the panel | Tab to **Like this picture**, then Enter / F5 |
+| Like, hide or restore a picture in the background panel | Tab to **Like**, **Dislike** or **Restore last**, then Enter |
+| Refresh the current background source | F5 |
 | Previous / next problem | Shift+F8 / F8 |
 
 When a plugin menu is open, click another visible plugin icon once to switch.
@@ -288,7 +289,9 @@ can reload the document and discard temporary form input. Changes in the preview
 
 In a desktop window, open **View → Workspace background**. Wide windows also show **Background**.
 Use **Enable** or select a thumbnail. This feature is off by default. Choose the Claude or Blue Fat Fish
-collection. Each includes five previews. Use the arrow buttons to browse across pages in that collection.
+collection. Claude includes four landscape previews and Blue Fat Fish includes two.
+The panel and slideshow only use images at least 1.2 times as wide as they are tall.
+This filter also applies to new downloads and previously cached previews.
 When enabled, Robotou checks the local cache before downloading the current image from GitHub or
 [蓝色大肥鱼](https://xn--pssy23gqgbz2d718b.com/). It verifies the original before saving it locally.
 If offline, a cached image or its preview is shown. Press **F5** in the panel to retry.
@@ -301,17 +304,22 @@ The local gallery holds up to 20 additional previews. A failed check keeps the p
 Click the heart to the left of the minimize button to like the visible picture.
 Every click adds another like, including consecutive clicks. Hover to see the total.
 A filled heart means you have liked the picture before. The heart occasionally lights up for 12 seconds.
-With system window decorations or a keyboard, open the panel and use **Tab** to select **Like this picture**.
+Click the slashed circle left of the heart to hide the visible picture immediately.
+The panel, slideshow and manual navigation skip hidden pictures, even offline or after a source refresh.
+**Restore last** brings back the most recently hidden picture from this source, including its likes.
+If all pictures are hidden, the workspace stays plain until you restore one, change source or new pictures arrive.
+With system window decorations or a keyboard, open the panel and use **Tab** to select **Like**, **Dislike** or **Restore last**.
 Press **Enter** or **Space** once per like.
 
-Each like increases how often the picture appears, with diminishing returns.
+With three or more pictures, each like increases how often the picture appears, with diminishing returns.
+When a collection has two pictures, they alternate.
 Other pictures keep their turns. The slideshow never shows the same picture twice in a row.
-Likes stay on this desktop in `config/workspace-hearts.toml`. Previous heart values become starting counts.
+Likes and hidden picture IDs stay on this desktop in `config/workspace-hearts.toml`. Previous heart values become starting counts.
 
 Drag the opacity and blur sliders, pause the slideshow, or change the interval from 10 seconds to 30 minutes.
 The timer counts focused window time and starts at 30 seconds. **Reset** restores the initial picture
 and adjustments. **Hide** disables the background. **Clear cache** asks before deleting cached originals
-from both collections and keeps previews and likes. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
+from both collections and keeps previews, likes and hidden picture IDs. Use **Tab** or **Shift+Tab** to move, **←/→** to adjust,
 **Enter** or **Space** to activate and **Esc** to go back. Changes save automatically.
 
 Settings live in `config/workspace-background.toml` and originals in `data/cache/workspace-background/`

@@ -25,7 +25,7 @@ fn opt_in_and_invalid_preferences() {
 #[test]
 fn timer_counts_only_active_time_and_wraps() {
     let mut bg = enabled();
-    bg.select(4);
+    bg.select(GROUP - 1);
     let secs = Duration::from_secs;
     assert!(!bg.advance(secs(29), true));
     assert!(!bg.advance(secs(60), false));
@@ -48,7 +48,7 @@ fn all_previews_decode_and_preserve_text_column() {
         let thumb = render::preview(pic);
         assert_eq!(
             thumb.width().max(thumb.height()),
-            if index < 5 { 640 } else { 480 }
+            if index < GROUP { 640 } else { 480 }
         );
         assert_eq!(render::thumbnail(pic, 72, 54).len(), 72 * 54);
         let frame = render::compose(bg.frame_key().unwrap(), pic, &thumb);
@@ -186,24 +186,51 @@ fn dismissing_panel_consumes_the_whole_click() {
 }
 
 #[test]
-fn cropped_portrait_sides_fade_into_the_canvas() {
+fn only_landscapes_are_bundled_or_selected_from_legacy_preferences() {
+    for pic in PICTURES {
+        assert!(catalog::landscape(pic.size.0, pic.size.1));
+        let thumb = render::preview(pic);
+        assert!(catalog::landscape(thumb.width(), thumb.height()));
+    }
+    let gallery = Gallery::default();
+    for (old, new) in [0, 1, 2, 0, 0, GROUP, GROUP, GROUP, GROUP + 1, GROUP]
+        .into_iter()
+        .enumerate()
+    {
+        let s = Settings::restore(&format!("index={old}\nenabled=true"), &gallery);
+        assert_eq!(s.index, new);
+        assert!(s.enabled);
+    }
+    for (i, pic) in PICTURES.iter().enumerate() {
+        assert_eq!(
+            Settings::restore(&format!("index={i}\npicture={:?}", pic.sha256), &gallery).index,
+            i
+        );
+    }
+    assert_eq!(
+        Settings::restore("index=10\npicture='missing'", &gallery).index,
+        GROUP
+    );
+}
+
+#[test]
+fn wide_frames_cover_the_right_edge_without_a_vertical_strip() {
     let mut bg = enabled();
-    bg.pixels(1000, 600);
-    let white = RgbaImage::from_pixel(8, 8, image::Rgba([255; 4]));
-    let portrait = PICTURES
-        .iter()
-        .find(|p| matches!(p.layout, catalog::Layout::Portrait))
-        .unwrap();
-    let frame = render::compose(bg.frame_key().unwrap(), portrait, &white);
-    // The 498px square is centered at x=710. Both edges fade, the center stays visible.
-    assert_eq!(frame[461], paint::BG);
-    assert_eq!(frame[958], paint::BG);
-    assert_ne!(frame[710], paint::BG);
+    let white = RgbaImage::from_pixel(12, 9, image::Rgba([255; 4]));
+    for pic in PICTURES {
+        for (w, h) in [(320, 240), (640, 360), (840, 360)] {
+            bg.pixels(w, h);
+            let frame = render::compose(bg.frame_key().unwrap(), pic, &white);
+            let row = &frame[w * (h / 2)..w * (h / 2 + 1)];
+            assert_eq!(row[0], paint::BG);
+            assert!(row[w * 2 / 3..].iter().all(|&c| c != paint::BG));
+        }
+    }
 }
 
 #[test]
 fn both_collections_are_stable_and_rotate_independently() {
-    assert_eq!(PICTURES.len(), 10);
+    assert_eq!(PICTURES.len(), 6);
     let mut hashes = std::collections::HashSet::new();
     for (i, pic) in PICTURES.iter().enumerate() {
         assert!(hashes.insert(pic.sha256));
@@ -216,7 +243,15 @@ fn both_collections_are_stable_and_rotate_independently() {
         bg.pixels(200, 120);
         let old_key = bg.frame_key().unwrap();
         assert!(bg.advance(Duration::from_secs(30), true));
-        assert_eq!(bg.settings.index, i / 5 * 5 + (i + 1) % 5);
+        let range = collection(i, PICTURES.len());
+        assert_eq!(
+            bg.settings.index,
+            if i + 1 == range.end {
+                range.start
+            } else {
+                i + 1
+            }
+        );
         assert_ne!(old_key, bg.frame_key().unwrap());
     }
 }
@@ -332,7 +367,7 @@ fn source_click_center_and_lower_edge_do_not_move_the_slider() {
             modifiers: KeyModifiers::NONE,
         })
     };
-    for (y, index) in [(557, 5), (565, 0)] {
+    for (y, index) in [(557, GROUP), (565, 0)] {
         for kind in [Down(Left), Up(Left)] {
             assert!(bg.input(&mouse(kind), (1030, y)));
             bg.save_at = None;
@@ -340,4 +375,73 @@ fn source_click_center_and_lower_edge_do_not_move_the_slider() {
         assert_eq!(bg.settings.index, index);
         assert_eq!(bg.settings.opacity, 52);
     }
+}
+
+#[test]
+fn dislikes_skip_likes_scheduled_and_manual_changes_and_survive_restart() {
+    let mut bg = enabled();
+    bg.pixels(640, 360);
+    bg.frame = Some((bg.frame_key().unwrap(), vec![]));
+    for _ in 0..12 {
+        bg.like_visible(0);
+    }
+    bg.exclude_visible(0);
+    bg.save_at = None;
+    assert!(bg.frame.is_none());
+    assert_eq!(bg.settings.index, 1);
+    bg.exclude_visible(0);
+    assert_eq!(bg.available(), [1, 2, 3]);
+    for _ in 0..100 {
+        assert!(bg.advance(Duration::from_secs(31), true));
+        assert_ne!(bg.settings.index, 0);
+    }
+    let mut reopened = enabled();
+    reopened.likes = toml::from_str(&toml::to_string(&bg.likes).unwrap()).unwrap();
+    reopened.select(0);
+    assert_eq!(reopened.settings.index, 1);
+    reopened.open();
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    reopened.input(&key(KeyCode::Left), (0, 0));
+    reopened.save_at = None;
+    assert_eq!(reopened.settings.index, GROUP - 1);
+    reopened.input(&key(KeyCode::Right), (0, 0));
+    reopened.save_at = None;
+    assert_eq!(reopened.settings.index, 1);
+    reopened.restore_last();
+    reopened.save_at = None;
+    assert_eq!(reopened.settings.index, 0);
+    assert_eq!(reopened.likes.count(PICTURES[0].sha256), 12);
+}
+
+#[test]
+fn one_or_no_visible_slides_never_reload_a_hidden_original() {
+    let mut bg = enabled();
+    bg.pixels(640, 360);
+    bg.select(GROUP);
+    bg.exclude(GROUP);
+    bg.save_at = None;
+    assert_eq!(bg.settings.index, GROUP + 1);
+    assert!(!bg.advance(Duration::from_secs(120), true));
+    bg.exclude(GROUP + 1);
+    bg.save_at = None;
+    assert!(bg.available().is_empty());
+    assert!(bg.frame_key().is_none());
+    assert!(!bg.need_load && !bg.need_fetch);
+    assert!(!bg.advance(Duration::from_secs(900), true));
+    bg.select(0);
+    assert_eq!(bg.last_excluded(), None);
+    bg.select(GROUP);
+    assert!(bg.excluded(bg.settings.index));
+    bg.open();
+    let mut painter = paint::Painter::new();
+    let mut frame = vec![0; 320 * 240];
+    bg.draw_panel(&mut painter, &mut frame, 320, 9);
+    assert!(bg.input(
+        &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        (0, 0)
+    ));
+    bg.save_at = None;
+    assert_eq!(bg.settings.index, GROUP + 1);
+    assert!(bg.need_load);
+    assert_eq!(bg.available(), [GROUP + 1]);
 }

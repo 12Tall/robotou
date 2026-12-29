@@ -267,7 +267,7 @@ impl View {
             cw,
         );
         if let Some(bar) = &self.bar {
-            bar.like_tip(&mut self.painter, &mut frame, cell);
+            bar.background_tip(&mut self.painter, &mut frame, cell);
         }
         self.window.pre_present_notify();
         frame.present().map_err(|e| anyhow!("{e}"))?;
@@ -593,6 +593,10 @@ impl ApplicationHandler for Desktop<'_> {
                     let (handled, action) = bar.click(&v.window, button, state);
                     if handled {
                         match action {
+                            Some(titlebar::Action::Dislike(index)) => {
+                                self.background.exclude_visible(index);
+                                v.window.request_redraw();
+                            }
                             Some(titlebar::Action::Like(index)) => {
                                 self.background.like_visible(index);
                                 v.window.request_redraw();

@@ -11,6 +11,8 @@ use std::{
 #[serde(default)]
 pub(super) struct Likes {
     hearts: BTreeMap<String, u32>,
+    // Preserve dismissal order for undo, independent of changes in gallery order.
+    hidden: Vec<String>,
     #[serde(skip)]
     credit: Vec<f64>,
     #[serde(skip)]
@@ -30,6 +32,9 @@ impl Likes {
         value
             .hearts
             .retain(|k, _| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()));
+        value
+            .hidden
+            .retain(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
         value.later();
         value
     }
@@ -50,6 +55,30 @@ impl Likes {
             });
         self.dirty = !ok;
         ok
+    }
+
+    pub(super) fn hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|item| item == id)
+    }
+
+    pub(super) fn hide(&mut self, id: &str) {
+        if !self.hidden(id) {
+            self.hidden.push(id.to_owned());
+            self.dirty = true;
+            self.reset_order();
+            self.later();
+        }
+    }
+
+    pub(super) fn last_hidden(&self) -> impl Iterator<Item = &str> {
+        self.hidden.iter().rev().map(String::as_str)
+    }
+
+    pub(super) fn restore(&mut self, id: &str) {
+        self.hidden.retain(|item| item != id);
+        self.dirty = true;
+        self.reset_order();
+        self.later();
     }
 
     pub(super) fn count(&self, id: &str) -> u32 {
@@ -95,11 +124,11 @@ impl Likes {
     }
 
     // A bounded but increasing weight keeps even a heavily liked picture
-    // below the total weight of its four or more neighbors. Keep accumulated
+    // below the combined weight of all the other slides. Keep accumulated
     // credits when liking, so frequent clicks cannot starve the other slides.
-    fn weight(count: u32) -> f64 {
+    fn weight(count: u32, len: usize) -> f64 {
         let n = f64::from(count);
-        1.0 + 2.5 * n / (4.0 + n)
+        1.0 + 2.5_f64.min(len.saturating_sub(2) as f64) * n / (4.0 + n)
     }
 
     pub(super) fn next(&mut self, current: usize, counts: &[u32]) -> usize {
@@ -108,7 +137,7 @@ impl Likes {
         }
         let mut total = 0.;
         for (balance, &likes) in self.credit.iter_mut().zip(counts) {
-            let weight = Self::weight(likes);
+            let weight = Self::weight(likes, counts.len());
             *balance += weight;
             total += weight;
         }

@@ -1,6 +1,6 @@
 //! Build a reusable, precomposited pixel buffer off the UI thread.
 use super::{
-    catalog::{Layout, Picture},
+    catalog::Picture,
     paint::{blend, BG},
 };
 use image::{imageops, RgbaImage};
@@ -28,10 +28,7 @@ fn rgb([r, g, b, a]: [u8; 4]) -> u32 {
 pub(super) fn thumbnail(pic: &Picture, w: u32, h: u32) -> Vec<u32> {
     let source = preview(pic);
     let (iw, ih) = source.dimensions();
-    let (center, flip) = match pic.layout {
-        Layout::Landscape(x, f) => (x, f),
-        _ => (0.5, false),
-    };
+    let (center, flip) = (pic.center, pic.flip);
     let ratio = (iw as f32 / w as f32).min(ih as f32 / h as f32);
     let cw = (w as f32 * ratio) as u32;
     let ch = (h as f32 * ratio) as u32;
@@ -53,18 +50,9 @@ pub(super) fn compose(key: Frame, pic: &Picture, img: &RgbaImage) -> Vec<u32> {
     let (w, h) = (key.width as f32, key.height as f32);
     let aspect = img.width() as f32 / img.height() as f32;
     let anchor = w * if w < 800. { 0.74 } else { 0.71 };
-    let (width, center, flip) = match pic.layout {
-        Layout::Landscape(center, flip) => {
-            let right = if flip { center } else { 1. - center };
-            (
-                (w * 0.81).max(h * aspect).max((w - anchor) / right),
-                center,
-                flip,
-            )
-        }
-        Layout::Full => (h * aspect, 0.5, false),
-        Layout::Portrait => ((w * 0.53).min(h * 0.83), 0.5, false),
-    };
+    let (center, flip) = (pic.center, pic.flip);
+    let right = if flip { center } else { 1. - center };
+    let width = (w * 0.81).max(h * aspect).max((w - anchor) / right);
     let height = width / aspect;
     let scale = img.width() as f32 / width;
     let blurred;
@@ -79,13 +67,12 @@ pub(super) fn compose(key: Frame, pic: &Picture, img: &RgbaImage) -> Vec<u32> {
         .map(|x| {
             let offset = (x as f32 - anchor) / width;
             let u = center + if flip { -offset } else { offset };
-            // Preserve the dark text column. Feather both sides of cutouts
-            // so cropped hair and clothing do not end in a straight line.
+            // Feather the edge nearest the text, keeping the right edge filled.
             let ramp = smooth((x as f32 / w - 0.18) / 0.5);
-            let edge = match pic.layout {
-                Layout::Landscape(..) if offset >= 0. => 1.,
-                Layout::Landscape(..) => smooth(u.min(1. - u) / 0.08),
-                _ => smooth(u.min(1. - u) / 0.12),
+            let edge = if offset >= 0. {
+                1.
+            } else {
+                smooth(u.min(1. - u) / 0.08)
             };
             let opacity = key.opacity as f32 * 0.01 * ramp * edge;
             ((u * src.width() as f32).floor() as i32, opacity)
