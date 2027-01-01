@@ -25,6 +25,7 @@ pub mod place;
 pub mod process;
 pub mod proto;
 pub mod resource_guard;
+mod resource_guard_host;
 pub mod scoped_files;
 pub mod shell_launch;
 pub mod stdio;
@@ -40,8 +41,10 @@ pub use daemon::{default_shell, take_queries};
 pub use place::Place;
 pub use proto::{
     DiskSpace, HostInfo, HostMetrics, ScopedFileKind, ScopedIssueCode, ScopedListItem,
-    ScopedListReply, ScopedMetadata, ScopedMkdirReply, SessionInfo, CAN_METRICS, CAN_SCOPED_FILES,
+    ScopedListReply, ScopedMetadata, ScopedMkdirReply, SessionInfo, CAN_METRICS,
+    CAN_RESOURCE_GUARD, CAN_SCOPED_FILES,
 };
+pub use resource_guard::{GuardPolicy, ResourceGuardStatus};
 
 #[cfg(test)]
 mod tests;

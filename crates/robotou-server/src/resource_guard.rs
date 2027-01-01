@@ -272,17 +272,10 @@ pub struct GuardConfig {
 }
 
 impl GuardConfig {
-    /// Loads configuration from the current process environment, deriving the default slice from
-    /// `place_dir` (when provided) or the server's default place directory so all workloads of one
-    /// server share one aggregate slice cap.
+    /// Loads configuration for `place_dir`, merging persisted `<place>/resource-guard.json`
+    /// overrides over process environment variables and built-in defaults.
     pub fn from_env_for_place(place_dir: Option<&Path>) -> io::Result<Self> {
-        let default_dir = crate::place::default_dir().map(|p| p.to_string_lossy().into_owned());
-        let place_str = place_dir.map(|p| p.to_string_lossy().into_owned());
-        Self::from_lookup(
-            |key| std::env::var(key).ok(),
-            place_str.as_deref(),
-            default_dir.as_deref(),
-        )
+        crate::resource_guard_host::resolve_config_and_source(place_dir).map(|(_, cfg, _)| cfg)
     }
 
     /// Loads configuration using an arbitrary key lookup (used by tests without mutating env).
@@ -1219,9 +1212,9 @@ mod linux {
 
     /// Best-effort safeguard for interactive PTY shells spawned via `portable-pty`:
     /// raises `/proc/<pid>/oom_score_adj` to at least `+300` (never lowering) unless the guard is
-    /// disabled (`ROBOTOU_RESOURCE_GUARD=off`).
-    pub fn protect_session_child(pid: u32) {
-        let Ok(config) = GuardConfig::from_env_for_place(None) else {
+    /// disabled (`ROBOTOU_RESOURCE_GUARD=off` or `<place>/resource-guard.json`).
+    pub fn protect_session_child(pid: u32, place_dir: Option<&Path>) {
+        let Ok(config) = GuardConfig::from_env_for_place(place_dir) else {
             return;
         };
         if config.mode == GuardMode::Off {
@@ -1244,6 +1237,13 @@ mod linux {
 pub use linux::{
     kill_scope_path, prepare_command, protect_session_child, scope_kill_path,
     verify_strict_enforcement, PreparedCommand,
+};
+
+pub use crate::resource_guard_host::{
+    apply_host_guard_setup, build_host_guard_plan, build_host_undo_script, format_status_report,
+    inspect_status, load_policy, normalize_protected_services, policy_path, save_policy,
+    undo_host_guard_setup, validate_policy, GuardPolicy, HostDropInFile, HostGuardAudit,
+    HostGuardPlan, ProtectedServiceStatus, ResourceGuardStatus,
 };
 
 #[cfg(test)]

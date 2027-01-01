@@ -699,6 +699,7 @@ impl Drop for Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         name: &str,
         cwd: &Path,
@@ -707,6 +708,7 @@ impl Session {
         cols: u16,
         integration: Option<ShellIntegrationRequest>,
         environment: Option<&Environment>,
+        place_dir: Option<&Path>,
     ) -> io::Result<Session> {
         let instance = new_kept_id()?;
         let size = pty_size(rows, cols);
@@ -748,8 +750,10 @@ impl Session {
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
         #[cfg(target_os = "linux")]
         if let Some(pid) = child.process_id() {
-            crate::resource_guard::protect_session_child(pid);
+            crate::resource_guard::protect_session_child(pid, place_dir);
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = place_dir;
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
         let integration = plan
@@ -1430,6 +1434,7 @@ impl Server {
             size.1,
             integration,
             environment,
+            Some(self.place.dir()),
         )?;
         session.workspace_root = workspace_root;
         let session = Arc::new(session);
@@ -2011,6 +2016,21 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
         Op::Metrics => {
             let metrics = lock(&server.metrics).sample();
             conn.reply(&Reply::ok(rid, metrics))
+        }
+        Op::ResourceGuardGet => {
+            let place = server.place.clone();
+            in_background(conn, rid, move || {
+                crate::resource_guard::inspect_status(place.dir(), &[], false)
+            });
+            Ok(())
+        }
+        Op::ResourceGuardSet { policy } => {
+            let place = server.place.clone();
+            in_background(conn, rid, move || {
+                crate::resource_guard::save_policy(place.dir(), &policy)?;
+                crate::resource_guard::inspect_status(place.dir(), &[], false)
+            });
+            Ok(())
         }
         Op::Which { names } => conn.reply(&Reply::ok(rid, crate::host::which_all(&names))),
         Op::SetSessionLabel { name, label } => {
@@ -3864,7 +3884,7 @@ mod tests {
     fn unsubscribe_closes_watches_and_resets_writer_state_for_a_reused_id() {
         use crate::proto::ProbeVerdict;
         let session =
-            Session::spawn("reuse", Path::new("/"), "/bin/cat", 5, 24, None, None).unwrap();
+            Session::spawn("reuse", Path::new("/"), "/bin/cat", 5, 24, None, None, None).unwrap();
         let probe = |written, seq| {
             session
                 .probe(7, written, seq, 0, b"")

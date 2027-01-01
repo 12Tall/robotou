@@ -54,6 +54,39 @@ remote commands, kept processes, and background jobs) and interactive terminal s
 Malformed values for `ROBOTOU_RESOURCE_GUARD`, `ROBOTOU_MEMORY_MAX`, `ROBOTOU_TASKS_MAX`, or
 `ROBOTOU_RESOURCE_SLICE` return `InvalidInput` instead of silently disabling protection.
 
+### Protocol API & one-step CLI (`robotou server guard`)
+
+`robotou server` also advertises the `resource-guard-v1` capability (`CAN_RESOURCE_GUARD`) so
+clients and local automation can inspect and update guard settings live without restarting the
+server:
+
+- **`Op::ResourceGuardGet`** (`Client::resource_guard`): returns the active policy, effective
+  resolved limits, live read-only Linux host audit (`cgroup_v2`, user systemd delegation,
+  `ssh.service`/`sshd.service`, `cloudflared.service`, and any extra configured services), and a
+  deterministic, reversible systemd drop-in plan.
+- **`Op::ResourceGuardSet`** (`Client::set_resource_guard`): strictly validates and atomically
+  persists `<place>/resource-guard.json` (`0600`), updating runtime limits (`mode`, `memory_max`,
+  `tasks_max`, `slice`) and `protected_services` (e.g. `["cloudflared.service", "tailscaled.service"]`)
+  immediately for subsequent workloads.
+
+Host `/etc/systemd/system` drop-ins are never applied silently over the unprivileged protocol; use
+the dedicated local CLI entry when you want one-step host hardening:
+
+```sh
+# Inspect current guard policy, host audit, and detected critical services
+robotou server guard
+
+# Update server guard policy & custom critical services (uses v2 protocol when server is running)
+robotou server guard set --mode auto --memory 75% --protect cloudflared.service --protect tailscaled.service
+
+# Preview or apply one-step systemd drop-ins (system.slice, ssh, cloudflared, extra services, user-.slice)
+robotou server guard setup --dry-run
+robotou server guard setup [--no-restart] [--protect frpc.service]
+
+# Revert only robotou-managed 10-robotou-protect.conf / 10-robotou-delegate.conf drop-ins
+robotou server guard undo
+```
+
 ## 2. Host-level OpenSSH, `cloudflared`, and systemd hardening
 
 Process-level guards inside `robotou server` protect against workloads started by `robotou`, while

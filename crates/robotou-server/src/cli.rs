@@ -13,7 +13,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 
 /// The usage text.
 pub fn usage() -> String {
-    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--workspace <root>] [--shell <program>] | stdio | list | workspaces | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | stop [--discard-drafts] | status | uninstall")
+    t!("usage: robotou server run | attach <name> [--cwd <folder>] [--workspace <root>] [--shell <program>] | stdio | list | workspaces | labels | label <name> | watch-label <name> | kill <name> | interrupt <name> | jobs | logs <job> [--follow] | guard [set|setup|undo] | stop [--discard-drafts] | status | uninstall")
 }
 
 /// Runs `robotou server <args>`; the process's exit code.
@@ -75,6 +75,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
                     _ => false,
                 }
         }
+        Some("guard") => validate_guard_args(&rest[1..]),
         Some("attach") => {
             if rest.len() < 2 || rest[1].starts_with("--") {
                 false
@@ -357,6 +358,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
             Ok(code)
         }
+        Some("guard") => run_guard(&place, &rest[1..]),
         Some("uninstall") => uninstall(&place, &exe),
         _ => Err(usage()),
     }
@@ -506,6 +508,187 @@ fn connect(place: &Place) -> Result<Client, String> {
             e.to_string()
         }
     })
+}
+
+fn validate_guard_args(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        None => true,
+        Some("--json") => args.len() == 1,
+        Some("set") => {
+            let mut seen = std::collections::HashSet::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--mode" | "--memory" | "--tasks" | "--slice" => {
+                        if args.get(i + 1).is_none() || !seen.insert(args[i].as_str()) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "--protect" => {
+                        if args.get(i + 1).is_none() {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "--clear-protect" | "--json" => {
+                        if !seen.insert(args[i].as_str()) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        Some("setup") => {
+            let mut seen = std::collections::HashSet::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" | "--no-restart" => {
+                        if !seen.insert(args[i].as_str()) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    "--protect" => {
+                        if args.get(i + 1).is_none() {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        Some("undo") => args.len() == 1 || (args.len() == 2 && args[1] == "--dry-run"),
+        _ => false,
+    }
+}
+
+fn collect_protect_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--protect" {
+            if let Some(val) = args.get(i + 1) {
+                for item in val.split(',') {
+                    let t = item.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn print_guard_status(
+    status: &crate::resource_guard::ResourceGuardStatus,
+    as_json: bool,
+) -> Result<i32, String> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(status).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", crate::resource_guard::format_status_report(status));
+    }
+    Ok(0)
+}
+
+fn run_guard(place: &Place, args: &[String]) -> Result<i32, String> {
+    match args.first().map(String::as_str) {
+        None | Some("--json") => {
+            let as_json = args.first().is_some_and(|a| a == "--json");
+            let status = match Client::connect(place) {
+                Ok(client) if client.supports_resource_guard() => client
+                    .resource_guard()
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "resource guard unavailable".to_string())?,
+                _ => crate::resource_guard::inspect_status(place.dir(), &[], false)
+                    .map_err(|e| e.to_string())?,
+            };
+            print_guard_status(&status, as_json)
+        }
+        Some("set") => {
+            let rest = &args[1..];
+            let as_json = rest.iter().any(|a| a == "--json");
+            let clear_protect = rest.iter().any(|a| a == "--clear-protect");
+            let mut policy = match Client::connect(place) {
+                Ok(client) if client.supports_resource_guard() => client
+                    .resource_guard()
+                    .map_err(|e| e.to_string())?
+                    .map(|s| s.policy)
+                    .unwrap_or_default(),
+                _ => crate::resource_guard::load_policy(place.dir())
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default(),
+            };
+            if let Some(v) = option(rest, "--mode") {
+                policy.mode = Some(v);
+            }
+            if let Some(v) = option(rest, "--memory") {
+                policy.memory_max = Some(v);
+            }
+            if let Some(v) = option(rest, "--tasks") {
+                policy.tasks_max = Some(v);
+            }
+            if let Some(v) = option(rest, "--slice") {
+                policy.slice = Some(v);
+            }
+            if clear_protect {
+                policy.protected_services.clear();
+            }
+            let added = collect_protect_flags(rest);
+            if !added.is_empty() {
+                policy.protected_services.extend(added);
+            }
+            let status = match Client::connect(place) {
+                Ok(client) if client.supports_resource_guard() => client
+                    .set_resource_guard(&policy)
+                    .map_err(|e| e.to_string())?,
+                _ => {
+                    crate::resource_guard::save_policy(place.dir(), &policy)
+                        .map_err(|e| e.to_string())?;
+                    crate::resource_guard::inspect_status(place.dir(), &[], false)
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            print_guard_status(&status, as_json)
+        }
+        Some("setup") => {
+            let rest = &args[1..];
+            let dry_run = rest.iter().any(|a| a == "--dry-run");
+            let no_restart = rest.iter().any(|a| a == "--no-restart");
+            let extras = collect_protect_flags(rest);
+            let (_, out) = crate::resource_guard::apply_host_guard_setup(
+                place.dir(),
+                &extras,
+                dry_run,
+                no_restart,
+            )
+            .map_err(|e| e.to_string())?;
+            print!("{out}");
+            Ok(0)
+        }
+        Some("undo") => {
+            let dry_run = args.get(1).is_some_and(|a| a == "--dry-run");
+            let out =
+                crate::resource_guard::undo_host_guard_setup(dry_run).map_err(|e| e.to_string())?;
+            println!("{out}");
+            Ok(0)
+        }
+        _ => Err(usage()),
+    }
 }
 
 #[cfg(test)]

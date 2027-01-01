@@ -898,7 +898,7 @@ impl CompletionContext {
     }
 }
 
-const SERVER_COMMANDS: [(&str, &str); 15] = [
+const SERVER_COMMANDS: [(&str, &str); 16] = [
     ("run", "run the server"),
     ("attach", "attach to a terminal"),
     ("stdio", "relay standard input and output"),
@@ -911,6 +911,7 @@ const SERVER_COMMANDS: [(&str, &str); 15] = [
     ("interrupt", "interrupt a terminal"),
     ("jobs", "list jobs"),
     ("logs", "show job output"),
+    ("guard", "inspect or configure Linux resource guard"),
     ("stop", "stop the server"),
     ("status", "show server status"),
     ("uninstall", "remove the server"),
@@ -918,7 +919,8 @@ const SERVER_COMMANDS: [(&str, &str); 15] = [
 
 fn server_positional_max(command: Option<&str>) -> usize {
     match command {
-        Some("attach" | "kill" | "interrupt" | "label" | "watch-label" | "logs") | None => 1,
+        Some("attach" | "kill" | "interrupt" | "label" | "watch-label" | "logs" | "guard")
+        | None => 1,
         _ => 0,
     }
 }
