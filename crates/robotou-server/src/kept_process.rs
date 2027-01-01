@@ -270,8 +270,9 @@ impl KeptProcess {
         cwd: &str,
         env: &std::collections::BTreeMap<String, String>,
         environment: Option<&Environment>,
+        place_dir: Option<&std::path::Path>,
     ) -> io::Result<Arc<KeptProcess>> {
-        let (process, pipes) = Proc::spawn(argv, cwd, env, environment)?;
+        let (process, pipes) = Proc::spawn_in_place(argv, cwd, env, environment, place_dir)?;
         let Pipes {
             stdin,
             stdout,

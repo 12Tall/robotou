@@ -52,6 +52,8 @@ pub fn valid_session_label(label: &str) -> bool {
 
 /// [`Welcome::can`]: there is [`Op::Metrics`].
 pub const CAN_METRICS: &str = "metrics";
+/// [`Welcome::can`]: there are [`Op::ResourceGuardGet`] and [`Op::ResourceGuardSet`].
+pub const CAN_RESOURCE_GUARD: &str = "resource-guard-v1";
 /// Can sample the filesystem containing a workspace directory.
 pub const CAN_WORKSPACE_METRICS: &str = "workspace_metrics";
 /// Includes extended Linux CPU sensor discovery and the statvfs block-size fallback.
@@ -93,6 +95,7 @@ pub const CAN: &[&str] = &[
     CAN_KEEP_PROCESS,
     CAN_LSP_INSTALL,
     CAN_METRICS,
+    CAN_RESOURCE_GUARD,
     CAN_WORKSPACE_METRICS,
     CAN_WORKSPACE_METRICS_V2,
     #[cfg(unix)]
@@ -474,6 +477,12 @@ pub enum Op {
     Info,
     /// Live host telemetry: [`HostMetrics`].
     Metrics,
+    /// Inspect Linux resource guard policy, host audit, and systemd drop-in plan.
+    ResourceGuardGet,
+    /// Persist and activate an updated Linux resource guard policy for this server's `Place`.
+    ResourceGuardSet {
+        policy: crate::resource_guard::GuardPolicy,
+    },
     /// Like Metrics, with capacity for the specified host directory.
     WorkspaceMetrics {
         root: String,

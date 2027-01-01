@@ -3747,3 +3747,142 @@ fn terminal_image_tiles_use_scoped_reads_and_versioned_binary_channels() {
         .is_err());
     assert!(client.scoped_stat(&root, "test.png").unwrap().is_some());
 }
+
+#[test]
+fn resource_guard_can_be_inspected_and_configured_over_protocol() {
+    let server = TestServer::start();
+    let client = server.client();
+    assert!(client.supports_resource_guard());
+    assert!(client.can(crate::proto::CAN_RESOURCE_GUARD));
+
+    let initial = client
+        .resource_guard()
+        .unwrap()
+        .expect("server advertises CAN_RESOURCE_GUARD");
+    assert_eq!(initial.source, "default");
+
+    let updated = client
+        .set_resource_guard(&crate::resource_guard::GuardPolicy {
+            mode: Some("off".into()),
+            memory_max: Some("4G".into()),
+            tasks_max: Some("512".into()),
+            slice: Some("robotou-proto.slice".into()),
+            protected_services: vec!["tailscaled".into(), "cloudflared.service".into()],
+        })
+        .unwrap();
+    assert_eq!(updated.source, "file");
+    assert_eq!(
+        updated.effective.mode,
+        crate::resource_guard::GuardMode::Off
+    );
+    assert_eq!(
+        updated.effective.memory,
+        crate::resource_guard::MemoryLimit::Bytes(4 * 1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        updated.effective.tasks,
+        crate::resource_guard::TasksLimit::Max(512)
+    );
+    assert_eq!(updated.effective.slice, "robotou-proto.slice");
+    assert_eq!(
+        updated.policy.protected_services,
+        vec!["tailscaled.service", "cloudflared.service"]
+    );
+    assert!(updated
+        .plan
+        .files
+        .iter()
+        .any(|f| f.path.contains("tailscaled.service.d")));
+    assert!(updated
+        .plan
+        .files
+        .iter()
+        .any(|f| f.path.contains("cloudflared.service.d")));
+
+    // Invalid service names or memory limits must be rejected over protocol.
+    assert!(client
+        .set_resource_guard(&crate::resource_guard::GuardPolicy {
+            protected_services: vec!["../bad.service".into()],
+            ..Default::default()
+        })
+        .is_err());
+
+    // On Linux, flipping guard mode via protocol takes effect immediately for spawned commands.
+    #[cfg(target_os = "linux")]
+    {
+        let parent_oom: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let ran_off = client
+            .run(
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    "cat /proc/self/oom_score_adj".into(),
+                ],
+                "",
+                &Default::default(),
+                b"",
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let oom_off: i32 = String::from_utf8_lossy(&ran_off.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(oom_off, parent_oom);
+
+        let _ = client
+            .set_resource_guard(&crate::resource_guard::GuardPolicy {
+                mode: Some("auto".into()),
+                ..updated.policy.clone()
+            })
+            .unwrap();
+        let ran_auto = client
+            .run(
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    "cat /proc/self/oom_score_adj".into(),
+                ],
+                "",
+                &Default::default(),
+                b"",
+                Duration::from_secs(10),
+            )
+            .unwrap();
+        let oom_auto: i32 = String::from_utf8_lossy(&ran_auto.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            oom_auto >= crate::resource_guard::DEFAULT_OOM_SCORE_ADJ,
+            "expected >= 500, got {oom_auto}"
+        );
+    }
+
+    // CLI argument validation accepts guard subcommands and rejects invalid flags.
+    let valid = |args: &[&str]| {
+        crate::cli::validate_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok()
+    };
+    assert!(valid(&["guard"]));
+    assert!(valid(&["guard", "--json"]));
+    assert!(valid(&[
+        "guard",
+        "set",
+        "--mode",
+        "strict",
+        "--memory",
+        "4G",
+        "--protect",
+        "cloudflared.service",
+        "--protect",
+        "tailscaled.service"
+    ]));
+    assert!(valid(&["guard", "setup", "--dry-run", "--no-restart"]));
+    assert!(valid(&["guard", "undo", "--dry-run"]));
+    assert!(!valid(&["guard", "bogus"]));
+    assert!(!valid(&["guard", "set", "--mode"]));
+}

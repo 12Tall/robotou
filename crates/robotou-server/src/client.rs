@@ -959,6 +959,40 @@ impl Client {
         self.can(CAN_METRICS)
     }
 
+    /// Whether the server supports querying and configuring the Linux resource guard
+    /// ([`Op::ResourceGuardGet`] / [`Op::ResourceGuardSet`]).
+    pub fn supports_resource_guard(&self) -> bool {
+        self.can(crate::proto::CAN_RESOURCE_GUARD)
+    }
+
+    /// Inspects the server's resource guard configuration, host audit, and systemd drop-in plan.
+    ///
+    /// Returns `Ok(None)` when talking to an older server that does not advertise
+    /// [`crate::proto::CAN_RESOURCE_GUARD`].
+    pub fn resource_guard(&self) -> io::Result<Option<crate::resource_guard::ResourceGuardStatus>> {
+        if !self.supports_resource_guard() {
+            return Ok(None);
+        }
+        self.typed(Op::ResourceGuardGet).map(Some)
+    }
+
+    /// Updates and persists the server's resource guard policy (mode, memory/task caps, slice, and
+    /// extra protected services). Takes effect immediately for subsequent spawned workloads.
+    pub fn set_resource_guard(
+        &self,
+        policy: &crate::resource_guard::GuardPolicy,
+    ) -> io::Result<crate::resource_guard::ResourceGuardStatus> {
+        if !self.supports_resource_guard() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the host robotou server does not support resource guard configuration",
+            ));
+        }
+        self.typed(Op::ResourceGuardSet {
+            policy: policy.clone(),
+        })
+    }
+
     /// Whether the server supports confined host files for previews and recursive transfers.
     pub fn supports_scoped_files(&self) -> bool {
         self.can(CAN_SCOPED_FILES)

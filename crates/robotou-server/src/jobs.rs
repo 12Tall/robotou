@@ -175,10 +175,17 @@ pub fn start(
             "{MAX_RUNNING} jobs are running already"
         )));
     }
+    #[cfg(target_os = "linux")]
+    let guard = crate::resource_guard::GuardConfig::from_env_for_place(Some(place.dir()))?;
     let id = new_id();
     let dir = job_dir(place, &id)?;
     fs::create_dir_all(&dir)?;
     fs::File::create(dir.join("out"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let guard_bytes = serde_json::to_vec(&guard).map_err(io::Error::other)?;
+        fs::write(dir.join("guard.json"), guard_bytes)?;
+    }
     let info = JobInfo {
         id: id.clone(),
         name,
@@ -472,7 +479,33 @@ pub fn keep(place: &Place, id: &str, environment: Option<&Environment>) {
         info.keeper = None;
         let _ = write_info(&dir, &info);
     };
-    let started = crate::process::Proc::spawn(&info.argv, &info.cwd, &info.env, environment);
+    #[cfg(target_os = "linux")]
+    let started = {
+        let guard = match fs::read(dir.join("guard.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                crate::resource_guard::GuardConfig::from_env_for_place(Some(place.dir()))
+            }
+            Err(e) => Err(e),
+        };
+        guard.and_then(|config| {
+            crate::process::Proc::spawn_with_guard(
+                &info.argv,
+                &info.cwd,
+                &info.env,
+                environment,
+                &config,
+            )
+        })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let started = crate::process::Proc::spawn_in_place(
+        &info.argv,
+        &info.cwd,
+        &info.env,
+        environment,
+        Some(place.dir()),
+    );
     let (process, pipes) = match started {
         Ok(started) => started,
         Err(e) => {
