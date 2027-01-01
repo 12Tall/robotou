@@ -746,6 +746,10 @@ impl Session {
             cmd.env(key, value);
         }
         let child = pair.slave.spawn_command(cmd).map_err(io::Error::other)?;
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = child.process_id() {
+            crate::resource_guard::protect_session_child(pid);
+        }
         drop(pair.slave);
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
         let integration = plan
@@ -2483,7 +2487,13 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             env,
             environment,
         } => {
-            let started = crate::process::Proc::spawn(&argv, &cwd, &env, environment.as_ref());
+            let started = crate::process::Proc::spawn_in_place(
+                &argv,
+                &cwd,
+                &env,
+                environment.as_ref(),
+                Some(server.place.dir()),
+            );
             let (process, pipes) = match started {
                 Ok(started) => started,
                 Err(e) => return conn.reply(&io_error(rid, &e)),
@@ -2514,11 +2524,17 @@ fn handle(server: &Arc<Server>, conn: &Arc<Conn>, request: Request) -> io::Resul
             environment,
         } => {
             let id = new_kept_id()?;
-            let process =
-                match KeptProcess::spawn(id.clone(), &argv, &cwd, &env, environment.as_ref()) {
-                    Ok(process) => process,
-                    Err(e) => return conn.reply(&io_error(rid, &e)),
-                };
+            let process = match KeptProcess::spawn(
+                id.clone(),
+                &argv,
+                &cwd,
+                &env,
+                environment.as_ref(),
+                Some(server.place.dir()),
+            ) {
+                Ok(process) => process,
+                Err(e) => return conn.reply(&io_error(rid, &e)),
+            };
             lock(&server.kept_processes).insert(id, Arc::clone(&process));
             show_kept(conn, rid, process, 0, 0)
         }

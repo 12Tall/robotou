@@ -4,7 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus};
+#[cfg(not(target_os = "linux"))]
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +29,10 @@ pub struct Usage {
 pub struct Proc {
     child: Mutex<Child>,
     pid: u32,
+    #[cfg(target_os = "linux")]
+    scope_unit: Option<String>,
+    #[cfg(target_os = "linux")]
+    scope_kill_path: Option<PathBuf>,
     #[cfg(windows)]
     job: Option<Job>,
 }
@@ -171,48 +180,109 @@ impl Proc {
         env: &BTreeMap<String, String>,
         environment: Option<&Environment>,
     ) -> io::Result<(Proc, Pipes)> {
+        Self::spawn_in_place(argv, cwd, env, environment, None)
+    }
+
+    /// Starts `argv` in `cwd` scoped to the server's `place_dir` (used on Linux to aggregate
+    /// resource limits across all workloads of the same server instance).
+    pub(crate) fn spawn_in_place(
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        environment: Option<&Environment>,
+        place_dir: Option<&Path>,
+    ) -> io::Result<(Proc, Pipes)> {
+        #[cfg(target_os = "linux")]
+        {
+            let config = crate::resource_guard::GuardConfig::from_env_for_place(place_dir)?;
+            Self::spawn_with_guard(argv, cwd, env, environment, &config)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = place_dir;
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to run"))?;
+            let mut command = Command::new(program);
+            if let Some(whole) = environment {
+                command.env_clear().envs(&whole.0);
+            }
+            command
+                .args(args)
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if !cwd.is_empty() {
+                command.current_dir(cwd);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                command.process_group(0);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = command.spawn()?;
+            let pipes = Pipes {
+                stdin: child.stdin.take().expect("piped stdin"),
+                stdout: child.stdout.take().expect("piped stdout"),
+                stderr: child.stderr.take().expect("piped stderr"),
+            };
+            let pid = child.id();
+            #[cfg(windows)]
+            let job = Job::for_child(&child);
+            Ok((
+                Proc {
+                    child: Mutex::new(child),
+                    pid,
+                    #[cfg(windows)]
+                    job,
+                },
+                pipes,
+            ))
+        }
+    }
+
+    /// Starts `argv` on Linux with an explicit [`crate::resource_guard::GuardConfig`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_guard(
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        environment: Option<&Environment>,
+        config: &crate::resource_guard::GuardConfig,
+    ) -> io::Result<(Proc, Pipes)> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "nothing to run"))?;
-        let mut command = Command::new(program);
-        if let Some(whole) = environment {
-            command.env_clear().envs(&whole.0);
+        let mut prepared =
+            crate::resource_guard::prepare_command(program, args, cwd, env, environment, config)?;
+        let mut child = prepared.command.spawn()?;
+        if let Some(scope_unit) = prepared.scope_unit.as_deref() {
+            crate::resource_guard::verify_strict_enforcement(
+                &mut child,
+                config,
+                scope_unit,
+                &mut prepared.scope_kill_path,
+            )?;
         }
-        command
-            .args(args)
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !cwd.is_empty() {
-            command.current_dir(cwd);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command.spawn()?;
         let pipes = Pipes {
             stdin: child.stdin.take().expect("piped stdin"),
             stdout: child.stdout.take().expect("piped stdout"),
             stderr: child.stderr.take().expect("piped stderr"),
         };
         let pid = child.id();
-        #[cfg(windows)]
-        let job = Job::for_child(&child);
         Ok((
             Proc {
                 child: Mutex::new(child),
                 pid,
-                #[cfg(windows)]
-                job,
+                scope_unit: prepared.scope_unit,
+                scope_kill_path: prepared.scope_kill_path,
             },
             pipes,
         ))
@@ -231,12 +301,25 @@ impl Proc {
                 Signal::Terminate => libc::SIGTERM,
                 Signal::Kill => libc::SIGKILL,
             };
+            #[cfg(target_os = "linux")]
+            let kill_path = if matches!(signal, Signal::Kill) {
+                self.scope_unit
+                    .as_deref()
+                    .and_then(|unit| crate::resource_guard::scope_kill_path(self.pid, unit))
+                    .or_else(|| self.scope_kill_path.clone())
+            } else {
+                None
+            };
             let group = libc::pid_t::try_from(self.pid).unwrap_or(0);
             if group > 0 {
                 // SAFETY: kill takes plain integers; a group that is gone gives ESRCH.
                 unsafe {
                     libc::kill(-group, number);
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(path) = kill_path {
+                crate::resource_guard::kill_scope_path(&path);
             }
         }
         #[cfg(windows)]
@@ -401,5 +484,119 @@ mod tests {
         let _ = proc.wait();
         assert!(usage.cpu_ms >= 200, "{usage:?}");
         assert!(usage.memory > 0, "{usage:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_guard_raises_child_oom_score_adj_and_supports_off_and_strict() {
+        use std::io::Read as _;
+
+        use crate::resource_guard::{
+            GuardConfig, GuardMode, MemoryLimit, TasksLimit, DEFAULT_NICE, DEFAULT_OOM_SCORE_ADJ,
+        };
+
+        let run_stdout = |config: &GuardConfig,
+                          argv: &[String],
+                          environment: Option<&Environment>|
+         -> io::Result<String> {
+            let (proc, mut pipes) =
+                Proc::spawn_with_guard(argv, "", &BTreeMap::new(), environment, config)?;
+            drop(pipes.stdin);
+            let mut out = String::new();
+            pipes.stdout.read_to_string(&mut out)?;
+            let status = proc.wait()?;
+            assert!(status.success(), "child failed: {status:?}");
+            Ok(out)
+        };
+
+        let base = GuardConfig {
+            mode: GuardMode::Auto,
+            memory: MemoryLimit::Percent(75),
+            tasks: TasksLimit::Max(2048),
+            slice: "robotou-test.slice".into(),
+            oom_score_adj: DEFAULT_OOM_SCORE_ADJ,
+            nice: DEFAULT_NICE,
+        };
+        let probe = ["sh", "-c", "cat /proc/self/oom_score_adj"].map(String::from);
+        let oom_auto: i32 = run_stdout(&base, &probe, None)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            oom_auto >= DEFAULT_OOM_SCORE_ADJ,
+            "expected oom_score_adj >= {DEFAULT_OOM_SCORE_ADJ}, got {oom_auto}"
+        );
+
+        let mut off = base.clone();
+        off.mode = GuardMode::Off;
+        let parent_oom: i32 = std::fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let oom_off: i32 = run_stdout(&off, &probe, None)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(oom_off, parent_oom);
+
+        // Strict mode without user systemd bus variables must fail closed.
+        let mut strict = base.clone();
+        strict.mode = GuardMode::Strict;
+        let minimal_env = Environment(BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]));
+        let err = Proc::spawn_with_guard(&probe, "", &BTreeMap::new(), Some(&minimal_env), &strict)
+            .err()
+            .expect("strict mode must fail without user bus");
+        assert!(err.to_string().contains("strict"), "{err}");
+
+        // Missing executable must still return NotFound immediately.
+        let missing = ["robotou-definitely-not-installed-program".to_string()];
+        let err = Proc::spawn_with_guard(&missing, "", &BTreeMap::new(), None, &base)
+            .err()
+            .expect("missing program must error");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+
+        // When user systemd with delegated cgroup v2 memory is available (e.g. standard Linux
+        // host), verify the child actually lands inside our transient scope with real limits.
+        let probe_cg = ["sh", "-c", "cat /proc/self/cgroup"].map(String::from);
+        let mut strict_mem = base.clone();
+        strict_mem.mode = GuardMode::Strict;
+        strict_mem.memory = MemoryLimit::Bytes(256 * 1024 * 1024);
+        strict_mem.tasks = TasksLimit::Max(128);
+        strict_mem.slice = "robotou-cgtest.slice".into();
+        if let Ok(cg_out) = run_stdout(&strict_mem, &probe_cg, None) {
+            let rel = crate::resource_guard::parse_cgroup_v2_path(&cg_out)
+                .expect("unified cgroup v2 path");
+            assert!(
+                rel.contains("/robotou.slice/robotou-cgtest.slice/robotou-p")
+                    && rel.ends_with(".scope"),
+                "unexpected cgroup path: {rel}"
+            );
+
+            // Relative PATH entries must resolve against `cwd` even inside systemd-run --scope.
+            let temp = tempfile::tempdir().unwrap();
+            let bin_dir = temp.path().join("relbin");
+            std::fs::create_dir(&bin_dir).unwrap();
+            let tool = bin_dir.join("hello-rel");
+            std::fs::write(&tool, "#!/bin/sh\nprintf 'ok:%s' \"$1\"\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env_rel = BTreeMap::from([("PATH".into(), "relbin".into())]);
+            let (proc, mut pipes) = Proc::spawn_with_guard(
+                &["hello-rel".into(), "$HOME $$".into()],
+                temp.path().to_str().unwrap(),
+                &env_rel,
+                None,
+                &strict_mem,
+            )
+            .unwrap();
+            drop(pipes.stdin);
+            let mut out = String::new();
+            pipes.stdout.read_to_string(&mut out).unwrap();
+            assert!(proc.wait().unwrap().success());
+            assert_eq!(out, "ok:$HOME $$");
+        }
     }
 }

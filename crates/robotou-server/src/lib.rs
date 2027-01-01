@@ -24,6 +24,7 @@ pub mod pixels;
 pub mod place;
 pub mod process;
 pub mod proto;
+pub mod resource_guard;
 pub mod scoped_files;
 pub mod shell_launch;
 pub mod stdio;
