@@ -54,10 +54,11 @@ remote commands, kept processes, and background jobs) and interactive terminal s
 Malformed values for `ROBOTOU_RESOURCE_GUARD`, `ROBOTOU_MEMORY_MAX`, `ROBOTOU_TASKS_MAX`, or
 `ROBOTOU_RESOURCE_SLICE` return `InvalidInput` instead of silently disabling protection.
 
-## 2. Host-level OpenSSH & systemd hardening
+## 2. Host-level OpenSSH, `cloudflared`, and systemd hardening
 
 Process-level guards inside `robotou server` protect against workloads started by `robotou`, while
-host-level systemd configuration protects `sshd` against *any* user process on the machine.
+host-level systemd configuration protects `sshd` and remote-access tunnels such as `cloudflared`
+against *any* user process on the machine.
 
 ### Watch out for the OpenSSH `OOMScoreAdjust` inheritance trap
 
@@ -73,17 +74,31 @@ every user login session.
 - **Do** keep `OOMScoreAdjust=0` on `ssh.service` / `sshd.service` so the listener stays at `-1000`
   and user sessions start at `0`.
 
-### Reserve memory and CPU/IO for `system.slice` and `ssh.service`
+### Protect `cloudflared.service` (Cloudflare Tunnel) alongside `sshd`
+
+If SSH or remote access goes through Cloudflare Tunnel (`cloudflared`), protecting `sshd` alone is
+not enough: if the kernel OOM killer kills `cloudflared` or heavy builds starve it of CPU/memory,
+remote access drops even while `sshd` is still running.
+
+- **Always run `cloudflared` as a system service (`system.slice/cloudflared.service`)**, not inside
+  an interactive shell, `tmux`, or `systemd --user`. A `cloudflared` process inside `user-.slice`
+  is subject to user memory caps and can be terminated by `systemd-oomd` alongside runaway builds.
+- **Unlike `ssh.service`, setting `OOMScoreAdjust=-900` on `cloudflared.service` IS safe and
+  recommended**: `cloudflared` is a tunnel proxy daemon and does not spawn interactive user login
+  shells or user workloads. Using `-900` (rather than `-1000`) strongly shields the tunnel from OOM
+  while still leaving the kernel a last-resort escape valve if the proxy itself ever leaked RAM.
+
+### Reserve memory and CPU/IO for `system.slice`, `ssh.service`, and `cloudflared.service`
 
 In cgroup v2, `MemoryMin` and `MemoryLow` only take effect when every ancestor slice also reserves
-at least as much memory. Configure both `system.slice` and `ssh.service` (or `sshd.service` on
-RHEL/Fedora/Arch):
+at least as much memory. Size `system.slice` to cover `ssh.service`, `cloudflared.service` (when
+used), and base system services:
 
 ```ini
 # /etc/systemd/system/system.slice.d/10-protect-core.conf
 [Slice]
-MemoryMin=256M
-MemoryLow=512M
+MemoryMin=384M
+MemoryLow=640M
 CPUWeight=200
 IOWeight=200
 ```
@@ -98,6 +113,24 @@ MemoryLow=128M
 CPUWeight=500
 IOWeight=500
 ```
+
+```ini
+# /etc/systemd/system/cloudflared.service.d/10-protect.conf
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+OOMScoreAdjust=-900
+MemoryMin=64M
+MemoryLow=128M
+CPUWeight=500
+IOWeight=500
+Restart=always
+RestartSec=2s
+```
+
+Optional for `cloudflared`: if you want Go's garbage collector to stay bounded proactively under
+memory pressure, you can also add `Environment=GOMEMLIMIT=256MiB` (or `512MiB`) under `[Service]`.
 
 Cap interactive user workloads per UID via `user-.slice` (and optionally set a combined cap on
 `user.slice` on multi-user hosts):
@@ -114,10 +147,12 @@ CPUWeight=50
 IOWeight=50
 ```
 
-Reload systemd after creating drop-ins:
+Reload systemd after creating drop-ins (and restart `cloudflared.service` so its new
+`OOMScoreAdjust=-900` takes effect):
 
 ```sh
 sudo systemctl daemon-reload
+sudo systemctl restart cloudflared.service  # if cloudflared is installed
 ```
 
 ### Ensure user cgroup v2 delegation (for `robotou server` `strict` mode)
@@ -132,9 +167,9 @@ Delegate=cpu cpuset io memory pids
 
 ### Prevent swap thrashing before OOM
 
-- Enable `systemd-oomd` (or `earlyoom` with `--prefer` for build/node/python/cargo and `--avoid`
-  for `sshd|systemd`) so stuck user slices are terminated on sustained memory pressure before the
-  machine becomes unresponsive.
+- Enable `systemd-oomd` (or `earlyoom` with `--prefer` for build/node/python/cargo and
+  `--avoid '^(sshd|systemd|cloudflared)$'`) so stuck user slices are terminated on sustained
+  memory pressure before the machine becomes unresponsive.
 - Prefer bounded `zram` swap over huge disk swap, and keep a modest kernel emergency reserve in
   `/etc/sysctl.d/99-ssh-oom-reserve.conf` scaled to host RAM (roughly 1%–2% of RAM, capped around
   64–128 MiB on hosts with >= 4 GiB RAM; keep smaller on 1–2 GiB VMs):
@@ -147,12 +182,18 @@ vm.vfs_cache_pressure = 100
 
 ## 3. Verification and safe OOM drill
 
-### Check `sshd` listener vs. your login session
+### Check `sshd` listener, `cloudflared`, and your login session
 
 ```sh
 # Listener PID should be -1000
 sshd_pid=$(systemctl show -p MainPID --value ssh.service 2>/dev/null || systemctl show -p MainPID --value sshd.service)
 echo "sshd listener ($sshd_pid): oom_score_adj=$(cat /proc/$sshd_pid/oom_score_adj)"
+
+# If cloudflared.service is installed: should be in system.slice with oom_score_adj=-900
+cf_pid=$(systemctl show -p MainPID --value cloudflared.service 2>/dev/null || echo 0)
+if [ "${cf_pid:-0}" -gt 0 ]; then
+  echo "cloudflared ($cf_pid): oom_score_adj=$(cat /proc/$cf_pid/oom_score_adj) cg=$(cat /proc/$cf_pid/cgroup)"
+fi
 
 # Your own login shell should be >= 0 (NOT -1000)
 echo "current shell ($$): oom_score_adj=$(cat /proc/self/oom_score_adj)"
